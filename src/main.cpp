@@ -207,7 +207,7 @@ void printUsage() {
         "  --dump-png PATH       OpenVR なしでパネルの画像を PNG に書き出して終わる（今の値で描く）\n"
         "  --thumbnail-png PATH  ダッシュボードのサムネイル（＋のアイコンと同じ絵）を PNG に書き出す\n"
         "      --thumbnail-size N  そのサムネイルの一辺（既定 256）\n"
-        "      --language ja|en|sc|de|fr|es|it  設定の言語の代わりにこの言語で描く\n"
+        "      --language en|sc  設定の言語の代わりにこの言語で描く\n"
         "      --preview-quit    「もう一度押すと終了」の状態で描く\n"
         "      --tab quick|fine  設定のタブの代わりに、このタブ（かんたん / 細かく調整）で描く\n"
         "      --fake            実際の値を読まず、ダミーの状態（スピーカー・使用中）で描く。次の --fake-* も同じ\n"
@@ -314,7 +314,7 @@ bool parseOptions(int argc, char** argv, Options& options) {
             options.language = argv[++i];
             Language check;
             if (!parseLanguage(options.language, check)) {
-                std::fprintf(stderr, "--language は ja / en / sc / de / fr / es / it です: %s\n", options.language.c_str());
+                std::fprintf(stderr, "--language は en / sc です: %s\n", options.language.c_str());
                 return false;
             }
         } else if (arg == "--preview-quit") {
@@ -642,7 +642,7 @@ std::string gainValueText(const MicState& state, const char* onWord, const char*
  */
 void logState(const MicState& state) {
     const auto onOff = [](bool known, bool value) { return known ? (value ? "オン" : "オフ") : "?"; };
-    const UiText& text = uiText(Language::Ja);
+    const UiText& text = uiText(Language::En);
     const MicError error = state.writeError != MicError::None ? state.writeError : state.readError;
     const NsParams& ns = state.nsParams;
     std::fprintf(stderr,
@@ -755,7 +755,7 @@ void printState(const MicState& state) {
         std::printf("\n");
     }
     std::printf("SteamVR と一緒に起動 (%s): %s\n", kServiceName, autostartName(state.autostart));
-    const UiText& text = uiText(Language::Ja);
+    const UiText& text = uiText(Language::En);
     if (state.readError != MicError::None) std::printf("失敗: %s\n", errorText(state.readError, text).c_str());
     if (state.writeError != MicError::None) std::printf("失敗: %s\n", errorText(state.writeError, text).c_str());
     std::printf("-- pw-link -l のうちマイクの通り道 --\n%s", state.rawLinks.c_str());
@@ -1109,17 +1109,8 @@ frame_apps::ManagerConfig makeAppsConfig() {
                            : home != nullptr && home[0] == '/' ? std::string(home) + "/.cache"
                                                               : std::string();
     cfg.fetch.cacheDir = base.empty() ? std::string() : base + "/" + kUpdateAppName;
-    cfg.related = {{"frame-aux-shortcuts", uiText(Language::Ja).appsReasonAux, uiText(Language::En).appsReasonAux}};
+    cfg.related = {{"frame-aux-shortcuts", {}, uiText(Language::En).appsReasonAux}};
     return cfg;
-}
-
-/**
- * このアプリの言語を frame-apps の言語にする（frame-apps は日英だけなので、簡体字中国語は英語の説明）。
- * @param language 言語
- * @return frame-apps の言語
- */
-frame_apps::Lang appsLang(Language language) {
-    return language == Language::Ja ? frame_apps::Lang::Ja : frame_apps::Lang::En;
 }
 
 /**
@@ -1686,7 +1677,7 @@ int runSelfTest() {
         }
         const std::string what = std::string("文言の表: ") + languageCode(language) + " のどのフィールドも空でない";
         expect(what.c_str(), filled);
-        Language parsed = Language::Ja;
+        Language parsed = Language::En;
         expect((std::string("言語: ") + languageCode(language) + " を読み直すと同じ").c_str(),
                parseLanguage(languageCode(language), parsed) && parsed == language && languageEndonym(language)[0] != '\0');
     }
@@ -1848,25 +1839,32 @@ int runSelfTest() {
         panel.render(config, model);
         double dx = 0.0;
         double dy = 0.0;
-        const bool hasGerman = panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "de");
+        const bool hasEnglish = panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "en");
+        const bool hasChinese = panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "sc");
+        bool hasRemovedLanguage = false;
+        double unusedX = 0.0;
+        double unusedY = 0.0;
+        for (const char* code : {"ja", "de", "fr", "es", "it"}) {
+            hasRemovedLanguage = panel.buttonCenter(PanelAction::LanguagePick, unusedX, unusedY, code) || hasRemovedLanguage;
+        }
         const PanelHit picked = panel.pointerDown(dx, dy, 0.1);
         panel.pointerUp();
         panel.render(config, model);
-        expect("言語: メニューを開くと Deutsch を選べる",
-               hasMenu && opened.action == PanelAction::None && hasGerman && picked.action == PanelAction::LanguagePick &&
-                   picked.key == "de");
+        expect("言語: メニューには English と 简体中文 だけがあり、简体中文 を選べる",
+               hasMenu && opened.action == PanelAction::None && hasEnglish && hasChinese && !hasRemovedLanguage &&
+                   picked.action == PanelAction::LanguagePick && picked.key == "sc");
         panel.render(config, model);
-        const bool closed = !panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "de");
+        const bool closed = !panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "sc");
         panel.buttonCenter(PanelAction::LanguageMenu, x, y);
         panel.pointerDown(x, y, 0.2);
         panel.pointerUp();
         panel.render(config, model);
-        const bool reopened = panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "de");
+        const bool reopened = panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "sc");
         panel.buttonCenter(PanelAction::LanguageMenu, x, y);
         panel.pointerDown(x, y, 0.3);
         panel.pointerUp();
         panel.render(config, model);
-        expect("言語: もう一度押すと一覧が閉じる", closed && reopened && !panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "de"));
+        expect("言語: もう一度押すと一覧が閉じる", closed && reopened && !panel.buttonCenter(PanelAction::LanguagePick, dx, dy, "sc"));
     }
 
     // ミュート: 「ミュートする」「ミュートを解除」は同じ位置・同じ幅（どの言語でも）。確認なしの 1 回で返す。読めないときは押せない
@@ -1879,27 +1877,19 @@ int runSelfTest() {
         bool appsSame = true;
         for (const Language language : kLanguages) {
             config.language = language;
-            // 見出しが入らない言語（スペイン語・イタリア語）は右へずれるので、x 324 は日本語・英語・簡体字中国語で確かめる
-            const bool fixed = language == Language::Ja || language == Language::En || language == Language::Sc;
-            double firstX = -1.0;
             for (const bool muted : {false, true}) {
                 model.state.muted = muted;
                 panel.render(config, model);
                 const frame_ui::Rect r = panel.buttonRect(PanelAction::MuteToggle);
                 const frame_ui::Rect apps = panel.buttonRect(PanelAction::ShowApps);
-                if (firstX < 0) firstX = r.x;
-                same = same && (fixed ? r.x == 324 : r.x >= 324) && r.x == firstX && r.y == 22 && r.w == 220 && r.h == 56;
+                same = same && r.x == 324 && r.y == 22 && r.w == 220 && r.h == 56;
                 fits = fits && apps.w > 0 && r.right() <= apps.x - 12;  // 右の「アプリと更新」に届かない
-                // 「アプリと更新」は右端 1372（幅 1400 − 28）のまま。日本語・英語・簡体字中国語は 1164, 22, 208×56、
-                // ほかは 16px で入る幅まで左へ広がる
-                appsSame = appsSame && panel.width() == 1400 && std::fabs(apps.right() - 1372) < 0.01 && apps.y == 22 &&
-                           apps.h == 56 && (fixed ? apps.x == 1164 && apps.w == 208 : apps.w >= 208);
+                appsSame = appsSame && panel.width() == 1400 && apps.x == 1164 && apps.y == 22 && apps.w == 208 && apps.h == 56;
             }
         }
-        expect("ミュート: ボタンはミュートしてもしなくても同じ位置・幅（220×56、日本語・英語・簡体字中国語は 324, 22）", same);
+        expect("ミュート: ボタンはミュートしてもしなくても同じ位置・幅（324, 22, 220×56）", same);
         expect("ミュート: どの言語でもボタンが「アプリと更新」に届かない", fits);
-        expect("アプリと更新: パネルは幅 1400 で、右端は 1372（日本語・英語・簡体字中国語は 1164, 22, 208×56。ほかの言語は幅 208 以上）",
-               appsSame);
+        expect("アプリと更新: パネルは幅 1400、ボタンは 1164, 22, 208×56", appsSame);
         double x = 0.0;
         double y = 0.0;
         panel.buttonCenter(PanelAction::MuteToggle, x, y);
@@ -2591,7 +2581,7 @@ int runOverlay(const Options& options) {
                 break;
             case PanelAction::AppsConfirmLaunch: {
                 // ほかのアプリを入れる: Konsole でインストーラーを開く（中身は手で打ったときと同じ）
-                const frame_apps::LaunchResult result = apps.openInstaller(hit.key, appsLang(config.language));
+                const frame_apps::LaunchResult result = apps.openInstaller(hit.key, frame_apps::Lang::En);
                 panel.setLaunchResult(result);
                 std::fprintf(stderr, "[アプリ] Konsole でインストーラーを%s（%s）\n",
                              result == frame_apps::LaunchResult::Started ? "開きました" : "開けませんでした",
@@ -2698,7 +2688,7 @@ int runOverlay(const Options& options) {
                 break;
             case PanelAction::LanguageMenu: break;  // 開閉はパネルの中
             case PanelAction::LanguagePick: {
-                Language language = Language::Ja;
+                Language language = Language::En;
                 if (!parseLanguage(hit.key, language) || language == config.language) break;
                 config.language = language;
                 saveNow();

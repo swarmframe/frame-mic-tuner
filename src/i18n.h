@@ -8,11 +8,10 @@
 #include <string>
 
 /** 表示の言語。 */
-enum class Language { Ja, En, Sc, De, Fr, Es, It };
+enum class Language { En, Sc };
 
 /** メニューと自己テストで回す言語の並び。 */
-inline constexpr Language kLanguages[] = {Language::Ja, Language::En, Language::Sc, Language::De,
-                                          Language::Fr, Language::Es, Language::It};
+inline constexpr Language kLanguages[] = {Language::En, Language::Sc};
 
 /**
  * Frame のシステム言語（設定ファイルに language が無いときの既定値）。

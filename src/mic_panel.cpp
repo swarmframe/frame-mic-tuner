@@ -887,7 +887,6 @@ std::string errorText(MicError error, const UiText& text) {
 
 frame_ui::Lang uiLang(Language language) {
     // 更新の帯は frame-ui（日本語・英語・簡体字中国語）。それ以外は英語に戻す。
-    if (language == Language::Ja) return frame_ui::Lang::Ja;
     if (language == Language::Sc) return frame_ui::Lang::Sc;
     return frame_ui::Lang::En;
 }
@@ -2258,10 +2257,10 @@ void MicPanel::drawApps(const frame_ui::Canvas& ui, const UiText& t, const Confi
     ui.text(x, 526 + 15, t.helpTitle, 14, rgb(kTextMuted));
     ui.text(x, 548 + 15, "github.com/sasaken1102r/frame-mic-tuner", 14, rgb(kTextSoft));
 
-    drawRelatedApps(ui, t, config, model);
+    drawRelatedApps(ui, t, model);
 }
 
-void MicPanel::drawAppRow(const frame_ui::Canvas& ui, const UiText& t, Language language, const frame_apps::Entry& entry,
+void MicPanel::drawAppRow(const frame_ui::Canvas& ui, const UiText& t, const frame_apps::Entry& entry,
                           Rect row, bool inList) {
     using frame_apps::AppState;
     cairo_t* cr = ui.cr;
@@ -2317,14 +2316,14 @@ void MicPanel::drawAppRow(const frame_ui::Canvas& ui, const UiText& t, Language 
         fillRounded(cr, tagRect, 12, kAccentTint);
         ui.text(tagRect.x + 10, frame_ui::centerBaseline(tagRect.y, tagRect.h, 13), tag, 13, rgb(kAccentText), true);
     }
-    const frame_apps::Lang appsLang = language == Language::Ja ? frame_apps::Lang::Ja : frame_apps::Lang::En;
+    constexpr auto appsLang = frame_apps::Lang::En;
     std::string sub = entry.app.desc(appsLang);
     if (!inList && entry.related) sub = entry.app.name == "frame-aux-shortcuts" ? std::string(t.appsReasonAux) : entry.reason(appsLang);
     const double subSize = ui.fit(sub, 14, 11, textW);
     ui.text(textX, cy + 20, ui.ellipsize(sub, subSize, textW), subSize, rgb(kTextMuted));
 }
 
-void MicPanel::drawRelatedApps(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model) {
+void MicPanel::drawRelatedApps(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model) {
     cairo_t* cr = ui.cr;
     frame_ui::drawCard(ui, kRelatedCard);
     const double x = kRelatedCard.x + frame_ui::kCardPadX;
@@ -2339,7 +2338,7 @@ void MicPanel::drawRelatedApps(const frame_ui::Canvas& ui, const UiText& t, cons
     double y = 178;
     for (const frame_apps::Entry& entry : model.apps) {
         if (!entry.related || y + 96 > 560) continue;
-        drawAppRow(ui, t, config.language, entry, {x, y, w, 96}, false);
+        drawAppRow(ui, t, entry, {x, y, w, 96}, false);
         y += 96 + 16;
     }
 
@@ -2379,7 +2378,7 @@ void MicPanel::drawRelatedApps(const frame_ui::Canvas& ui, const UiText& t, cons
     drawLines(ui, x, open.bottom() + 18 + 15, 22, wrapText(ui, t.appsInstallNote, 14, false, w, 3), 14, kTextMuted);
 }
 
-void MicPanel::drawAppsList(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model) {
+void MicPanel::drawAppsList(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model) {
     cairo_t* cr = ui.cr;
     drawModal(ui, kAppsModal, t.appsAllTitle, t.appsListSub);
     const double contentH = model.apps.empty() ? 0 : model.apps.size() * (kAppRowH + kAppRowGap) - kAppRowGap;
@@ -2391,7 +2390,7 @@ void MicPanel::drawAppsList(const frame_ui::Canvas& ui, const UiText& t, const C
     const double rowW = listMaxScroll_ > 0 ? kAppsList.w - 16 : kAppsList.w;
     for (const frame_apps::Entry& entry : model.apps) {
         if (y + kAppRowH >= kAppsList.y && y <= kAppsList.bottom()) {
-            drawAppRow(ui, t, config.language, entry, {kAppsList.x, y, rowW, kAppRowH}, true);
+            drawAppRow(ui, t, entry, {kAppsList.x, y, rowW, kAppRowH}, true);
         }
         y += kAppRowH + kAppRowGap;
     }
@@ -2905,12 +2904,12 @@ void MicPanel::render(const Config& config, const PanelModel& model) {
         switch (overlay_) {
             case PanelOverlay::OutputPicker: drawOutputPicker(top, t, config, model); break;
             case PanelOverlay::MicPicker: drawMicPicker(top, t, model); break;
-            case PanelOverlay::AppsList: drawAppsList(top, t, config, model); break;
+            case PanelOverlay::AppsList: drawAppsList(top, t, model); break;
             case PanelOverlay::AppsConfirm:
                 if (confirmBack_ == PanelOverlay::AppsList) {
                     // 一覧の上に確認を重ねる: 一覧は押せないようにして、もう一段暗くする
                     const frame_ui::Canvas listUi {cr_, regular, bold, frame_ui::Pointer {}};
-                    drawAppsList(listUi, t, config, model);
+                    drawAppsList(listUi, t, model);
                     buttons_.clear();
                 }
                 listRect_ = {};

@@ -131,7 +131,7 @@ bool loadConfig(const std::string& path, Config& out, std::vector<std::string>& 
     }
     if (const JsonValue* language = root.get("language")) {
         if (!language->isString() || !parseLanguage(language->text, config.language)) {
-            warnings.push_back("language は \"ja\"、\"en\"、\"sc\"、\"de\"、\"fr\"、\"es\"、\"it\" のいずれかで書いてください");
+            warnings.push_back("language must be \"en\" or \"sc\". Using the system language.");
         }
     }
     if (const JsonValue* tab = root.get("tab")) {

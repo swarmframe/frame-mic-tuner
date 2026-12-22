@@ -499,14 +499,14 @@ private:
     void drawOutputPicker(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawMicPicker(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model);
     /** アプリと更新の画面の右のカード（いっしょに使うアプリと、一覧を開く行）。 */
-    void drawRelatedApps(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
+    void drawRelatedApps(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model);
     /**
      * アプリの行 1 つ（アイコン・名前・説明か理由・右に「入れる」か状態の札）。
      * @param inList 重ねた一覧の中か（「このアプリで使う」の札を出し、ボタンは離したときに返す）
      */
-    void drawAppRow(const frame_ui::Canvas& ui, const UiText& t, Language language, const frame_apps::Entry& entry,
+    void drawAppRow(const frame_ui::Canvas& ui, const UiText& t, const frame_apps::Entry& entry,
                     frame_ui::Rect row, bool inList);
-    void drawAppsList(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
+    void drawAppsList(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model);
     void drawAppsConfirm(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     /**
      * 重ねた画面の地（後ろを暗くし、枠のあるカード）と見出し・✕ を描く。

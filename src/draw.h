@@ -34,9 +34,9 @@ public:
     void load(const std::string& regularPath, const std::string& boldPath);
 
     /** @return 本文用フォント */
-    cairo_font_face_t* regular(Language lang = Language::Ja) const { return lang == Language::Sc ? regularSc_ : regular_; }
+    cairo_font_face_t* regular(Language lang = Language::En) const { return lang == Language::Sc ? regularSc_ : regular_; }
     /** @return 太字用フォント */
-    cairo_font_face_t* bold(Language lang = Language::Ja) const { return lang == Language::Sc ? boldSc_ : bold_; }
+    cairo_font_face_t* bold(Language lang = Language::En) const { return lang == Language::Sc ? boldSc_ : bold_; }
     /** @return 等幅フォント（本文用の .ttc の 5 番 = Noto Sans Mono CJK JP。インストーラーのコマンドの表示に使う） */
     cairo_font_face_t* mono() const { return mono_; }
 
