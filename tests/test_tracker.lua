@@ -8,7 +8,16 @@ local settings = {
 function Interest (value) return value end
 Constraint, EventInterest = Interest, Interest
 function SimpleEventHook () return { register = function () end } end
-Log = { warning = function () end }
+local messages = {}
+local function log (message) messages[#messages + 1] = message end
+Log = { warning = log, notice = log }
+local function logged (needle, expected)
+  local count = 0
+  for _, message in ipairs (messages) do
+    if message:find (needle, 1, true) then count = count + 1 end
+  end
+  assert (count == expected, ("%s: expected %d events, got %d"):format (needle, expected, count))
+end
 function ObjectManager ()
   local manager = { objects = {}, callbacks = {} }
   function manager:connect (signal, cb) self.callbacks[signal] = cb end
@@ -125,6 +134,9 @@ link (mic, "recorder")
 link ("frame_mic_ec_filter_chain_playback", "speaker")
 advance (250)
 assert (ready == "true", "a complete recording path should pass the startup check")
+advance (1000)
+logged ("event=tracker.ready", 1)
+logged ("event=route.verified recorders=1", 1)
 
 audio:remove (ids.frame_mic_ec_sink)
 filters:remove (ids.frame_mic_ec_sink)
@@ -134,7 +146,10 @@ assert (enabled ("frame_mic_ec_source"), "a new EC pair can be tried again")
 links:remove ("speaker")
 advance (1000)
 assert (not enabled ("frame_mic_ec_source") and enabled ("echo_cancel_source"), "missing reference link must fall back")
+logged ("ec_reference_linked=false", 1)
 link (raw, loopback)
+advance (250)
+logged ("ec_fallback=link_failed", 1)
 
 add_node ("frame_mic_xiphrnn_source", "Audio/Source", "ns", true)
 add_node ("frame_mic_xiphrnn_capture", "Audio/Sink", "ns")
@@ -156,3 +171,17 @@ set ("frame-mic.noise-mode", 1)
 links:remove (loopback)
 advance (1000)
 assert (not enabled ("echo_cancel_source") and not enabled ("eq_source"), "a failed native relink should bypass")
+advance (2500)
+logged ("event=route.bypassed", 1)
+logged ("event=route.unverified", 1)
+link (raw, loopback)
+advance (1000)
+logged ("noise_fallback=none ec_fallback=link_failed bypass=true", 1)
+
+links:remove ("recorder")
+streams:remove (ids.recorder)
+audio:remove (ids.recorder)
+add_node ("external-recorder", "Stream/Input/Audio", nil, false, "external-mic")
+local previous_messages = #messages
+advance (2000)
+assert (#messages == previous_messages, "a recorder outside the built-in path must not produce route evidence")

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import ipaddress
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,66 @@ import tempfile
 
 TEMP = Path(__file__).resolve().parents[1] / "temp"
 COLLECTOR = Path(__file__).with_name("collect_frame_logs.py")
+EVENTS = "diagnostics/events.txt"
+DIAGNOSTIC_EVENT = re.compile(r"frame-mic-diag level=(notice|warning) event=([a-z][a-z0-9_.]*)\b")
+
+
+def live_snapshot(staging, commands):
+    units_path = "system/user-unit-properties.txt"
+    unit_names = {"frame-mic-tuner.service", "frame-mic-tuner-denoise.service",
+                  "pipewire.service", "wireplumber.service"}
+    properties = {"LoadState", "ActiveState", "SubState", "Result", "NRestarts", "MainPID", "ExecMainStatus"}
+    units = {}
+    for block in (staging / units_path).read_text(encoding="utf-8", errors="replace").split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if fields.get("Id") in unit_names:
+            units[fields["Id"]] = {key: value for key, value in fields.items() if key in properties}
+
+    graph_path = "audio/pw-dump.json"
+    tracker_ready = None
+    if commands[graph_path].get("exit") == 0:
+        try:
+            graph = json.loads((staging / graph_path).read_bytes())
+            if not isinstance(graph, list):
+                raise ValueError("Expected an array of PipeWire objects")
+            tracker_ready = any(obj.get("type") == "PipeWire:Interface:Client"
+                                and ((obj.get("info") or {}).get("props") or {}).get("frame-mic.tracker-ready")
+                                in (True, "true") for obj in graph)
+        except (ValueError, AttributeError):
+            pass
+    return {"tracker_ready_property_observed": tracker_ready, "user_units": units}
+
+
+def summarize_diagnostics(staging, manifest):
+    collection = manifest["commands"][EVENTS]
+    events = {}
+    total = warnings = 0
+    with (staging / EVENTS).open(encoding="utf-8", errors="replace") as timeline:
+        for line in timeline:
+            match = DIAGNOSTIC_EVENT.search(line)
+            if not match:
+                continue
+            level, name = match.groups()
+            item = events.setdefault(name, {"observed": 0, "warnings": 0})
+            item["observed"] += 1
+            item["latest"] = line.rstrip("\n")
+            total += 1
+            if level == "warning":
+                item["warnings"] += 1
+                item["latest_warning"] = item["latest"]
+                warnings += 1
+    summary = {
+        "journal_query": collection,
+        "events_observed": total,
+        "warnings_observed": warnings,
+        "events": events,
+        "live_snapshot": live_snapshot(staging, manifest["commands"]),
+        "scope": "At most 2000 tagged events in accessible journals from the past 7 days. "
+                 "Counts describe collected evidence. Use the live snapshots to check current state.",
+    }
+    (staging / "diagnostics/summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return summary
 
 
 def headset_ip(explicit, saved):
@@ -56,9 +117,10 @@ def fetch(address, parent):
             stream.seek(0)
             unpack(stream, staging)
         manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
+        summary = summarize_diagnostics(staging, manifest)
         staging.chmod(0o700)
         staging.rename(destination)
-    return destination, manifest
+    return destination, manifest, summary
 
 
 def main():
@@ -70,12 +132,16 @@ def main():
         address = headset_ip(args.ip, saved)
         parent = TEMP / "logs"
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        destination, manifest = fetch(address, parent)
+        destination, manifest, summary = fetch(address, parent)
         with tempfile.TemporaryDirectory(dir=TEMP) as work:
             cache = Path(work) / saved.name
             cache.write_text(address + "\n", encoding="ascii")
             cache.replace(saved)
         print(f"Saved to {destination}")
+        print(f"Diagnostic events observed: {summary['events_observed']} ({summary['warnings_observed']} warnings). "
+              "See diagnostics/summary.json and diagnostics/events.txt.")
+        if summary["journal_query"].get("exit") != 0:
+            print("The diagnostic journal query did not complete successfully. See manifest.json.")
         print(f"Exported WAVs: {manifest['recordings']}. See manifest.json for collection results.")
     except KeyboardInterrupt:
         return 130

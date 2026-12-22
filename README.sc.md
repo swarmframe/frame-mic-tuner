@@ -168,6 +168,8 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 每次收集会在电脑的 `temp/logs/<UTC 时间戳>/` 创建一份诊断，包含应用和音频服务日志、PipeWire 路由图、WirePlumber 设置、音频节点运行采样、应用配置和安装状态，以及 `recordings/` 下已导出的 WAV。各项的采集结果见 `manifest.json`。排查实时路由时，先在头显复现问题，再趁麦克风仍在使用时运行命令。诊断通过 SSH 流式传回电脑，头显上无需写临时文件。
 
+先看 `diagnostics/summary.json`，其中汇总了采集时的服务状态、tracker 就绪标记，以及采集窗口内出现过的警告。`diagnostics/events.txt` 保留最近七天系统日志中可读取的最多 2,000 条关键事件。路由验证确认正在录音的流能连到内置麦克风，并经过已选用的自定义滤镜。排查试录时，可以用面板进程 PID 和片段编号串起录音、回放和导出，导出事件里会附上 WAV 文件名。
+
 ## 隐私
 
 - 收音测试的录音默认只保存在内存中，退出应用后消失。手动导出的 48 kHz 单声道 WAV 存在 `~/.local/share/frame-mic-tuner/recordings/`。文件名包含录音开始时的设备、EC／AGC、降噪模式和可读取的参数。头显保留最近导出的 20 条，卸载时会一起清理。

@@ -704,26 +704,35 @@ def main():
             check_tracker_start(args.tracker_started)
             return 0
         except (shared.OperationError, ValueError) as error:
-            shared.log(f"Tracker startup check failed: {error}")
+            shared.log(f"frame-mic-diag level=warning event=tracker.start_failed detail={error}")
             return 1
     if args.tracker_native:
-        shared.wait_for_graph(native_audio, "SteamOS audio after the tracker startup fallback", timeout=8)
-        shared.log("SteamOS audio is ready after tracker fallback.")
+        try:
+            shared.wait_for_graph(native_audio, "SteamOS audio after the tracker startup fallback", timeout=8)
+        except (shared.OperationError, ValueError) as error:
+            shared.log(f"frame-mic-diag level=warning event=tracker.native_recovery_failed detail={error}")
+            return 1
+        shared.log("frame-mic-diag level=notice event=tracker.native_recovered")
         return 0
     if args.stage_native_config:
         stage_native_config(*args.stage_native_config)
         return 0
     if args.tracker_active:
         try:
-            return 0 if shared.tracker_ready(shared.graph()) else 1
-        except (shared.OperationError, ValueError):
-            return 1
+            if shared.tracker_ready(shared.graph()):
+                return 0
+            shared.log("frame-mic-diag level=warning event=filters.skipped reason=tracker_not_ready")
+        except (shared.OperationError, ValueError) as error:
+            shared.log(f"frame-mic-diag level=warning event=filters.skipped reason=graph_unreadable detail={error}")
+        return 1
 
     if args.run_filters:
         settings = shared.metadata(shared.graph(), "sm-settings") or {}
-        config = args.run_filters if shared.NOISE_MODE_KEY in settings else args.run_filters.with_name(shared.FILTER_COMPAT_CONFIG)
+        has_selector = shared.NOISE_MODE_KEY in settings
+        config = args.run_filters if has_selector else args.run_filters.with_name(shared.FILTER_COMPAT_CONFIG)
         plugins = home / ".local/lib" / shared.APP
         os.environ["LADSPA_PATH"] = str(plugins)
+        shared.log(f"frame-mic-diag level=notice event=filters.exec config={'current' if has_selector else 'compat'}")
         os.execv("/usr/bin/pipewire", ["pipewire", "-c", str(config)])
 
     if args.set_mute is not None:

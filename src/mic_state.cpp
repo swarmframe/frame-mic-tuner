@@ -2,6 +2,7 @@
 #include "mic_state.h"
 
 #include "command.h"
+#include "diagnostics.h"
 #include "json.h"
 
 #include <algorithm>
@@ -106,10 +107,14 @@ std::string trim(const std::string& text) {
 bool readMute(bool& muted) {
     const std::vector<std::string> argv = {"wpctl", "get-volume", kDefaultSource};
     const CommandResult result = runCommand(argv);
-    if (result.ok() && parseMute(result.out, muted)) return true;
-    std::fprintf(stderr, "[マイク] ミュートを読めません: %s（出力: %s）\n", describeCommand(argv, result).c_str(),
-                 trim(result.out).c_str());
-    return false;
+    const bool known = result.ok() && parseMute(result.out, muted);
+    const char* status = known ? "readable" : result.ok() ? "invalid_response" : "command_failed";
+    static thread_local DiagnosticState muteStatus;
+    if (muteStatus.changed(status)) {
+        diagnosticLog(known ? LOG_NOTICE : LOG_WARNING, "event=mic.mute outcome=%s detail=%s",
+                      status, result.ok() ? "" : describeCommand(argv, result).c_str());
+    }
+    return known;
 }
 
 }  // namespace
@@ -466,7 +471,6 @@ void parseSettingsList(const std::string& text, MicState& state) {
     state.steadyMissing = state.echoKnown && state.nsKnown && !state.steadyKnown;
     if (!state.echoKnown || !state.nsKnown) {
         // 一覧に無い = WirePlumber に frame-mic-tracker と 90-frame-mic.conf が入っていない
-        std::fprintf(stderr, "[マイク] 設定 %s / %s が一覧にありません\n", kEchoCancelKey, kNoiseSuppressionKey);
         state.readError = MicError::NotInstalled;
     }
 }
@@ -484,8 +488,16 @@ MicState readMicState(bool withAutostart) {
     if (settings.ok()) {
         parseSettingsList(settings.out, state);
     } else {
-        std::fprintf(stderr, "[マイク] 設定を読めません: %s\n", describeCommand(settingsArgv, settings).c_str());
         state.readError = MicError::ReadSettings;
+    }
+    const char* settingsStatus = !settings.ok() ? "command_failed" : state.readError == MicError::NotInstalled
+        ? "keys_missing" : state.hasNoiseSelector && state.gainKnown ? "ready" : "legacy_schema";
+    static thread_local DiagnosticState settingsHealth;
+    if (settingsHealth.changed(settingsStatus)) {
+        diagnosticLog(state.readError == MicError::None ? LOG_NOTICE : LOG_WARNING,
+                      "event=mic.settings outcome=%s echo_key=%d noise_key=%d mode_key=%d gain_key=%d detail=%s",
+                      settingsStatus, state.echoKnown, state.nsKnown, state.hasNoiseSelector, state.gainKnown,
+                      settings.ok() ? "" : describeCommand(settingsArgv, settings).c_str());
     }
 
     const std::vector<std::string> linkArgv = {"pw-link", "-l"};
@@ -493,8 +505,12 @@ MicState readMicState(bool withAutostart) {
     if (links.ok()) {
         parseLinks(links.out, state);
     } else {
-        std::fprintf(stderr, "[マイク] つながりを読めません: %s\n", describeCommand(linkArgv, links).c_str());
         if (state.readError == MicError::None) state.readError = MicError::ReadLinks;
+    }
+    static thread_local DiagnosticState linksHealth;
+    if (linksHealth.changed(links.ok() ? "readable" : "command_failed")) {
+        diagnosticLog(links.ok() ? LOG_NOTICE : LOG_WARNING, "event=mic.links outcome=%s detail=%s",
+                      links.ok() ? "readable" : "command_failed", links.ok() ? "" : describeCommand(linkArgv, links).c_str());
     }
 
     // ミュート（Steam・wpctl・aux ボタンなど、どこから入っても気づけるよう、毎回読む）。読めなくても失敗の表示はしない
@@ -820,8 +836,11 @@ bool writeSetting(const char* key, bool value) {
     const char* expected = value ? "true" : "false";
     const std::vector<std::string> argv = {"wpctl", "settings", "--save", key, expected};
     const CommandResult result = runCommand(argv);
-    std::fprintf(stderr, "[マイク] %s\n", describeCommand(argv, result).c_str());
-    if (!result.ok()) return false;
+    if (!result.ok()) {
+        diagnosticLog(LOG_WARNING, "event=setting.write key=%s requested=%s outcome=command_failed detail=%s",
+                      key, expected, describeCommand(argv, result).c_str());
+        return false;
+    }
     // wpctl は知らないキーでも終了コード 0 のことがあるので、読み返して確かめる
     const std::vector<std::string> readArgv = {"wpctl", "settings", key};
     CommandResult readback = runCommand(readArgv);
@@ -831,17 +850,21 @@ bool writeSetting(const char* key, bool value) {
     };
     const std::string saved = std::string("Saved: ") + expected;
     if (!liveMatches()) {
-        std::fprintf(stderr, "[マイク] 書いた値を読み返せません（%s）\n", key);
+        diagnosticLog(LOG_WARNING, "event=setting.write key=%s requested=%s outcome=live_readback_failed detail=%s",
+                      key, expected, describeCommand(readArgv, readback).c_str());
         return false;
     }
-    if (readback.out.find(saved) != std::string::npos) return true;
 
     // Older wpctl versions can save the previous value during a combined set and save.
-    runCommand({"wpctl", "settings", "--save", key});
-    readback = runCommand(readArgv);
-    if (liveMatches() && readback.out.find(saved) != std::string::npos) return true;
-    std::fprintf(stderr, "[マイク] 保存した値を読み返せません（%s）\n", key);
-    return false;
+    bool confirmed = readback.out.find(saved) != std::string::npos;
+    if (!confirmed) {
+        runCommand({"wpctl", "settings", "--save", key});
+        readback = runCommand(readArgv);
+        confirmed = liveMatches() && readback.out.find(saved) != std::string::npos;
+    }
+    diagnosticLog(confirmed ? LOG_NOTICE : LOG_WARNING, "event=setting.write key=%s requested=%s outcome=%s",
+                  key, expected, confirmed ? "verified" : "save_readback_failed");
+    return confirmed;
 }
 
 namespace {
@@ -953,7 +976,8 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
         }
     }
     if (!actual || (actual->current == selection && previous->current != selection)) {
-        std::fprintf(stderr, "[Noise filter] Could not confirm the previous noise mode was restored\n");
+        diagnosticLog(LOG_WARNING, "event=filter.rollback_unconfirmed requested=%s previous_mode=%d live_mode=%d",
+                      noiseModeName(mode), previous->current, actual ? actual->current : -1);
     }
     return routeError == MicError::None ? MicError::WriteNs : routeError;
 }

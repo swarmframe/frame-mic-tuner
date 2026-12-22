@@ -1,5 +1,6 @@
 // 声のチェックの実装。
 #include "voice_check.h"
+#include "diagnostics.h"
 #include "voice_export.h"
 
 #include <pipewire/pipewire.h>
@@ -11,6 +12,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -88,7 +90,7 @@ bool VoiceCheck::ensureLoop() {
     initPipeWireOnce();
     loop_ = pw_thread_loop_new("frame-mic-tuner-audio", nullptr);
     if (loop_ == nullptr) {
-        std::fprintf(stderr, "[声] PipeWire のスレッドを作れません\n");
+        diagnosticLog(LOG_WARNING, "event=voice.setup_failed stage=create_loop errno=%d", errno);
         return false;
     }
     // SIGTERM・SIGINT・SIGUSR1 はメインスレッドで受けたいので、止めた状態でスレッドを作る（マスクは引き継がれる）
@@ -102,7 +104,7 @@ bool VoiceCheck::ensureLoop() {
     const int started = pw_thread_loop_start(loop_);
     pthread_sigmask(SIG_SETMASK, &previous, nullptr);
     if (started != 0) {
-        std::fprintf(stderr, "[声] PipeWire のスレッドを始められません\n");
+        diagnosticLog(LOG_WARNING, "event=voice.setup_failed stage=start_loop code=%d", started);
         pw_thread_loop_destroy(loop_);
         loop_ = nullptr;
         return false;
@@ -116,8 +118,10 @@ const pw_stream_events& VoiceCheck::recordEvents() {
         e.version = PW_VERSION_STREAM_EVENTS;
         e.state_changed = [](void* data, pw_stream_state previous, pw_stream_state state, const char* error) {
             if (!streamFailed(previous, state)) return;
-            if (error != nullptr) std::fprintf(stderr, "[声] 録音のストリームが失敗しました: %s\n", error);
-            static_cast<VoiceCheck*>(data)->recordFailed_ = true;
+            auto& failure = static_cast<VoiceCheck*>(data)->recordFailure_;
+            if (failure.reason != nullptr) return;
+            failure.reason = state == PW_STREAM_STATE_ERROR ? "stream_error" : "disconnected";
+            if (error != nullptr) std::snprintf(failure.detail, sizeof(failure.detail), "%s", error);
         };
         e.process = [](void* data) {
             auto* self = static_cast<VoiceCheck*>(data);
@@ -158,8 +162,10 @@ const pw_stream_events& VoiceCheck::playEvents() {
         e.version = PW_VERSION_STREAM_EVENTS;
         e.state_changed = [](void* data, pw_stream_state previous, pw_stream_state state, const char* error) {
             if (!streamFailed(previous, state)) return;
-            if (error != nullptr) std::fprintf(stderr, "[声] 再生のストリームが失敗しました: %s\n", error);
-            static_cast<VoiceCheck*>(data)->playFailed_ = true;
+            auto& failure = static_cast<VoiceCheck*>(data)->playFailure_;
+            if (failure.reason != nullptr) return;
+            failure.reason = state == PW_STREAM_STATE_ERROR ? "stream_error" : "disconnected";
+            if (error != nullptr) std::snprintf(failure.detail, sizeof(failure.detail), "%s", error);
         };
         e.process = [](void* data) {
             auto* self = static_cast<VoiceCheck*>(data);
@@ -210,7 +216,10 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
     // node.virtual は付けない（録音は tracker にマイク使用中と数えてもらう）。target も付けない（既定の入力・出力）
     pw_stream* stream = pw_stream_new_simple(pw_thread_loop_get_loop(loop_), name, props,
                                              capture ? &recordEvents() : &playEvents(), this);
-    if (stream == nullptr) return nullptr;
+    if (stream == nullptr) {
+        diagnosticLog(LOG_WARNING, "event=voice.setup_failed stream=%s stage=create_stream errno=%d", name, errno);
+        return nullptr;
+    }
 
     uint8_t podBuffer[1024];
     spa_pod_builder builder;
@@ -227,19 +236,12 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
         pw_stream_connect(stream, capture ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
                           static_cast<pw_stream_flags>(flags), params, 1);
     if (result < 0) {
-        std::fprintf(stderr, "[声] pw_stream_connect に失敗: %s\n", std::strerror(-result));
+        diagnosticLog(LOG_WARNING, "event=voice.setup_failed stream=%s stage=connect code=%d detail=%s",
+                      name, result, std::strerror(-result));
         pw_stream_destroy(stream);
         return nullptr;
     }
     return stream;
-}
-
-void VoiceCheck::destroyStream(pw_stream*& stream) {
-    if (stream == nullptr || loop_ == nullptr) return;
-    pw_thread_loop_lock(loop_);
-    pw_stream_destroy(stream);
-    stream = nullptr;
-    pw_thread_loop_unlock(loop_);
 }
 
 bool VoiceCheck::startRecording(const MicState& settings, const std::function<bool()>& canRecord) {
@@ -247,7 +249,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden()) return false;
     if (recordStream_ != nullptr) return true;
-    stopPlayback();  // スピーカーから出した音を録らないように
+    finishPlayback("record_requested", false);  // スピーカーから出した音を録らないように
     if (!ensureLoop()) {
         error_ = VoiceError::Record;
         return false;
@@ -277,7 +279,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     recordBuffer_.assign(static_cast<size_t>(kVoiceMaxSec * kVoiceRate), 0);
     recordCount_ = 0;
     recordSkip_ = static_cast<size_t>(kWarmupSec * kVoiceRate);
-    recordFailed_ = false;
+    recordFailure_ = {};
     recordNoiseChecked_ = false;
     recordStartMode_.reset();
     recordProgressAt_ = nowSeconds();
@@ -308,14 +310,19 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
         return false;
     }
     if (activationResult < 0) {
-        std::fprintf(stderr, "[声] 録音の有効化に失敗: %s\n", std::strerror(-activationResult));
+        diagnosticLog(LOG_WARNING, "event=voice.setup_failed stream=record stage=activate code=%d detail=%s",
+                      activationResult, std::strerror(-activationResult));
     }
     if (recordStream_ == nullptr) {
         error_ = VoiceError::Record;
         return false;
     }
+    pending_.id = nextId_++;
     error_ = VoiceError::None;
-    std::fprintf(stderr, "[声] 録音を始めました（既定の入力・最大 %.0f 秒）\n", kVoiceMaxSec);
+    diagnosticLog(LOG_NOTICE, "event=voice.record_started clip=%llu input=%s selected_noise=%s",
+                  static_cast<unsigned long long>(pending_.id),
+                  !pending_.inputKnown ? "unknown" : pending_.externalMic ? "external" : "built_in",
+                  noiseModeName(pending_.noiseMode));
     return true;
 }
 
@@ -327,30 +334,49 @@ std::optional<NoiseMode> VoiceCheck::recordingNoiseMode() {
 }
 
 void VoiceCheck::stopRecording() {
+    finishRecording("user_stop", false);
+}
+
+void VoiceCheck::finishRecording(const char* reason, bool failed) {
     if (recordStream_ == nullptr) return;
     pw_thread_loop_lock(loop_);
     const size_t count = recordCount_;
+    const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
     pw_thread_loop_unlock(loop_);
+    std::optional<NoiseMode> endMode;
     if (count >= static_cast<size_t>(kMinClipSec * kVoiceRate) && !pending_.externalMic) {
-        const auto endMode = recordingNoiseMode();
+        endMode = recordingNoiseMode();
         if (endMode && (!recordNoiseChecked_ || endMode == recordStartMode_)) {
             pending_.steadyDbKnown = pending_.steadyDbKnown && *endMode == pending_.noiseMode;
             pending_.noiseMode = *endMode;
             pending_.noiseKnown = true;
         }
     }
-    destroyStream(recordStream_);
+    pw_thread_loop_lock(loop_);
+    const StreamFailure failure = recordFailure_;
+    pw_stream_destroy(recordStream_);
+    recordStream_ = nullptr;
+    pw_thread_loop_unlock(loop_);
+    if (failure.reason) reason = failure.reason;
+    if (failed || failure.reason) {
+        diagnosticLog(LOG_WARNING, "event=voice.record_interrupted clip=%llu reason=%s detail=%s",
+                      static_cast<unsigned long long>(pending_.id), reason, failure.detail);
+    }
     auto clip = std::make_shared<VoiceClip>(pending_);
     clip->samples.assign(recordBuffer_.begin(), recordBuffer_.begin() + static_cast<long>(count));
     recordBuffer_.clear();
     recordBuffer_.shrink_to_fit();
     if (clip->seconds() < kMinClipSec) {
-        std::fprintf(stderr, "[声] 録音を止めました（短すぎるので残しません）\n");
+        diagnosticLog(LOG_NOTICE, "event=voice.record_finished clip=%llu outcome=too_short reason=%s frames=%zu",
+                      static_cast<unsigned long long>(clip->id), reason, count);
         return;
     }
-    clip->id = nextId_++;
     buildWave(*clip);
-    std::fprintf(stderr, "[声] 録音を止めました（%.1f 秒・ピーク %.1f dBFS）\n", clip->seconds(), clip->peakDb);
+    diagnosticLog(LOG_NOTICE, "event=voice.record_finished clip=%llu node=%u outcome=retained reason=%s"
+                  " frames=%zu peak_dbfs=%.1f noise_start=%s noise_end=%s",
+                  static_cast<unsigned long long>(clip->id), nodeId, reason, count, clip->peakDb,
+                  recordStartMode_ ? noiseModeName(*recordStartMode_) : "unverified",
+                  endMode ? noiseModeName(*endMode) : "unverified");
     clips_.push_front(clip);
     while (clips_.size() > kVoiceHistory) {
         if (playingId() == clips_.back()->id) stopPlayback();
@@ -360,8 +386,8 @@ void VoiceCheck::stopRecording() {
 
 bool VoiceCheck::play(uint64_t id) {
     exported_ = false;
-    stopRecording();
-    stopPlayback();
+    finishRecording("playback_requested", false);
+    finishPlayback("new_playback", false);
     std::shared_ptr<const VoiceClip> clip;
     for (const auto& c : clips_) {
         if (c->id == id) clip = c;
@@ -375,7 +401,7 @@ bool VoiceCheck::play(uint64_t id) {
     playPos_ = 0;
     playFlushed_ = false;
     playDrained_ = false;
-    playFailed_ = false;
+    playFailure_ = {};
     playProgressAt_ = nowSeconds();
     playDeadline_ = playProgressAt_ + clip->seconds() + kNoProgressSec + kDrainTimeoutSec;
     pw_thread_loop_lock(loop_);
@@ -387,72 +413,88 @@ bool VoiceCheck::play(uint64_t id) {
         return false;
     }
     error_ = VoiceError::None;
-    std::fprintf(stderr, "[声] 再生を始めました（%.1f 秒・既定の出力）\n", clip->seconds());
+    diagnosticLog(LOG_NOTICE, "event=voice.play_started clip=%llu frames=%zu",
+                  static_cast<unsigned long long>(clip->id), clip->samples.size());
     return true;
 }
 
 void VoiceCheck::stopPlayback() {
+    finishPlayback("user_stop", false);
+}
+
+void VoiceCheck::finishPlayback(const char* reason, bool failed) {
     if (playStream_ == nullptr) return;
-    destroyStream(playStream_);
+    const auto clipId = static_cast<unsigned long long>(playingId());
+    pw_thread_loop_lock(loop_);
+    const StreamFailure failure = playDrained_ ? StreamFailure{} : playFailure_;
+    const size_t frames = playPos_;
+    pw_stream_destroy(playStream_);
+    playStream_ = nullptr;
+    pw_thread_loop_unlock(loop_);
     playClip_.reset();
+    if (failure.reason) reason = failure.reason;
+    const bool interrupted = failed || failure.reason;
+    diagnosticLog(interrupted ? LOG_WARNING : LOG_NOTICE,
+                  "event=voice.play_finished clip=%llu reason=%s frames=%zu detail=%s",
+                  clipId, reason, frames, failure.detail);
 }
 
 void VoiceCheck::shutdown() {
-    const bool wasBusy = busy();
-    stopRecording();
-    stopPlayback();
+    finishRecording("shutdown", false);
+    finishPlayback("shutdown", false);
     if (loop_ != nullptr) {
         pw_thread_loop_stop(loop_);
         pw_thread_loop_destroy(loop_);
         loop_ = nullptr;
-        std::fprintf(stderr, "[声] PipeWire のストリームとスレッドを片付けました%s\n", wasBusy ? "（録音・再生を止めました）" : "");
     }
 }
 
 bool VoiceCheck::update() {
     if (loop_ == nullptr) return false;
     bool full = false;
-    bool recordFailed = false;
+    const char* recordFailure = nullptr;
     bool checkRecordingNoise = false;
     bool playDone = false;
-    bool playFailed = false;
+    const char* playFailure = nullptr;
     pw_thread_loop_lock(loop_);
     const double now = nowSeconds();
     if (recordStream_ != nullptr) {
         full = recordCount_ == recordBuffer_.size();
-        recordFailed = !full && (recordFailed_ || now >= recordDeadline_ ||
-                                 now - recordProgressAt_ >= kNoProgressSec);
+        if (!full) {
+            recordFailure = recordFailure_.reason;
+            if (!recordFailure && now - recordProgressAt_ >= kNoProgressSec)
+                recordFailure = recordSkip_ == static_cast<size_t>(kWarmupSec * kVoiceRate)
+                    ? "no_initial_frames" : "no_frame_progress";
+            if (!recordFailure && now >= recordDeadline_) recordFailure = "deadline";
+        }
         checkRecordingNoise = recordCount_ > 0 && !recordNoiseChecked_ && !pending_.externalMic;
     }
     if (playStream_ != nullptr) {
         playDone = playDrained_;
         const bool stalled = playFlushed_ ? now - playFlushedAt_ >= kDrainTimeoutSec
                                           : now - playProgressAt_ >= kNoProgressSec;
-        playFailed = !playDone && (playFailed_ || stalled || now >= playDeadline_);
+        if (!playDone) {
+            playFailure = playFailure_.reason;
+            if (!playFailure && stalled) playFailure = playFlushed_ ? "drain_timeout" : "no_frame_progress";
+            if (!playFailure && now >= playDeadline_) playFailure = "deadline";
+        }
     }
     pw_thread_loop_unlock(loop_);
 
-    if (checkRecordingNoise && !full && !recordFailed) {
+    if (checkRecordingNoise && !full && !recordFailure) {
         recordNoiseChecked_ = true;
         recordStartMode_ = recordingNoiseMode();
     }
 
     bool changed = false;
-    if (full || recordFailed) {
-        stopRecording();
-        if (recordFailed) {
-            std::fprintf(stderr, "[声] 録音が中断されました\n");
-            error_ = VoiceError::Record;
-        }
+    if (full || recordFailure) {
+        finishRecording(full ? "time_limit" : recordFailure, recordFailure != nullptr);
+        if (recordFailure) error_ = VoiceError::Record;
         changed = true;
     }
-    if (playDone || playFailed) {
-        if (playDone) std::fprintf(stderr, "[声] 再生が終わりました\n");
-        stopPlayback();
-        if (playFailed) {
-            std::fprintf(stderr, "[声] 再生が中断されました\n");
-            error_ = VoiceError::Play;
-        }
+    if (playDone || playFailure) {
+        finishPlayback(playDone ? "drained" : playFailure, playFailure != nullptr);
+        if (playFailure) error_ = VoiceError::Play;
         changed = true;
     }
     return changed;
@@ -461,11 +503,13 @@ bool VoiceCheck::update() {
 void VoiceCheck::exportRecording(const VoiceClip& clip) {
     try {
         const auto path = exportVoiceWav(clip);
-        std::fprintf(stderr, "[voice] Exported WAV: %s\n", path.c_str());
+        diagnosticLog(LOG_NOTICE, "event=voice.exported clip=%llu file=%s",
+                      static_cast<unsigned long long>(clip.id), path.filename().c_str());
         error_ = VoiceError::None;
         exported_ = true;
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "[voice] WAV export failed: %s\n", error.what());
+        diagnosticLog(LOG_WARNING, "event=voice.export_failed clip=%llu detail=%s",
+                      static_cast<unsigned long long>(clip.id), error.what());
         error_ = VoiceError::Export;
         exported_ = false;
     }

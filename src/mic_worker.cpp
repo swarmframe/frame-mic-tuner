@@ -1,5 +1,6 @@
 // ワーカースレッドの実装。
 #include "mic_worker.h"
+#include "diagnostics.h"
 
 #include <pipewire/pipewire.h>
 #include <signal.h>
@@ -42,6 +43,30 @@ MicCommand MicCommand::setDefault(bool output, const AudioEndpoint& endpoint) {
 }
 
 namespace {
+
+void logNoiseSelection(const char* source, NoiseMode requested, const MicState& readback, MicError error) {
+    const char* result = "write_or_readback_failed";
+    switch (error) {
+        case MicError::None: result = "accepted"; break;
+        case MicError::WriteXiphRnnUnavailable:
+        case MicError::WriteFftV2Unavailable: result = "filter_unavailable"; break;
+        case MicError::WriteXiphRnn: result = "filter_activation_failed"; break;
+        case MicError::WriteSteady: result = "steady_filter_failed"; break;
+        default: break;
+    }
+    const char* route = "unknown";
+    switch (readback.noiseRoute) {
+        case NoiseRoute::Active: route = "active"; break;
+        case NoiseRoute::Idle: route = "idle"; break;
+        case NoiseRoute::Unavailable: route = "unavailable"; break;
+        case NoiseRoute::Unfiltered: route = "unfiltered"; break;
+        case NoiseRoute::Unknown: break;
+    }
+    diagnosticLog(error == MicError::None ? LOG_NOTICE : LOG_WARNING,
+                  "event=filter.selection source=%s outcome=%s requested=%s readback=%s readback_route=%s",
+                  source, result, noiseModeName(requested),
+                  readback.nsKnown || readback.hasNoiseSelector ? noiseModeName(readback.noiseMode()) : "unknown", route);
+}
 
 /**
  * 出口とマイクの一覧を読む。pw-dump を読めなければ、既定の名前だけでも pw-metadata から入れておく
@@ -498,6 +523,9 @@ void MicWorker::run() {
             lock.lock();
             if (stop_) break;
             if (!outputMatches) {
+                if (command.kind == MicCommand::Kind::SetNoiseMode || command.kind == MicCommand::Kind::ApplySettings)
+                    diagnosticLog(LOG_NOTICE, "event=filter.selection_skipped reason=output_no_longer_verified requested=%s",
+                                  noiseModeName(command.mode));
                 lastSkippedWrite_ = ++completed_;
                 store(state_);
                 nextDefaultPoll = Clock::now();
@@ -529,6 +557,7 @@ void MicWorker::run() {
             if (command.kind == MicCommand::Kind::SetNoiseMode) {
                 const MicError error = writeNoiseMode(command.mode, before);
                 MicState fresh = readMicState(true);
+                logNoiseSelection("panel", command.mode, fresh, error);
                 fresh.devices = before.devices;
                 lock.lock();
                 fresh.writeError = error;
@@ -591,6 +620,8 @@ void MicWorker::run() {
                     // frame-mic-tuner-denoise.service が動いていないときは、動きだしてノードが見つかりしだいかける
                 }
                 MicState fresh = readMicState(true);
+                if (!skip || command.mode != before.noiseMode() || noiseError != MicError::None)
+                    logNoiseSelection("profile", command.mode, fresh, noiseError);
                 fresh.devices = before.devices;
                 lock.lock();
                 if (checksNoiseRoute(command.mode)) {
@@ -759,8 +790,8 @@ void MicWorker::run() {
                 --settingsRetries;
                 std::fprintf(stderr, "[マイク] 設定をまだ読めていないので、読み直します\n");
             } else {
-                std::fprintf(stderr, "[出口] 既定が変わりました: 出力 %s・入力 %s\n", sink.empty() ? "（なし）" : sink.c_str(),
-                             source.empty() ? "（なし）" : source.c_str());
+                diagnosticLog(LOG_NOTICE, "event=mic.default_changed output=%s input=%s",
+                              sink.empty() ? "none" : sink.c_str(), source.empty() ? "none" : source.c_str());
             }
             lock.unlock();
             MicState fresh = readMicState(false);
@@ -795,7 +826,10 @@ void MicWorker::run() {
             if (sameOutput) {
                 if (!before.hasNoiseSelector) fresh = readMicState(false);
                 const MicError error = writeNoiseMode(pendingNoiseMode, fresh, true);
-                if (error != pendingNoiseError) fresh = readMicState(false);
+                if (error != pendingNoiseError) {
+                    fresh = readMicState(false);
+                    logNoiseSelection("retry", pendingNoiseMode, fresh, error);
+                }
                 fresh.devices = before.devices;
                 fresh.autostart = before.autostart;
                 fresh.writeError = before.writeError == pendingNoiseError ? error : before.writeError;

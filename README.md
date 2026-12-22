@@ -168,6 +168,8 @@ Run `just logs` in the repository on your computer with Python 3 and OpenSSH ins
 
 Each run saves a bundle under `temp/logs/<UTC timestamp>/` with application and audio service logs, the PipeWire graph, WirePlumber settings, a sample of live audio node statistics, app configuration and install state, and previously exported WAVs in `recordings/`. See `manifest.json` for the collection results. To diagnose a live route, reproduce the issue and run the command while the microphone is still in use. The bundle is streamed over SSH without writing temporary files on the headset.
 
+Start with `diagnostics/summary.json` for service status, the tracker's readiness flag, and the warnings observed during the collection window. `diagnostics/events.txt` lists up to 2,000 app-specific events from the past seven days of accessible journal history. A verified route confirms that active recording streams reach the built-in microphone through any selected custom filters. For a voice check, use the overlay PID and clip ID to follow the recording through playback and WAV export. Export events include the WAV filename.
+
 ## Privacy
 
 - Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the devices, EC/AGC, noise mode, and available parameters at the start of recording. The headset keeps the 20 most recent exports and removes them on uninstall.

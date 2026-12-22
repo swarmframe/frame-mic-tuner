@@ -84,6 +84,10 @@ local noise_fallback = false
 local trial_mode, trial_base, trial_generation = 0, 0, 0
 local frame_recorders = {}
 local selected_ec, selected_ns
+local requested_noise, policy_noise, requested_echo
+local missing_ec_node, missing_noise_node
+local diagnosed_plan, diagnosed_noise, diagnosed_echo
+local bypass_checks = 0
 
 -- フィルターのノード（Valve の設定で steamos.mic_filter = true が付いているもの）
 local filters_om = ObjectManager {
@@ -255,7 +259,8 @@ local function node_generation (names)
   local ids = {}
   for i, name in ipairs (names) do
     local node = audio_nodes:lookup { Constraint { "node.name", "=", name } }
-    if not node or node:get_state () == "error" then return nil end
+    if not node then return nil, name .. ":missing" end
+    if node:get_state () == "error" then return nil, name .. ":error" end
     ids[i] = node.properties ["object.serial"] or node.properties ["object.id"]
   end
   return table.concat (ids, ":")
@@ -339,7 +344,7 @@ local function recording_routes ()
     end
     return true
   end
-  return connected_recordings, ec_playback_linked or #monitored == 0
+  return connected_recordings, ec_playback_linked or #monitored == 0, #monitored
 end
 
 -- すべてのフィルターを今の状態に合わせる
@@ -349,23 +354,54 @@ local function watch_recording_route ()
     route_timer = false
     return false
   end
-  local routes, ec_playback_linked = recording_routes ()
+  local routes, ec_playback_linked, monitored = recording_routes ()
   local ec_ok = not selected_ec or (ec_playback_linked and routes (OWN_EC_SOURCE))
   local ns_ok = not selected_ns or routes (selected_ns)
   route_ready = ec_ok and ns_ok and routes ()
   if route_ready then
     route_failures = 0
+    bypass_checks = 0
+    -- The route check also succeeds with no matching recorders. Only publish
+    -- positive link evidence after inspecting at least one recording path.
+    if monitored > 0 and (diagnosed_plan ~= route_plan or diagnosed_noise ~= requested_noise or
+        diagnosed_echo ~= requested_echo) then
+      local ec_reason = requested_echo and (not ec_pair and "nodes_unavailable" or ec_fallback and "link_failed")
+      local ns_reason = requested_noise ~= policy_noise and (not noise_pair and "nodes_unavailable" or "link_failed")
+      local degraded = ec_reason or ns_reason or bypass_filters
+      local log = degraded and Log.warning or Log.notice
+      log (("frame-mic-diag level=%s event=route.verified recorders=%d noise_requested=%d noise_policy=%d" ..
+          " custom_noise=%s custom_ec=%s noise_fallback=%s ec_fallback=%s bypass=%s"
+          .. " noise_node_issue=%s ec_node_issue=%s"):format (
+          degraded and "warning" or "notice", monitored, requested_noise, policy_noise, selected_ns or "none",
+          tostring (not not selected_ec), ns_reason or "none", ec_reason or "none", tostring (bypass_filters),
+          missing_noise_node or "none", missing_ec_node or "none"))
+      diagnosed_plan, diagnosed_noise, diagnosed_echo = route_plan, requested_noise, requested_echo
+    end
     if not tracker_ready then apply_all () end
-  elseif not bypass_filters then
+  elseif bypass_filters then
+    if bypass_checks < 4 then
+      bypass_checks = bypass_checks + 1
+      if bypass_checks == 4 then
+        Log.warning (("frame-mic-diag level=warning event=route.unverified reason=bypass_did_not_reconnect recorders=%d")
+            :format (monitored))
+        diagnosed_plan = nil
+      end
+    end
+  else
     route_failures = route_failures + 1
     if route_failures == 4 then
       if not ec_ok or not ns_ok then
         ec_fallback = ec_fallback or not ec_ok
         noise_fallback = noise_fallback or not ns_ok
-        Log.warning ("Frame Mic Tuner: custom microphone filter did not link; restoring the SteamOS filter")
+        Log.warning (("frame-mic-diag level=warning event=route.fallback recorders=%d noise_requested=%d" ..
+            " custom_noise=%s noise_link_ok=%s custom_ec=%s ec_link_ok=%s ec_reference_linked=%s"):format (
+            monitored, requested_noise, selected_ns or "none", tostring (ns_ok), tostring (not not selected_ec), tostring (ec_ok),
+            tostring (ec_playback_linked)))
       else
         bypass_filters = true
-        Log.warning ("Frame Mic Tuner: microphone path did not reconnect; bypassing filters for this recording")
+        bypass_checks = 0
+        Log.warning (("frame-mic-diag level=warning event=route.bypassed reason=capture_path_unlinked recorders=%d")
+            :format (monitored))
       end
       apply_all ()
     end
@@ -385,16 +421,22 @@ apply_all = function ()
   local mode = trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base and trial_mode or noise_mode ()
   local filter = NS_FILTERS[mode]
   local ec = state.stream_count > 0 and Settings.get_boolean (ECHO_KEY) and Settings.get_boolean (GAIN_KEY) == false
-  local pair = ec and node_generation (OWN_EC_NODES)
+  requested_noise, requested_echo = mode, ec
+  local pair = ec
+  missing_ec_node, missing_noise_node = nil, nil
+  if ec then pair, missing_ec_node = node_generation (OWN_EC_NODES) end
   if pair ~= ec_pair then ec_pair, ec_fallback = pair, false end
-  pair = recording and filter and node_generation ({ filter.source, filter.capture }) or nil
+  pair = nil
+  if recording and filter then pair, missing_noise_node = node_generation ({ filter.source, filter.capture }) end
   if pair ~= noise_pair then
     noise_pair, noise_fallback = pair, false
   end
   if not recording then
     bypass_filters, route_ready, frame_recorders = false, false, {}
+    diagnosed_plan, bypass_checks = nil, 0
   end
   if recording and filter and (not noise_pair or noise_fallback) then mode = 2 end
+  policy_noise = mode
   selected_ec = not bypass_filters and ec_pair and not ec_fallback
   selected_ns = not bypass_filters and NS_FILTERS[mode] and NS_FILTERS[mode].source or nil
   local plan = table.concat ({ tostring(selected_ec and ec_pair or false),
@@ -437,6 +479,7 @@ apply_all = function ()
       end
       Core.update_properties { ["frame-mic.tracker-ready"] = "true" }
       tracker_ready = true
+      Log.notice ("frame-mic-diag level=notice event=tracker.ready stage=metadata_readback")
     end)
   end
 end

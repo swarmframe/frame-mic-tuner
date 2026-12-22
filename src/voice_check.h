@@ -140,6 +140,10 @@ public:
     const std::deque<std::shared_ptr<const VoiceClip>>& clips() const { return clips_; }
 
 private:
+    struct StreamFailure {
+        const char* reason = nullptr;
+        char detail[160] = {};
+    };
     pw_thread_loop* loop_ = nullptr;
     VoiceError error_ = VoiceError::None;
     bool exported_ = false;
@@ -151,7 +155,7 @@ private:
     std::vector<int16_t> recordBuffer_;  ///< 上限ぶんを先に確保しておく（PipeWire のスレッドで確保しない）
     size_t recordCount_ = 0;
     size_t recordSkip_ = 0;     ///< つないだ直後に捨てる残り（フィルターが入るまでの切り替わり）
-    bool recordFailed_ = false;
+    StreamFailure recordFailure_;
     double recordProgressAt_ = 0.0;
     double recordDeadline_ = 0.0;
     bool recordNoiseChecked_ = false;
@@ -165,7 +169,7 @@ private:
     size_t playPos_ = 0;
     bool playFlushed_ = false;
     bool playDrained_ = false;
-    bool playFailed_ = false;
+    StreamFailure playFailure_;
     double playProgressAt_ = 0.0;
     double playDeadline_ = 0.0;
     double playFlushedAt_ = 0.0;
@@ -176,11 +180,8 @@ private:
      */
     bool ensureLoop();
 
-    /**
-     * ストリームを壊す（ループのロックを取って）。
-     * @param stream 壊すストリーム（nullptr にする）
-     */
-    void destroyStream(pw_stream*& stream);
+    void finishRecording(const char* reason, bool failed);
+    void finishPlayback(const char* reason, bool failed);
     std::optional<NoiseMode> recordingNoiseMode();
 
     /**

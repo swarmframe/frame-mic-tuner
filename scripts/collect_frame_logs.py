@@ -144,6 +144,11 @@ def collect_journal(bundle):
     bundle.command("journal/session-current-boot.txt", (*journal, "-b", "-n", "6000", *related), timeout=20)
     bundle.command("journal/session-previous-boot.txt", (*journal, "-b", "-1", "-n", "2000", *related), timeout=20)
     bundle.command("journal/app-executable.txt", (*journal, "-n", "1500", f"_EXE={INSTALL.resolve()}"))
+    # Query by UID across accessible journals. The tagged overlay events also
+    # arrive via syslog when Steam launched it outside the app's user unit.
+    bundle.command("diagnostics/events.txt",
+                   ("journalctl", "--no-pager", "--quiet", "-o", "short-iso-precise",
+                    "--since=-7days", "-n", "2000", "--grep=frame-mic-diag level=", f"_UID={os.getuid()}"), timeout=20)
     bundle.command("journal/app-crashes.txt", ("coredumpctl", "--no-pager", "list", APP))
 
 
@@ -216,7 +221,7 @@ def collect(bundle):
     collect_recordings(bundle)
     collect_graph(bundle)
 
-    properties = "LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,Result,NRestarts,ExecMainStatus,ControlGroup"
+    properties = "Id,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,Result,NRestarts,ExecMainStatus,ControlGroup"
     bundle.command("system/user-unit-status.txt", (*USERCTL, "status", "-n", "25", *SESSION_UNITS))
     bundle.command("system/user-unit-properties.txt", (*USERCTL, "show", "--property", properties, *SESSION_UNITS))
     bundle.command("system/user-unit-files.txt", (*USERCTL, "cat", *SESSION_UNITS))

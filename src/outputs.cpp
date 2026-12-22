@@ -2,6 +2,7 @@
 #include "outputs.h"
 
 #include "command.h"
+#include "diagnostics.h"
 #include "json.h"
 #include "mic_state.h"
 
@@ -332,11 +333,16 @@ std::string shortDeviceName(const std::string& name) {
 bool readDefaultNames(std::string& sink, std::string& source) {
     const std::vector<std::string> argv = {"pw-metadata", "-n", "default"};
     const CommandResult result = runCommand(argv);
-    if (!result.ok()) {
-        std::fprintf(stderr, "[出口] 既定を読めません: %s\n", describeCommand(argv, result).c_str());
-        return false;
+    const bool found = result.ok() && parseDefaultMetadata(result.out, sink, source);
+    const char* status = !result.ok() ? "command_failed" : !found ? "absent"
+        : sink.empty() ? "no_sink" : source.empty() ? "no_source" : "ready";
+    static thread_local DiagnosticState defaultsHealth;
+    if (defaultsHealth.changed(status)) {
+        diagnosticLog(found && !sink.empty() && !source.empty() ? LOG_NOTICE : LOG_WARNING,
+                      "event=mic.defaults outcome=%s detail=%s", status,
+                      result.ok() ? "" : describeCommand(argv, result).c_str());
     }
-    return parseDefaultMetadata(result.out, sink, source);
+    return found;
 }
 
 AudioDevices readAudioDevices() {

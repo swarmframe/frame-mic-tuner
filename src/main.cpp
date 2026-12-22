@@ -2,6 +2,7 @@
 // 切り替えは「wpctl settings --save」だけで行う（PipeWire・WirePlumber の再起動・amixer の書き換えはしない）。
 #include "command.h"
 #include "config.h"
+#include "diagnostics.h"
 #include "draw.h"
 #include "i18n.h"
 #include "keep_awake.h"
@@ -129,10 +130,10 @@ struct Options {
 
 /**
  * SIGTERM / SIGINT を受けたら止める印をつける。
- * @param signal 受けたシグナル（使わない）
+ * @param signal 受けたシグナル
  */
-void onSignal(int /*signal*/) {
-    gStopRequested = 1;
+void onSignal(int signal) {
+    gStopRequested = signal;
 }
 
 /**
@@ -2146,12 +2147,15 @@ bool startedByOwnService() {
  * @return 終了コード
  */
 int runOverlay(const Options& options) {
+    openlog("frame-mic-tuner", LOG_PID, LOG_USER);
+    overlayDiagnostics = true;
+    const bool fromService = startedByOwnService();
     int lockFd = -1;
     pid_t holderPid = 0;
     if (!acquireInstanceLock(lockFd, holderPid)) {
         // systemd（Restart=always）から起動されたのに常駐がいるときは、5 秒ごとにパネルが開き続けないよう
         // 知らせを送らずに、起動し直されない終了コードで静かに終わる
-        if (startedByOwnService()) {
+        if (fromService) {
             std::fprintf(stderr, "[起動] すでに常駐しています（PID %d）。サービスからの起動なので何もせずに終わります\n",
                          static_cast<int>(holderPid));
             return kExitCodeUserQuit;
@@ -2165,6 +2169,8 @@ int runOverlay(const Options& options) {
                      static_cast<int>(holderPid));
         return 1;
     }
+    diagnosticLog(LOG_NOTICE, "event=overlay.start version=%s launcher=%s", FRAME_MIC_TUNER_VERSION,
+                  fromService ? "service" : "direct");
 
     Config config = loadConfigOrDefault(options.configPath);
     FontSet fonts;
@@ -2195,7 +2201,8 @@ int runOverlay(const Options& options) {
             configPathRecorded = true;
         }
         std::string error;
-        if (!saveConfig(options.configPath, config, error)) std::fprintf(stderr, "[設定] 保存に失敗: %s\n", error.c_str());
+        if (!saveConfig(options.configPath, config, error))
+            diagnosticLog(LOG_WARNING, "event=config.save_failed detail=%s", error.c_str());
     };
     VoiceCheck voice;
     // 音の頭切れを防ぐ: USB のイヤホン変換などへ、聞こえない音を流し続ける（アプリが動いている間だけ。閉じている間も）
@@ -2218,11 +2225,9 @@ int runOverlay(const Options& options) {
         const VrOverlay::ConnectResult result = vr.connect(panel.width(), panel.height(), message);
         if (result == VrOverlay::ConnectResult::Ok) break;
         if (message != lastMessage) {
-            if (result == VrOverlay::ConnectResult::NotRunning) {
-                std::fprintf(stderr, "[VR] SteamVR が起動していないので待ちます（3 秒おきに再試行）\n");
-            } else {
-                std::fprintf(stderr, "[VR] 接続に失敗: %s（3 秒後に再試行）\n", message.c_str());
-            }
+            const bool waiting = result == VrOverlay::ConnectResult::NotRunning;
+            diagnosticLog(waiting ? LOG_NOTICE : LOG_WARNING, "event=overlay.connect outcome=%s detail=%s",
+                          waiting ? "waiting_for_steamvr" : "failed", message.c_str());
             lastMessage = message;
         }
         sleepInterruptible(3.0);
@@ -2233,10 +2238,11 @@ int runOverlay(const Options& options) {
     }
     if (gStopRequested) {
         worker.stop();
+        diagnosticLog(LOG_NOTICE, "event=overlay.stop reason=signal signal=%d stage=connecting", int(gStopRequested));
         if (lockFd >= 0) ::close(lockFd);
         return 0;
     }
-    std::fprintf(stderr, "[VR] SteamVR につながりました\n");
+    diagnosticLog(LOG_NOTICE, "event=overlay.connect outcome=connected");
     MicState state;
     uint64_t drawnVersion = worker.snapshot(state);
     if (outputSync.update(state, config, todayText())) saveNow();  // ワーカーが SteamVR を待つ間に読み終えていたとき
@@ -2277,6 +2283,7 @@ int runOverlay(const Options& options) {
     bool wasVisible = false;
     bool firstSubmit = true;
     bool userQuit = false;
+    const char* stopReason = "signal";
     // プリセット: 書き込みと読み直しが終わるまで（受付番号まで終わるまで）、押したカードを選択中の見た目で保つ
     uint64_t presetTicket = 0;
     /**
@@ -2689,14 +2696,17 @@ int runOverlay(const Options& options) {
         const VrEvents events = vr.pollEvents();
         // SteamVR 自体の終了（VREvent_Quit）は終了コード 0。ダッシュボードのアイコンの「閉じる」
         // （VREvent_OverlayClosed）はユーザーの終了なので、「終了」と同じく終了コード 3
-        if (events.quit) break;
+        if (events.quit) {
+            stopReason = "steamvr_quit";
+            break;
+        }
         if (events.closeRequested) {
             std::fprintf(stderr, "[VR] ダッシュボードの「閉じる」で終了します\n");
             userQuit = true;
             break;
         }
         if (!vr.steamVrAlive()) {
-            std::fprintf(stderr, "[VR] vrserver がいなくなったので終了します\n");
+            stopReason = "vrserver_lost";
             break;
         }
 
@@ -2802,6 +2812,7 @@ int runOverlay(const Options& options) {
         const auto presented = vr.presentTextures();
         if (presented.panel == OverlayTexture::PresentResult::Presented && firstSubmit) {
             firstSubmit = false;
+            diagnosticLog(LOG_NOTICE, "event=overlay.texture outcome=presented");
             vr.logOverlayState("パネルの画像を送った後");
         }
         thumbnailPending |= presented.thumbnail == OverlayTexture::PresentResult::Rejected;
@@ -2818,7 +2829,8 @@ int runOverlay(const Options& options) {
     keepAwake.shutdown();  // 聞こえない音を止める
     vr.shutdown();
     worker.stop();
-    std::fprintf(stderr, "[VR] 終了しました\n");
+    diagnosticLog(std::string_view(stopReason) == "vrserver_lost" ? LOG_WARNING : LOG_NOTICE,
+                  "event=overlay.stop reason=%s signal=%d", userQuit ? "user_quit" : stopReason, int(gStopRequested));
     if (lockFd >= 0) ::close(lockFd);
     // ユーザーが終了したときは、systemd（Restart=always）に起動し直させないよう決まった終了コードにする
     return userQuit ? kExitCodeUserQuit : 0;

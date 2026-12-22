@@ -1,5 +1,6 @@
 // OpenVR との接続とオーバーレイの実装。
 #include "vr_overlay.h"
+#include "diagnostics.h"
 
 #include "openvr.h"
 
@@ -182,14 +183,14 @@ bool VrOverlay::createDashboardOverlay(std::string& message) {
 OverlayRepair VrOverlay::ensureOverlay() {
     if (!connected_ || vulkan_.lost()) {
         if (connected_) {
-            std::fprintf(stderr, "[VR] 自己修復: Vulkan デバイスを失ったのでつなぎ直します\n");
+            diagnosticLog(LOG_WARNING, "event=overlay.repair outcome=started reason=vulkan_device_lost");
             reopenAfterRecovery_ = panelVisible();
             shutdown();
         }
         std::string message;
         if (connect(panelWidth_, panelHeight_, message) != ConnectResult::Ok) {
             if (message != lastRepairMessage_) {
-                std::fprintf(stderr, "[VR] 自己修復: 接続に失敗: %s\n", message.c_str());
+                diagnosticLog(LOG_WARNING, "event=overlay.repair outcome=failed stage=reconnect detail=%s", message.c_str());
                 lastRepairMessage_ = message;
             }
             return OverlayRepair::Failed;
@@ -198,6 +199,7 @@ OverlayRepair VrOverlay::ensureOverlay() {
         lastRepairMessage_.clear();
         if (reopenAfterRecovery_) showPanel();
         reopenAfterRecovery_ = false;
+        diagnosticLog(LOG_NOTICE, "event=overlay.repair outcome=recreated");
         return OverlayRepair::Repaired;
     }
     vr::IVROverlay* overlay = vr::VROverlay();
@@ -205,7 +207,7 @@ OverlayRepair VrOverlay::ensureOverlay() {
     const vr::EVROverlayError findError = overlay->FindOverlay(kDashboardKey, &found);
     const OverlayHealth health = judgeOverlay(findError == vr::VROverlayError_None, found, dashboardHandle_);
     if (health == OverlayHealth::Alive) {
-        if (repairFailing_) std::fprintf(stderr, "[VR] 自己修復: オーバーレイが戻っています\n");
+        if (repairFailing_) diagnosticLog(LOG_NOTICE, "event=overlay.repair outcome=found");
         repairFailing_ = false;
         return OverlayRepair::Ok;
     }
@@ -219,8 +221,7 @@ OverlayRepair VrOverlay::ensureOverlay() {
                       static_cast<unsigned long long>(dashboardHandle_), static_cast<unsigned long long>(found));
     }
     if (!repairFailing_) {
-        std::fprintf(stderr, "[VR] 自己修復: ダッシュボードのオーバーレイが SteamVR から消えています（%s）。作り直します\n",
-                     reason);
+        diagnosticLog(LOG_WARNING, "event=overlay.repair outcome=started reason=overlay_missing detail=%s", reason);
     }
     // 古いハンドル（自分のもの）を片付ける。消えている前提なので、エラーは無視する。
     // 別のハンドルがキーを持っていても、それには触らない（自分のハンドルだけを消す）
@@ -236,7 +237,7 @@ OverlayRepair VrOverlay::ensureOverlay() {
     if (!createDashboardOverlay(message)) {
         // KeyInUse（別のプロセスが同じキーを持っている）などは、相手を消さずに次の確かめで再試行する
         if (!repairFailing_ || message != lastRepairMessage_) {
-            std::fprintf(stderr, "[VR] 自己修復: 作り直せません（%s）。次の確かめで再試行します\n", message.c_str());
+            diagnosticLog(LOG_WARNING, "event=overlay.repair outcome=failed stage=create detail=%s", message.c_str());
         }
         repairFailing_ = true;
         lastRepairMessage_ = message;
@@ -246,7 +247,7 @@ OverlayRepair VrOverlay::ensureOverlay() {
     lastRepairMessage_.clear();
     lastPanelError_.clear();
     lastThumbnailError_.clear();
-    std::fprintf(stderr, "[VR] 自己修復: ダッシュボードのオーバーレイを作り直しました\n");
+    diagnosticLog(LOG_NOTICE, "event=overlay.repair outcome=recreated");
     return OverlayRepair::Repaired;
 }
 
