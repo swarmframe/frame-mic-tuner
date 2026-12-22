@@ -2,7 +2,7 @@
 
 A SteamVR dashboard panel for the Steam Frame that switches the headset microphone's echo cancellation and noise filter while you're wearing it. Turn echo cancellation off when you use earphones, so quiet sounds like mouth noises come through clearly, and back on when you use the Frame's speakers, so their sound doesn't leak into your mic. A built-in voice check records a few seconds of what apps actually hear, so you can compare settings on the spot.
 
-[日本語](README.ja.md) · [简体中文](README.sc.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md)
+[简体中文](README.sc.md)
 
 | Quick (presets) | Fine-tune |
 |---|---|
