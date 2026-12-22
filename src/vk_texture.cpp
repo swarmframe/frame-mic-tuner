@@ -203,6 +203,7 @@ void VulkanContext::destroy() {
     queue_ = VK_NULL_HANDLE;
     physicalDevice_ = VK_NULL_HANDLE;
     instance_ = VK_NULL_HANDLE;
+    lost_ = false;
 }
 
 uint32_t VulkanContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const {
@@ -216,6 +217,13 @@ uint32_t VulkanContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags 
 
 OverlayTexture::~OverlayTexture() {
     destroy();
+}
+
+bool OverlayTexture::check(VkResult result, const char* operation, std::string& error) {
+    if (result == VK_SUCCESS) return true;
+    if (result == VK_ERROR_DEVICE_LOST) context_->lost_ = true;
+    error = vkError(operation, result);
+    return false;
 }
 
 bool OverlayTexture::create(VulkanContext& context, int width, int height, std::string& error) {
@@ -241,8 +249,7 @@ bool OverlayTexture::create(VulkanContext& context, int width, int height, std::
         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkResult result = vkCreateImage(device, &imageInfo, nullptr, &images_[i]);
-        if (result != VK_SUCCESS) {
-            error = vkError("vkCreateImage", result);
+        if (!check(result, "vkCreateImage", error)) {
             images_[i] = VK_NULL_HANDLE;
             destroy();
             return false;
@@ -254,13 +261,15 @@ bool OverlayTexture::create(VulkanContext& context, int width, int height, std::
         alloc.allocationSize = req.size;
         alloc.memoryTypeIndex = context.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         result = vkAllocateMemory(device, &alloc, nullptr, &imageMemory_[i]);
-        if (result != VK_SUCCESS) {
-            error = vkError("vkAllocateMemory(image)", result);
+        if (!check(result, "vkAllocateMemory(image)", error)) {
             imageMemory_[i] = VK_NULL_HANDLE;
             destroy();
             return false;
         }
-        vkBindImageMemory(device, images_[i], imageMemory_[i], 0);
+        if (!check(vkBindImageMemory(device, images_[i], imageMemory_[i], 0), "vkBindImageMemory", error)) {
+            destroy();
+            return false;
+        }
         imageUsed_[i] = false;
     }
 
@@ -272,8 +281,7 @@ bool OverlayTexture::create(VulkanContext& context, int width, int height, std::
     bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkResult result = vkCreateBuffer(device, &bufferInfo, nullptr, &staging_);
-    if (result != VK_SUCCESS) {
-        error = vkError("vkCreateBuffer", result);
+    if (!check(result, "vkCreateBuffer", error)) {
         staging_ = VK_NULL_HANDLE;
         destroy();
         return false;
@@ -286,27 +294,37 @@ bool OverlayTexture::create(VulkanContext& context, int width, int height, std::
     alloc.memoryTypeIndex = context.findMemoryType(
         req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     result = vkAllocateMemory(device, &alloc, nullptr, &stagingMemory_);
-    if (result != VK_SUCCESS) {
-        error = vkError("vkAllocateMemory(staging)", result);
+    if (!check(result, "vkAllocateMemory(staging)", error)) {
         stagingMemory_ = VK_NULL_HANDLE;
         destroy();
         return false;
     }
-    vkBindBufferMemory(device, staging_, stagingMemory_, 0);
-    vkMapMemory(device, stagingMemory_, 0, bytes, 0, &stagingMapped_);
+    if (!check(vkBindBufferMemory(device, staging_, stagingMemory_, 0), "vkBindBufferMemory", error)) {
+        destroy();
+        return false;
+    }
+    void* mapped = nullptr;
+    if (!check(vkMapMemory(device, stagingMemory_, 0, bytes, 0, &mapped), "vkMapMemory", error)) {
+        destroy();
+        return false;
+    }
+    stagingMapped_ = mapped;
 
     VkCommandBufferAllocateInfo cmdInfo {};
     cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cmdInfo.commandPool = context.commandPool();
     cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cmdInfo.commandBufferCount = 1;
-    vkAllocateCommandBuffers(device, &cmdInfo, &commandBuffer_);
+    if (!check(vkAllocateCommandBuffers(device, &cmdInfo, &commandBuffer_), "vkAllocateCommandBuffers", error)) {
+        commandBuffer_ = VK_NULL_HANDLE;
+        destroy();
+        return false;
+    }
 
     VkFenceCreateInfo fenceInfo {};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     result = vkCreateFence(device, &fenceInfo, nullptr, &fence_);
-    if (result != VK_SUCCESS) {
-        error = vkError("vkCreateFence", result);
+    if (!check(result, "vkCreateFence", error)) {
         fence_ = VK_NULL_HANDLE;
         destroy();
         return false;
@@ -321,7 +339,8 @@ void OverlayTexture::destroy() {
         return;
     }
     const VkDevice device = context_->device();
-    vkDeviceWaitIdle(device);
+    if (uploadPending_ || imageUsed_[0] || imageUsed_[1]) vkDeviceWaitIdle(device);
+    uploadPending_ = false;
     if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device, fence_, nullptr);
     if (commandBuffer_ != VK_NULL_HANDLE) vkFreeCommandBuffers(device, context_->commandPool(), 1, &commandBuffer_);
     if (stagingMapped_ != nullptr) vkUnmapMemory(device, stagingMemory_);
@@ -342,21 +361,18 @@ void OverlayTexture::destroy() {
     context_ = nullptr;
 }
 
-bool OverlayTexture::update(uint64_t overlayHandle, const uint8_t* rgba, std::string& error) {
-    if (!ready()) {
-        error = "テクスチャが作られていません";
-        return false;
-    }
+bool OverlayTexture::upload(const uint8_t* rgba, std::string& error) {
+    // フェンスが未完了の間は、転送元・コマンドバッファ・フェンスを触らない。
+    if (!ready() || uploadPending_ || context_->lost()) return false;
     const int index = next_;
-    next_ = 1 - next_;
     const VkImage image = images_[index];
     std::memcpy(stagingMapped_, rgba, static_cast<size_t>(width_) * height_ * 4);
 
-    vkResetCommandBuffer(commandBuffer_, 0);
+    if (!check(vkResetCommandBuffer(commandBuffer_, 0), "vkResetCommandBuffer", error)) return false;
     VkCommandBufferBeginInfo begin {};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(commandBuffer_, &begin);
+    if (!check(vkBeginCommandBuffer(commandBuffer_, &begin), "vkBeginCommandBuffer", error)) return false;
 
     // 転送先のレイアウトへ（前回は TRANSFER_SRC で渡している）
     VkImageMemoryBarrier toDst {};
@@ -385,28 +401,26 @@ bool OverlayTexture::update(uint64_t overlayHandle, const uint8_t* rgba, std::st
     toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
                          nullptr, 0, nullptr, 1, &toSrc);
-    vkEndCommandBuffer(commandBuffer_);
+    if (!check(vkEndCommandBuffer(commandBuffer_), "vkEndCommandBuffer", error)) return false;
 
     VkSubmitInfo submit {};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &commandBuffer_;
-    vkResetFences(context_->device(), 1, &fence_);
-    VkResult result = vkQueueSubmit(context_->queue(), 1, &submit, fence_);
-    if (result != VK_SUCCESS) {
-        error = vkError("vkQueueSubmit", result);
-        return false;
-    }
-    // 転送が終わるまで待つ（数百 µs。待っている間 CPU は眠る）
-    result = vkWaitForFences(context_->device(), 1, &fence_, VK_TRUE, 1000000000ull);
-    if (result != VK_SUCCESS) {
-        error = vkError("vkWaitForFences", result);
-        return false;
-    }
-    imageUsed_[index] = true;
+    if (!check(vkResetFences(context_->device(), 1, &fence_), "vkResetFences", error)) return false;
+    if (!check(vkQueueSubmit(context_->queue(), 1, &submit, fence_), "vkQueueSubmit", error)) return false;
+    uploadPending_ = true;
+    return true;
+}
+
+bool OverlayTexture::present(uint64_t overlayHandle, std::string& error) {
+    if (!uploadPending_ || context_->lost()) return false;
+    const VkResult result = vkGetFenceStatus(context_->device(), fence_);
+    if (result == VK_NOT_READY || !check(result, "vkGetFenceStatus", error)) return false;
+    imageUsed_[next_] = true;
 
     vr::VRVulkanTextureData_t data {};
-    data.m_nImage = reinterpret_cast<uint64_t>(image);
+    data.m_nImage = reinterpret_cast<uint64_t>(images_[next_]);
     data.m_pDevice = reinterpret_cast<VkDevice_T*>(context_->device());
     data.m_pPhysicalDevice = reinterpret_cast<VkPhysicalDevice_T*>(context_->physicalDevice());
     data.m_pInstance = reinterpret_cast<VkInstance_T*>(context_->instance());
@@ -423,5 +437,7 @@ bool OverlayTexture::update(uint64_t overlayHandle, const uint8_t* rgba, std::st
         error = std::string("SetOverlayTexture: ") + vr::VROverlay()->GetOverlayErrorNameFromEnum(overlayError);
         return false;
     }
+    next_ = 1 - next_;
+    uploadPending_ = false;
     return true;
 }

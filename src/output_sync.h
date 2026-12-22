@@ -77,10 +77,11 @@ private:
 
     /**
      * 出口の設定をかける（ワーカーに頼む）。
+     * @param key 対象の出口
      * @param profile 設定
      * @param onlyIfChanged 今と同じものは書かないか
      */
-    void apply(const OutputProfile& profile, bool onlyIfChanged);
+    void apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged);
 };
 
 /**

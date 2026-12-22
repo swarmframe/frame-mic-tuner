@@ -270,7 +270,8 @@ void outputSelfTests(const Expect& expect) {
         expect("出口が変わった: 初めての出口はイヤホンのプリセットで覚え、かける",
                ab13x != config.outputs.end() && !ab13x->second.echo && !ab13x->second.ns &&
                    ab13x->second.name == "AB13X USB Audio" && ab13x->second.lastUsed == "2026-10-11" &&
-                   worker.commands.size() == 1 && !worker.commands[0].value && !worker.commands[0].ns);
+                   worker.commands.size() == 1 && worker.commands[0].outputKey == kAb13xKey &&
+                   !worker.commands[0].value && !worker.commands[0].ns);
         expect("出口が変わった: 知らせ（元に戻すと、前にかかっていたエコー除去オン・ノイズ除去オン）",
                sync.notice().shown && sync.notice().key == kAb13xKey && sync.notice().previous.echo &&
                    sync.notice().previous.ns && sync.activeKey() == kAb13xKey);
@@ -280,7 +281,25 @@ void outputSelfTests(const Expect& expect) {
         const bool undone = sync.undo(config);
         expect("元に戻す: 前の値をかけて、AB13X の設定として覚え、知らせを消す",
                undone && config.outputs[kAb13xKey].echo && config.outputs[kAb13xKey].ns && worker.commands.size() == 1 &&
-                   worker.commands[0].value && !worker.commands[0].onlyIfChanged && !sync.notice().shown);
+                   worker.commands[0].outputKey == kAb13xKey && worker.commands[0].value &&
+                   !worker.commands[0].onlyIfChanged && !sync.notice().shown);
+    }
+    {
+        MicWorker worker;  // 実行前のキューを試すため、まだスレッドを起動しない
+        MicCommand slider {MicCommand::Kind::SetSteadyDb};
+        slider.outputKey = kAb13xKey;
+        slider.steadyDb = 35;
+        const uint64_t drag = worker.request(slider);
+        slider.finalParams = true;
+        slider.steadyDb = kSteadyDbDefault;
+        const uint64_t reset = worker.request(slider);
+        slider.outputKey = kBuiltinSpeakerKey;
+        const uint64_t otherOutput = worker.request(slider);
+        expect("バーの操作: 同じ出口の最後の値にまとめても、書くまでは未完了。別の出口の操作は別に扱う",
+               reset == drag && otherOutput > reset && worker.completed() == 0);
+        slider.finalParams = false;
+        const uint64_t nextDrag = worker.request(slider);
+        expect("バーの操作: 新しいドラッグは、保存する値の書き込みを上書きしない", nextDrag > otherOutput);
     }
     {
         // 一定の雑音を消す: 覚えた設定が両方オン（手で書いた config.json など）なら、ns オフ・steady オンでかける。強さも渡す

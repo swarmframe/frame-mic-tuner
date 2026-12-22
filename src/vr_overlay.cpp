@@ -55,6 +55,13 @@ void logShutdownStep(const char* what, vr::EVROverlayError error) {
     std::fprintf(stderr, "[VR] 終了処理 %s -> %s\n", what, overlayErrorName(error));
 }
 
+void logTextureError(const char* name, bool ok, const std::string& error, std::string& lastError) {
+    if (ok) lastError.clear();
+    if (error.empty() || error == lastError) return;
+    std::fprintf(stderr, "[VR] %sを送れません: %s\n", name, error.c_str());
+    lastError = error;
+}
+
 }  // namespace
 
 OverlayHealth judgeOverlay(bool findOk, uint64_t found, uint64_t own) {
@@ -136,6 +143,7 @@ VrOverlay::ConnectResult VrOverlay::connect(int width, int height, std::string& 
 
     vrserverPid_ = findVrserverPid();
     lastPanelError_.clear();
+    lastThumbnailError_.clear();
     return ConnectResult::Ok;
 }
 
@@ -172,7 +180,26 @@ bool VrOverlay::createDashboardOverlay(std::string& message) {
 }
 
 OverlayRepair VrOverlay::ensureOverlay() {
-    if (!connected_) return OverlayRepair::Ok;
+    if (!connected_ || vulkan_.lost()) {
+        if (connected_) {
+            std::fprintf(stderr, "[VR] 自己修復: Vulkan デバイスを失ったのでつなぎ直します\n");
+            reopenAfterRecovery_ = panelVisible();
+            shutdown();
+        }
+        std::string message;
+        if (connect(panelWidth_, panelHeight_, message) != ConnectResult::Ok) {
+            if (message != lastRepairMessage_) {
+                std::fprintf(stderr, "[VR] 自己修復: 接続に失敗: %s\n", message.c_str());
+                lastRepairMessage_ = message;
+            }
+            return OverlayRepair::Failed;
+        }
+        repairFailing_ = false;
+        lastRepairMessage_.clear();
+        if (reopenAfterRecovery_) showPanel();
+        reopenAfterRecovery_ = false;
+        return OverlayRepair::Repaired;
+    }
     vr::IVROverlay* overlay = vr::VROverlay();
     vr::VROverlayHandle_t found = vr::k_ulOverlayHandleInvalid;
     const vr::EVROverlayError findError = overlay->FindOverlay(kDashboardKey, &found);
@@ -218,6 +245,7 @@ OverlayRepair VrOverlay::ensureOverlay() {
     repairFailing_ = false;
     lastRepairMessage_.clear();
     lastPanelError_.clear();
+    lastThumbnailError_.clear();
     std::fprintf(stderr, "[VR] 自己修復: ダッシュボードのオーバーレイを作り直しました\n");
     return OverlayRepair::Repaired;
 }
@@ -325,28 +353,36 @@ void VrOverlay::showPanel() {
 }
 
 bool VrOverlay::submitThumbnail(const uint8_t* rgba, int size) {
-    if (!connected_ || thumbnailHandle_ == 0) return false;
+    if (!connected_ || thumbnailHandle_ == 0 || vulkan_.lost()) return false;
     std::string message;
     if (!thumbnailTexture_.ready() && !thumbnailTexture_.create(vulkan_, size, size, message)) {
-        std::fprintf(stderr, "[Vulkan] サムネイルのテクスチャを作れません: %s\n", message.c_str());
+        logTextureError("サムネイル", false, message, lastThumbnailError_);
         return false;
     }
-    if (!thumbnailTexture_.update(thumbnailHandle_, rgba, message)) {
-        std::fprintf(stderr, "[VR] サムネイルを送れません: %s\n", message.c_str());
-        return false;
-    }
-    return true;
+    const bool ok = thumbnailTexture_.upload(rgba, message);
+    logTextureError("サムネイル", ok, message, lastThumbnailError_);
+    return ok;
 }
 
 bool VrOverlay::submitPanel(const uint8_t* rgba) {
-    if (!connected_ || dashboardHandle_ == 0 || !panelTexture_.ready()) return false;
+    if (!connected_ || dashboardHandle_ == 0) return false;
     std::string message;
-    const bool ok = panelTexture_.update(dashboardHandle_, rgba, message);
-    // 同じエラーを毎回出さない
-    if (message != lastPanelError_) {
-        if (!ok) std::fprintf(stderr, "[VR] パネルを送れません: %s\n", message.c_str());
-        lastPanelError_ = message;
+    const bool ok = panelTexture_.upload(rgba, message);
+    logTextureError("パネル", ok, message, lastPanelError_);
+    return ok;
+}
+
+bool VrOverlay::presentTextures() {
+    if (!connected_) return false;
+    if (thumbnailHandle_ != 0) {
+        std::string message;
+        const bool ok = thumbnailTexture_.present(thumbnailHandle_, message);
+        logTextureError("サムネイル", ok, message, lastThumbnailError_);
     }
+    if (dashboardHandle_ == 0) return false;
+    std::string message;
+    const bool ok = panelTexture_.present(dashboardHandle_, message);
+    logTextureError("パネル", ok, message, lastPanelError_);
     return ok;
 }
 

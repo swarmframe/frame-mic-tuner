@@ -39,8 +39,10 @@ struct MicCommand {
     double steadyDb = 0.0;       ///< SetSteadyDb・ApplySettings: 一定の雑音を消す強さ（dB）
     bool withNsParams = false;   ///< ApplySettings: 強さ（ノイズ除去の判定の厳しさ・余韻と、一定の雑音を消す強さ）もかける
     bool onlyIfChanged = false;  ///< ApplySettings: 今の値と同じものは書かない（自動の切り替え）
+    bool finalParams = false;   ///< SetNsParams・SetSteadyDb: 保存時は書く直前にノードを探し直す
     int nodeId = -1;             ///< SetDefault*: ノードの id
     std::string nodeName {};     ///< SetDefault*: ノードの名前（読み返しで比べる）
+    std::string outputKey {};    ///< 出口の設定: 実行時もこの出口が既定のときだけ書く
 
     /**
      * 出口の設定をまとめてかける書き込みを作る。
@@ -119,14 +121,13 @@ public:
     void refreshDevicesNow();
 
     /**
-     * 書き込みを頼む（書いたあと、すぐ読み直す）。ノイズ除去・一定の雑音を消す強さは、まだ実行していない前の値を捨てて
-     * 最後の値だけにする。
+     * 書き込みを頼む（書いたあと、すぐ読み直す）。同じ出口への連続したバー操作は、実行前なら最後の値にまとめる。
      * @param command 書き込み
      * @return 受付番号（completed() がこの番号以上になったら、書き込みと読み直しが終わっている）
      */
     uint64_t request(MicCommand command);
 
-    /** @return 終わった書き込みの数（捨てた分も含む。request() の受付番号と比べる） */
+    /** @return 最後に終わった書き込みの受付番号 */
     uint64_t completed() const;
 
     /**
@@ -160,6 +161,7 @@ private:
     bool hasDesiredNs_ = false;   ///< ノイズ除去の強さの「かけたい値」があるか
     double desiredVad_ = kNsVadDefault;
     double desiredGrace_ = kNsGraceDefault;
+    std::string desiredNsOutput_;    ///< 出口で設定された値をかけ直す先（旧版の設定なら空）
     int appliedNodeId_ = -1;      ///< かけたい値を最後にかけたノードの id（-1 = まだ）
     NsHiddenWrite hiddenNs_;      ///< 書いた値が読み返しにまだ出ていない（PipeWire 1.6。読み返しの代わりにかけたい値を見せる）
     bool hasDesiredSteady_ = false;  ///< 一定の雑音を消す強さの「かけたい値」があるか
@@ -168,7 +170,7 @@ private:
     SteadyParams appliedSteady_;      ///< かけたい値を最後にかけたノード
     SteadyHiddenWrite hiddenSteady_; ///< 書いた値が読み返しにまだ出ていない（NsHiddenWrite と同じ）
     uint64_t requested_ = 0;      ///< 受け付けた書き込みの数
-    uint64_t completed_ = 0;      ///< 終わった書き込みの数（捨てた分も含む）
+    uint64_t completed_ = 0;      ///< 最後に終わった書き込みの受付番号
 
     /** スレッドの本体。 */
     void run();
@@ -176,7 +178,7 @@ private:
     /**
      * 書き込みを 1 つ実行する（mutex は持たずに呼ぶ）。
      * @param command 書き込み
-     * @param nodeId SetNsParams で書く ns_capture の id（-1 なら読んで探す）
+     * @param nodeId SetNsParams で書く ns_capture の id
      * @return 成功したら true
      */
     static bool execute(const MicCommand& command, int nodeId);

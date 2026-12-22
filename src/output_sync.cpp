@@ -97,10 +97,11 @@ void OutputSync::noteWrite(uint64_t ticket) {
     panelWrite_ = true;
 }
 
-void OutputSync::apply(const OutputProfile& profile, bool onlyIfChanged) {
-    const uint64_t ticket = request_(MicCommand::applySettings(profile.echo, profile.autoGain, profile.noiseMode(), true,
-                                                               profile.nsVad, profile.nsGrace, profile.steadyDb,
-                                                               onlyIfChanged));
+void OutputSync::apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged) {
+    MicCommand command = MicCommand::applySettings(profile.echo, profile.autoGain, profile.noiseMode(), true,
+                                                    profile.nsVad, profile.nsGrace, profile.steadyDb, onlyIfChanged);
+    command.outputKey = key;
+    const uint64_t ticket = request_(command);
     if (ticket > waitTicket_) waitTicket_ = ticket;
     panelWrite_ = false;
 }
@@ -166,7 +167,7 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
         const OutputProfile before = liveProfile(state, profile);
         std::fprintf(stderr, "[出口] %s %s: %s をかけます\n", switched ? "出口が変わりました →" : "起動: 今の出口は",
                      key.c_str(), describe(profile).c_str());
-        apply(profile, true);
+        apply(key, profile, true);
         if (before.echo != profile.echo || before.autoGain != profile.autoGain || before.noiseMode() != profile.noiseMode()) {
             notice_ = {true, key, before};
         } else {
@@ -221,7 +222,7 @@ bool OutputSync::undo(Config& config) {
     profile.steadyDb = notice_.previous.steadyDb;
     std::fprintf(stderr, "[出口] 元に戻す: %s を %s にします\n", notice_.key.c_str(), describe(profile).c_str());
     if (notice_.key == activeKey_) {
-        apply(profile, false);
+        apply(notice_.key, profile, false);
         mirrorLegacyNs(config, profile);
     }
     return true;

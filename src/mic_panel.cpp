@@ -1222,6 +1222,14 @@ void MicPanel::resetView() {
     launchResult_ = frame_apps::LaunchResult::Started;
 }
 
+void MicPanel::followActiveOutput() {
+    viewKey_.clear();
+    pointerLeave();
+    holdUntil_ = -1.0;
+    holdSteadyUntil_ = -1.0;
+    clearPresetHold();
+}
+
 void MicPanel::holdPreset(PanelAction action, double until) {
     presetHold_ = action;
     presetHoldUntil_ = until;

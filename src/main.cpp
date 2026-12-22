@@ -37,6 +37,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -2331,24 +2332,23 @@ int runOverlay(const Options& options) {
         model.menuBusy = apps.busy("");
         return model;
     };
-    {
-        std::vector<uint8_t> thumbnail;
-        renderThumbnail(fonts, kThumbnailSize, thumbnail);
-        vr.submitThumbnail(thumbnail.data(), kThumbnailSize);
-        // パネルにも最初の 1 枚（読み込み中）を入れておく（初めて選ばれたとき、画像が無い瞬間を作らない）
-        panel.render(config, makeModel());
-        vr.submitPanel(panel.toRgba().data());
-        vr.logOverlayState("接続直後");
-    }
+    std::vector<uint8_t> thumbnail;
+    renderThumbnail(fonts, kThumbnailSize, thumbnail);
+    bool thumbnailPending = true;
+    // 初めて開く前にも画像を用意する。転送待ちの間は CPU 側に最新の 1 枚だけを持つ。
+    panel.render(config, makeModel());
+    const std::vector<uint8_t>* pendingPanel = &panel.toRgba();
 
     double lastVoiceFrame = 0.0;
     // ノイズ除去の強さ: バーのドラッグ中は 100ms おきに最後の値だけ送り、離したときに必ず 1 回送って保存する
     double lastNsSendAt = -1.0;
     double sentVad = -1.0;
     double sentGrace = -1.0;
+    int sentNsNode = -1;
     // 一定の雑音を消す強さも同じ（100ms おきに最後の値だけ、離したときに必ず 1 回送って保存する）
     double lastSteadySendAt = -1.0;
     double sentSteadyDb = -1.0;
+    SteadyParams sentSteadyNode;
     bool dirty = true;
     bool wasVisible = false;
     bool firstSubmit = true;
@@ -2378,7 +2378,16 @@ int runOverlay(const Options& options) {
      * 表示している出口が、今かけている出口か（そうなら書き込みもする。ほかの出口は覚えるだけ）。
      * @return 今の出口なら true
      */
-    const auto viewingLive = [&]() { return panel.viewingActive(); };
+    const auto viewingLive = [&]() {
+        const std::string& key = panel.viewedOutputKey();
+        return !key.empty() && key == outputSync.activeKey() && key == state.devices.defaultOutputKey;
+    };
+    const auto writeViewed = [&](MicCommand command) {
+        command.outputKey = panel.viewedOutputKey();
+        const uint64_t ticket = worker.request(std::move(command));
+        outputSync.noteWrite(ticket);
+        return ticket;
+    };
     /**
      * プリセットにする。イヤホン = エコー除去オフ・ノイズ除去オフ、スピーカー = エコー除去オン（自動音量調整オン）・ノイズ除去オフ
      * （ノイズ除去オフ = Valve のノイズ除去も、一定の雑音を消すも使わない。自動音量調整はどちらもオン = SteamOS と同じ）。
@@ -2391,8 +2400,7 @@ int runOverlay(const Options& options) {
                      speaker ? "スピーカー（エコー除去オン・自動音量調整オン・ノイズ除去オフ）" : "イヤホン（エコー除去オフ・ノイズ除去オフ）",
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
         if (viewingLive()) {
-            presetTicket = worker.request(MicCommand::applySettings(speaker, true, NoiseMode::Off, false, 0, 0, 0, false));
-            outputSync.noteWrite(presetTicket);
+            presetTicket = writeViewed(MicCommand::applySettings(speaker, true, NoiseMode::Off, false, 0, 0, 0, false));
             panel.holdPreset(action, nowSeconds() + 8.0);  // 書き込みが詰まっても、8 秒で実際の値の表示に戻す
         }
         changeViewedProfile([speaker](OutputProfile& p) {
@@ -2413,7 +2421,7 @@ int runOverlay(const Options& options) {
             if (viewingLive()) {
                 MicCommand command {MicCommand::Kind::SetEcho};
                 command.value = on;
-                outputSync.noteWrite(worker.request(command));
+                writeViewed(command);
             }
             changeViewedProfile([on](OutputProfile& p) { p.echo = on; });
             return;
@@ -2425,7 +2433,7 @@ int runOverlay(const Options& options) {
             if (viewingLive()) {
                 MicCommand command {MicCommand::Kind::SetGain};
                 command.value = on;
-                outputSync.noteWrite(worker.request(command));
+                writeViewed(command);
             }
             changeViewedProfile([on](OutputProfile& p) { p.autoGain = on; });
             return;
@@ -2436,7 +2444,7 @@ int runOverlay(const Options& options) {
         std::fprintf(stderr, "[操作] ノイズ除去: %s（%s）\n",
                      mode == NoiseMode::Steady ? "一定の雑音を消す" : (mode == NoiseMode::Valve ? "Valve のノイズ除去" : "オフ"),
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
-        if (viewingLive()) outputSync.noteWrite(worker.request(MicCommand::noiseMode(mode)));
+        if (viewingLive()) writeViewed(MicCommand::noiseMode(mode));
         changeViewedProfile([mode](OutputProfile& p) { p.setNoiseMode(mode); });
     };
     /**
@@ -2457,7 +2465,7 @@ int runOverlay(const Options& options) {
         saveNow();
     };
     /**
-     * ノイズ除去の強さを変える。今の出口ならワーカーに頼み（前に送った値と同じなら頼まない）、読み直しが追いつくまで表示を保つ。
+     * ノイズ除去の強さを変える。ドラッグ中だけ同じ値を省き、保存するときは今のノードに必ず書く。
      * @param vad 判定の厳しさ（%）
      * @param grace 余韻（ms）
      * @param save 出口の設定として保存するか（離したとき・標準に戻す）
@@ -2465,13 +2473,16 @@ int runOverlay(const Options& options) {
     const auto sendNsParams = [&](double vad, double grace, bool save) {
         vad = clampNsVad(vad);
         grace = clampNsGrace(grace);
-        if (viewingLive() && (vad != sentVad || grace != sentGrace)) {
+        const int nodeId = state.nsParams.nodeId;
+        if (viewingLive() && (save || vad != sentVad || grace != sentGrace || nodeId != sentNsNode)) {
             MicCommand command {MicCommand::Kind::SetNsParams};
             command.vad = vad;
             command.grace = grace;
-            outputSync.noteWrite(worker.request(command));
+            command.finalParams = save;
+            writeViewed(command);
             sentVad = vad;
             sentGrace = grace;
+            sentNsNode = nodeId;
             lastNsSendAt = nowSeconds();
         }
         panel.holdNsValues(vad, grace, nowSeconds() + 1.5);
@@ -2490,11 +2501,16 @@ int runOverlay(const Options& options) {
      */
     const auto sendSteadyDb = [&](double db, bool save) {
         db = clampSteadyDb(db);
-        if (viewingLive() && db != sentSteadyDb) {
+        const SteadyParams& node = state.steadyParams;
+        const bool nodeChanged = node.nodeKnown != sentSteadyNode.nodeKnown ||
+                                 (node.nodeKnown && !sameSteadyNode(node, sentSteadyNode));
+        if (viewingLive() && (save || db != sentSteadyDb || nodeChanged)) {
             MicCommand command {MicCommand::Kind::SetSteadyDb};
             command.steadyDb = db;
-            outputSync.noteWrite(worker.request(command));
+            command.finalParams = save;
+            writeViewed(command);
             sentSteadyDb = db;
+            sentSteadyNode = node;
             lastSteadySendAt = nowSeconds();
         }
         panel.holdSteadyDb(db, nowSeconds() + 1.5);
@@ -2718,13 +2734,11 @@ int runOverlay(const Options& options) {
     const auto checkOverlayNow = [&]() {
         nextOverlayCheck = nowSeconds() + kOverlayCheckSec;
         if (vr.ensureOverlay() != OverlayRepair::Repaired) return;
-        std::vector<uint8_t> thumbnail;
-        renderThumbnail(fonts, kThumbnailSize, thumbnail);
-        vr.submitThumbnail(thumbnail.data(), kThumbnailSize);
+        thumbnailPending = true;
         drawnUpdateRevision = updater.revision();
         panel.render(config, makeModel());
-        vr.submitPanel(panel.toRgba().data());
-        vr.logOverlayState("作り直した後");
+        pendingPanel = &panel.toRgba();
+        firstSubmit = true;
         dirty = true;
     };
     const auto closePanel = [&] {
@@ -2801,12 +2815,16 @@ int runOverlay(const Options& options) {
                     const PanelHit hit = panel.pointerDown(input.x, input.y, nowSeconds());
                     if (hit.action == PanelAction::NsVadSlider || hit.action == PanelAction::NsGraceSlider) {
                         // バーを押した直後は、押したところの値を送る（保存は離したとき）
+                        sentVad = -1.0;
                         double vad = 0.0;
                         double grace = 0.0;
                         panel.displayedNsValues(vad, grace);
                         sendNsParams(vad, grace, false);
                     }
-                    if (hit.action == PanelAction::SteadySlider) sendSteadyDb(panel.displayedSteadyDb(), false);
+                    if (hit.action == PanelAction::SteadySlider) {
+                        sentSteadyDb = -1.0;
+                        sendSteadyDb(panel.displayedSteadyDb(), false);
+                    }
                     handleHit(hit);
                     dirty = true;
                     break;
@@ -2851,12 +2869,8 @@ int runOverlay(const Options& options) {
             drawnUpdateRevision = updater.revision();
             panel.render(config, makeModel());
             if (vr.panelVisible()) {
-                vr.submitPanel(panel.toRgba().data());
+                pendingPanel = &panel.toRgba();
                 dirty = false;
-                if (firstSubmit) {
-                    firstSubmit = false;
-                    vr.logOverlayState("初めてパネルを描いた後");
-                }
             } else {
                 closePanel();
                 visible = false;
@@ -2864,6 +2878,14 @@ int runOverlay(const Options& options) {
             }
         }
         wasVisible = visible;
+
+        // GPU の完了を待たずにイベント処理へ戻る。転送を始められなければ最新画像を次の周回へ持ち越す。
+        if (vr.presentTextures() && firstSubmit) {
+            firstSubmit = false;
+            vr.logOverlayState("パネルの画像を送った後");
+        }
+        if (thumbnailPending && vr.submitThumbnail(thumbnail.data(), kThumbnailSize)) thumbnailPending = false;
+        if (pendingPanel != nullptr && vr.submitPanel(pendingPanel->data())) pendingPanel = nullptr;
 
         // 待つ: パネルが見えている間はポインターに素早く応えるため短く
         sleepInterruptible(visible ? kPanelPollSec : kClosedPollSec);

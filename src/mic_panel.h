@@ -196,7 +196,7 @@ public:
     void resetView();
 
     /** 今の出口が変わった（自動の切り替え・ここから音を出す）: 設定の表示を今の出口に戻す。 */
-    void followActiveOutput() { viewKey_.clear(); }
+    void followActiveOutput();
 
     /**
      * Konsole を開いた結果を知らせる。開けたら確認の画面を閉じ（一覧から開いたなら一覧に戻る）、開けなければ理由を出す。

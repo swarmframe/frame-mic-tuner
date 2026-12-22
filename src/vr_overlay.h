@@ -129,25 +129,28 @@ public:
     void showPanel();
 
     /**
-     * ダッシュボードのサムネイル画像を送る（接続直後に 1 回）。
+     * ダッシュボードのサムネイル画像の転送を始める（接続・復旧時）。
      * @param rgba 非乗算済み RGBA
      * @param size 一辺の px
-     * @return 送れたら true
+     * @return 転送を始めたら true
      */
     bool submitThumbnail(const uint8_t* rgba, int size);
 
     /**
-     * パネルの画像を送る。
+     * パネルの画像の転送を始める。
      * @param rgba 非乗算済み RGBA 8bit（connect で指定した大きさ）
-     * @return 送れたら true
+     * @return 転送を始めたら true
      */
     bool submitPanel(const uint8_t* rgba);
+
+    /** 転送済みの画像を待たずに渡す。パネルの新しい画像を渡せたときは true。 */
+    bool presentTextures();
 
     /**
      * 自己修復: 自分のダッシュボードのオーバーレイがまだ SteamVR にあるかを FindOverlay（軽い呼び出し 1 回）で確かめ、
      * 消えていれば（別のハンドルになっていれば）作り直す。古いハンドルへの Clear / Destroy はエラーでも無視する。
      * 別のプロセスが同じキーを持っていて作れない（KeyInUse）ときは、相手を消さずに Failed を返す。
-     * 画像（パネル・サムネイル）の送り直しは呼び出し側が行う。
+     * Vulkan デバイスが失われた場合は OpenVR ごとつなぎ直す。画像の送り直しは呼び出し側が行う。
      * @return 結果
      */
     OverlayRepair ensureOverlay();
@@ -181,6 +184,8 @@ private:
     int panelHeight_ = 0;
     int vrserverPid_ = -1;
     std::string lastPanelError_;
+    std::string lastThumbnailError_;
+    bool reopenAfterRecovery_ = false;
     bool repairFailing_ = false;      ///< 作り直しに失敗している間 true（同じログを連打しない）
     std::string lastRepairMessage_;   ///< 最後にログに出した作り直しの失敗の理由
 

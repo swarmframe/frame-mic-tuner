@@ -39,6 +39,7 @@ public:
 
     /** @return 初期化済みなら true */
     bool ready() const { return device_ != VK_NULL_HANDLE; }
+    bool lost() const { return lost_; }
 
     /** @return Vulkan のインスタンス */
     VkInstance instance() const { return instance_; }
@@ -54,12 +55,15 @@ public:
     VkCommandPool commandPool() const { return commandPool_; }
 
 private:
+    friend class OverlayTexture;
+
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queueFamily_ = 0;
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
+    bool lost_ = false;
 };
 
 /**
@@ -87,19 +91,22 @@ public:
     void destroy();
 
     /**
-     * RGBA の画素を GPU の画像に写し、SetOverlayTexture でオーバーレイに渡す。
-     * 転送の完了を待ってから渡すので、渡した時点で画像は完成している。
-     * @param overlayHandle vr::VROverlayHandle_t
+     * 空いていれば RGBA の画素を取り込み、GPU への転送を始める。
      * @param rgba 非乗算済み RGBA 8bit（width * height * 4 バイト）
      * @param error 失敗したときの理由
-     * @return 成功したら true
+     * @return 転送を始めたら true。前の画像の処理中は false
      */
-    bool update(uint64_t overlayHandle, const uint8_t* rgba, std::string& error);
+    bool upload(const uint8_t* rgba, std::string& error);
+
+    /** 転送が終わっていれば画像を OpenVR に渡す。待たずに戻り、渡せたときだけ true。 */
+    bool present(uint64_t overlayHandle, std::string& error);
 
     /** @return 作成済みなら true */
     bool ready() const { return fence_ != VK_NULL_HANDLE; }
 
 private:
+    bool check(VkResult result, const char* operation, std::string& error);
+
     VulkanContext* context_ = nullptr;
     int width_ = 0;
     int height_ = 0;
@@ -112,4 +119,5 @@ private:
     void* stagingMapped_ = nullptr;
     VkCommandBuffer commandBuffer_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
+    bool uploadPending_ = false;
 };
