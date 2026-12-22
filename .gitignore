@@ -7,4 +7,4 @@ out/
 LEGAL-RISK-REPORT_*.md
 /prompts/
 /temp/
-/__pycache__/
+__pycache__
