@@ -1556,6 +1556,14 @@ int runSelfTest() {
         const SteadyParams steadyParams = parseSteadyDump(steadyDump);
         expect("pw-dump: frame_mic_denoise_capture の id 88・20 dB",
                steadyParams.nodeKnown && steadyParams.nodeId == 88 && steadyParams.dbKnown && steadyParams.db == 20.0);
+        const auto steadyWithSerial = [](const char* serial) {
+            return parseSteadyDump(std::string(R"([{"id":88,"info":{"props":{"node.name":"frame_mic_denoise_capture","object.serial":)") +
+                                   serial + "}}}]");
+        };
+        const SteadyParams oldNode = steadyWithSerial("9007199254740992");
+        const SteadyParams newNode = steadyWithSerial("9007199254740993");
+        expect("一定の雑音を消す: id が同じでも object.serial が変われば別のノード",
+               sameSteadyNode(oldNode, oldNode) && !sameSteadyNode(oldNode, newNode) && oldNode.nodeId == newNode.nodeId);
         expect("pw-dump: サービスが動いていない（[]）・ns_capture だけ → 一定の雑音を消すのノードは無い",
                !parseSteadyDump("[]\n").nodeKnown && !parseSteadyDump(dump).nodeKnown && !parseNsDump(steadyDump).nodeKnown);
         // pw-dump frame_mic_ec_source（自動音量調整なしのエコー除去。Props に LADSPA の control は無い）

@@ -128,10 +128,14 @@ struct NsParams {
 /** 「一定の雑音を消す」の段の今の値（pw-dump frame_mic_denoise_capture から読む）。 */
 struct SteadyParams {
     bool nodeKnown = false;  ///< frame_mic_denoise_capture が見つかったか（無い = frame-mic-tuner-denoise.service が動いていない）
-    int nodeId = -1;         ///< そのノードの id（サービスが起動し直すと変わる）
+    int nodeId = -1;         ///< そのノードの id
+    std::string nodeSerial;  ///< 同じ id が使い回されてもノードを区別する
     bool dbKnown = false;
     double db = 0.0;         ///< 消す強さ（dB）
 };
+
+/** 現在の PipeWire 接続で同じノードを読んだか。 */
+bool sameSteadyNode(const SteadyParams& a, const SteadyParams& b);
 
 /** ある時点のマイクの状態（ワーカーが読み、画面が写しを使う）。 */
 struct MicState {

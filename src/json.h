@@ -14,7 +14,7 @@ struct JsonValue {
     Type type = Type::Null;
     bool boolean = false;
     double number = 0.0;
-    std::string text;
+    std::string text;  ///< 文字列の内容、または数値の元の表記
     std::vector<JsonValue> items;                              ///< Array の要素
     std::vector<std::pair<std::string, JsonValue>> members;    ///< Object のメンバー
 

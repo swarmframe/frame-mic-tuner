@@ -1,12 +1,16 @@
 // ワーカースレッドの実装。
 #include "mic_worker.h"
 
+#include <pipewire/pipewire.h>
 #include <signal.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <utility>
 
 MicCommand MicCommand::applySettings(bool echo, bool autoGain, NoiseMode mode, bool withNsParams, double vad, double grace,
                                      double steadyDb, bool onlyIfChanged) {
@@ -79,6 +83,116 @@ void writeNoiseMode(bool ns, bool steady, bool writeNs, bool writeSteady, bool& 
         if (writeNs) nsOk = writeSetting(kNoiseSuppressionKey, ns);
     }
 }
+
+// registry の通知は既存のワーカーで処理する。音声ストリームもデータループも作らない。
+class SteadyNodeMonitor {
+public:
+    SteadyNodeMonitor() { pw_init(nullptr, nullptr); }
+
+    ~SteadyNodeMonitor() {
+        disconnect();
+        if (context_ != nullptr) pw_context_destroy(context_);
+        if (loop_ != nullptr) pw_main_loop_destroy(loop_);
+    }
+
+    void connectIfDue() {
+        const auto now = std::chrono::steady_clock::now();
+        if (core_ != nullptr || now < retryAt_) return;
+        retryAt_ = now + std::chrono::seconds(5);
+        if (loop_ == nullptr) loop_ = pw_main_loop_new(nullptr);
+        if (loop_ == nullptr) return;
+        if (context_ == nullptr) {
+            context_ = pw_context_new(pw_main_loop_get_loop(loop_), pw_properties_new("context.num-data-loops", "0", nullptr), 0);
+        }
+        if (context_ == nullptr) return;
+        core_ = pw_context_connect(context_, nullptr, 0);
+        if (core_ == nullptr) return;
+        static const pw_core_events coreEvents = [] {
+            pw_core_events events {};
+            events.version = PW_VERSION_CORE_EVENTS;
+            events.error = [](void* data, uint32_t id, int, int, const char*) {
+                if (id == PW_ID_CORE) static_cast<SteadyNodeMonitor*>(data)->disconnected_ = true;
+            };
+            return events;
+        }();
+        pw_core_add_listener(core_, &coreListener_, &coreEvents, this);
+        registry_ = pw_core_get_registry(core_, PW_VERSION_REGISTRY, 0);
+        if (registry_ == nullptr) {
+            disconnect();
+            return;
+        }
+
+        static const pw_registry_events registryEvents = [] {
+            pw_registry_events events {};
+            events.version = PW_VERSION_REGISTRY_EVENTS;
+            events.global = [](void* data, uint32_t id, uint32_t, const char* type, uint32_t, const spa_dict* props) {
+                if (props == nullptr || std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
+                const char* name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+                if (name == nullptr || std::strcmp(name, kSteadyNodeName) != 0) return;
+                auto& monitor = *static_cast<SteadyNodeMonitor*>(data);
+                monitor.nodeId_ = id;
+                monitor.changed_ = true;
+            };
+            events.global_remove = [](void* data, uint32_t id) {
+                auto& monitor = *static_cast<SteadyNodeMonitor*>(data);
+                if (id != monitor.nodeId_) return;
+                monitor.nodeId_ = SPA_ID_INVALID;
+                monitor.changed_ = true;
+            };
+            return events;
+        }();
+        if (pw_registry_add_listener(registry_, &registryListener_, &registryEvents, this) < 0) disconnect();
+    }
+
+    bool poll() {
+        if (core_ != nullptr) {
+            pw_loop* loop = pw_main_loop_get_loop(loop_);
+            pw_loop_enter(loop);
+            // 既定の待ち時間を延ばさず、関係のない通知が多いときも書き込みに戻る。
+            for (int i = 0; i < 8 && !disconnected_; ++i) {
+                const int result = pw_loop_iterate(loop, 0);
+                if (result < 0 && result != -EINTR) disconnected_ = true;
+                if (result <= 0) break;
+            }
+            pw_loop_leave(loop);
+            if (disconnected_) {
+                disconnect();
+                changed_ = true;
+            }
+        }
+        return std::exchange(changed_, false);
+    }
+
+    bool hasNode() const { return nodeId_ != SPA_ID_INVALID; }
+    bool connected() const { return registry_ != nullptr; }
+
+private:
+    void disconnect() {
+        if (registry_ != nullptr) {
+            spa_hook_remove(&registryListener_);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_));
+            registry_ = nullptr;
+        }
+        if (core_ != nullptr) {
+            spa_hook_remove(&coreListener_);
+            pw_core_disconnect(core_);
+            core_ = nullptr;
+        }
+        nodeId_ = SPA_ID_INVALID;
+        disconnected_ = false;
+    }
+
+    pw_main_loop* loop_ = nullptr;
+    pw_context* context_ = nullptr;
+    pw_core* core_ = nullptr;
+    pw_registry* registry_ = nullptr;
+    spa_hook coreListener_ {};
+    spa_hook registryListener_ {};
+    std::chrono::steady_clock::time_point retryAt_ {};
+    uint32_t nodeId_ = SPA_ID_INVALID;
+    bool disconnected_ = false;
+    bool changed_ = false;
+};
 
 }  // namespace
 
@@ -179,10 +293,7 @@ bool MicWorker::execute(const MicCommand& command, int nodeId) {
             if (nodeId < 0) nodeId = readNsParams().nodeId;
             return writeNsParams(nodeId, command.vad, command.grace);
         }
-        case MicCommand::Kind::SetSteadyDb: {
-            if (nodeId < 0) nodeId = readSteadyParams().nodeId;
-            return writeSteadyParams(nodeId, command.steadyDb);
-        }
+        case MicCommand::Kind::SetSteadyDb: break;  // run() で書き込むノードを確かめる
         case MicCommand::Kind::SetMute: return writeMute(command.value);
         case MicCommand::Kind::SetDefaultOutput: return writeDefaultNode(command.nodeId, command.nodeName, true);
         case MicCommand::Kind::SetDefaultInput: return writeDefaultNode(command.nodeId, command.nodeName, false);
@@ -208,10 +319,26 @@ void MicWorker::run() {
     const auto after = [](double seconds) {
         return Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
     };
+    SteadyNodeMonitor steadyMonitor;
+    bool steadyNodeChanged = false;
+    const auto checkSteadyNode = [&] {
+        if (!steadyMonitor.poll()) return;
+        steadyNodeChanged = true;
+        appliedSteady_ = {};
+        hiddenSteady_ = {};
+    };
+    const auto isSteadyOutput = [this](const AudioDevices& devices) {
+        return devices.defaultsKnown && !desiredSteadyOutput_.empty() && desiredSteadyOutput_ == devices.defaultOutputKey;
+    };
     /**
      * 読んだ状態を覚える（mutex を持って呼ぶ）。画面に出す中身が変わったときだけ番号を進めて、描き直させる。
      */
-    const auto store = [this](MicState fresh) {
+    const auto store = [&](MicState fresh) {
+        checkSteadyNode();
+        if (!sameSteadyNode(fresh.steadyParams, appliedSteady_)) {
+            appliedSteady_ = {};
+            hiddenSteady_ = {};
+        }
         if (hasDesiredNs_ && hiddenNs_.nodeId >= 0) {
             const int hiddenNode = hiddenNs_.nodeId;
             showHiddenNs(fresh.nsParams, hiddenNs_, desiredVad_, desiredGrace_);
@@ -228,8 +355,12 @@ void MicWorker::run() {
         }
         fresh.writesDone = completed_;
         fresh.nsApplied = !hasDesiredNs_ || (fresh.nsParams.nodeKnown && appliedNodeId_ == fresh.nsParams.nodeId);
-        fresh.steadyApplied =
-            !hasDesiredSteady_ || (fresh.steadyParams.nodeKnown && appliedSteadyNodeId_ == fresh.steadyParams.nodeId);
+        fresh.steadyApplied = !hasDesiredSteady_ || sameSteadyNode(fresh.steadyParams, appliedSteady_);
+        // 外から変えて設定に取り込む値も、同じ出口を使っている間はかけ直せるように覚える。
+        if (hasDesiredSteady_ && fresh.steadyApplied && isSteadyOutput(fresh.devices) && fresh.steadyParams.dbKnown &&
+            fresh.writeError == MicError::None) {
+            desiredSteadyDb_ = clampSteadyDb(fresh.steadyParams.db);
+        }
         if (!sameMicState(fresh, state_)) ++version_;
         state_ = fresh;
     };
@@ -272,23 +403,26 @@ void MicWorker::run() {
     /**
      * 一定の雑音を消す強さの「かけたい値」があり、ノードがまだかけていないもの（見つかったばかり・サービスが起動し直した）なら、
      * かけて読み直す。mutex を持って呼び、実行の間だけ外す。
-     * @param params 読んだばかりの値（かけたら読み直した値に置き換える）
+     * @param fresh 読んだばかりの値（かけたら強さを読み直した値に置き換える）
      * @param lock 持っている mutex
      */
-    const auto applyDesiredSteadyIfNeeded = [this, &noteSteady](SteadyParams& params, std::unique_lock<std::mutex>& lock) {
-        if (!hasDesiredSteady_ || !params.nodeKnown || params.nodeId == appliedSteadyNodeId_) return;
+    const auto applyDesiredSteadyIfNeeded = [&](MicState& fresh, std::unique_lock<std::mutex>& lock) {
+        SteadyParams& params = fresh.steadyParams;
+        if (!hasDesiredSteady_ || !isSteadyOutput(fresh.devices) || !params.nodeKnown || sameSteadyNode(params, appliedSteady_)) return;
         const int nodeId = params.nodeId;
+        appliedSteady_ = {};
+        hiddenSteady_ = {};
         const double db = desiredSteadyDb_;
         lock.unlock();
         std::fprintf(stderr, "[一定の雑音] ノード %d に保存した値をかけます（%.0f dB）\n", nodeId, db);
         const bool ok = writeSteadyParams(nodeId, db);
-        SteadyParams fresh = ok ? readSteadyParams() : params;
+        SteadyParams readback = ok ? readSteadyParams() : params;
         lock.lock();
-        if (ok) {
-            appliedSteadyNodeId_ = nodeId;
-            noteSteady(fresh, nodeId, db);
+        if (ok && sameSteadyNode(readback, params)) {
+            appliedSteady_ = readback;
+            noteSteady(readback, nodeId, db);
         }
-        params = fresh;
+        params = std::move(readback);
     };
     /**
      * かけたい値があり、ノードがまだかけていないもの（見つかったばかり・作り直された）なら、かけて読み直す。
@@ -322,6 +456,11 @@ void MicWorker::run() {
     int settingsRetries = 10;  // 始めた直後に設定を読めなかったときに、既定を見るついでに読み直す残りの回数
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_) {
+        lock.unlock();
+        steadyMonitor.connectIfDue();
+        lock.lock();
+        if (stop_) break;
+        checkSteadyNode();
         if (!queue_.empty()) {
             // 書き込み → すぐ読み直し
             const MicCommand command = queue_.front();
@@ -329,9 +468,7 @@ void MicWorker::run() {
             const bool isNsParams = command.kind == MicCommand::Kind::SetNsParams;
             const bool isSteadyDb = command.kind == MicCommand::Kind::SetSteadyDb;
             const bool isApplyParams = command.kind == MicCommand::Kind::ApplySettings && command.withNsParams;
-            const int nsNodeId = state_.nsParams.nodeKnown ? state_.nsParams.nodeId : -1;
-            const int steadyNodeId = state_.steadyParams.nodeKnown ? state_.steadyParams.nodeId : -1;
-            const int nodeId = isSteadyDb ? steadyNodeId : nsNodeId;
+            const int nodeId = state_.nsParams.nodeKnown ? state_.nsParams.nodeId : -1;
             if (isNsParams || isApplyParams) {
                 // 書いた値が、これからの「かけたい値」になる
                 hasDesiredNs_ = true;
@@ -342,7 +479,8 @@ void MicWorker::run() {
             if (isSteadyDb || isApplyParams) {
                 hasDesiredSteady_ = true;
                 desiredSteadyDb_ = clampSteadyDb(command.steadyDb);
-                if (!isSteadyDb) appliedSteadyNodeId_ = -1;
+                desiredSteadyOutput_ = state_.devices.defaultOutputKey;
+                appliedSteady_ = {};
             }
             const MicState before = state_;
             const NsHiddenWrite hidden = hiddenNs_;
@@ -383,7 +521,7 @@ void MicWorker::run() {
                 bool paramsOk = true;
                 int appliedNode = -1;
                 bool wroteParams = false;
-                int appliedSteadyNode = -1;
+                SteadyParams steadyTarget;
                 bool wroteSteady = false;
                 // 自動音量調整の設定が無い（Frame をまだ再起動していない）ときは書かない（使えるようになるまでオン）
                 if (!before.gainMissing && (!skip || !before.gainKnown || before.gain != command.autoGain)) {
@@ -419,10 +557,10 @@ void MicWorker::run() {
                     const SteadyParams steadyNow = readSteadyParams();
                     if (steadyNow.nodeKnown) {
                         if (!needSteadyWrite(steadyNow, command.steadyDb, skip, hiddenSteady)) {
-                            appliedSteadyNode = steadyNow.nodeId;
+                            steadyTarget = steadyNow;
                         } else {
                             const bool ok = writeSteadyParams(steadyNow.nodeId, command.steadyDb);
-                            if (ok) appliedSteadyNode = steadyNow.nodeId;
+                            if (ok) steadyTarget = steadyNow;
                             wroteSteady = ok;
                             paramsOk = paramsOk && ok;
                         }
@@ -434,8 +572,10 @@ void MicWorker::run() {
                 lock.lock();
                 if (appliedNode >= 0) appliedNodeId_ = appliedNode;
                 if (wroteParams) noteWrite(fresh.nsParams, appliedNode, command.vad, command.grace);
-                if (appliedSteadyNode >= 0) appliedSteadyNodeId_ = appliedSteadyNode;
-                if (wroteSteady) noteSteady(fresh.steadyParams, appliedSteadyNode, command.steadyDb);
+                if (sameSteadyNode(fresh.steadyParams, steadyTarget)) {
+                    appliedSteady_ = steadyTarget;
+                    if (wroteSteady) noteSteady(fresh.steadyParams, steadyTarget.nodeId, command.steadyDb);
+                }
                 const bool noiseOk = nsOk && steadyOk;
                 if (echoOk && noiseOk && gainOk) {
                     fresh.writeError = paramsOk ? MicError::None : MicError::WriteNsParams;
@@ -454,7 +594,11 @@ void MicWorker::run() {
                 nextAutostart = after(kAutostartRefreshSec);
                 continue;
             }
-            const bool ok = execute(command, nodeId);
+            SteadyParams steadyTarget;
+            if (isSteadyDb) {
+                steadyTarget = steadyNodeChanged || !before.steadyParams.nodeKnown ? readSteadyParams() : before.steadyParams;
+            }
+            const bool ok = isSteadyDb ? writeSteadyParams(steadyTarget.nodeId, command.steadyDb) : execute(command, nodeId);
             const bool isDefault = command.kind == MicCommand::Kind::SetDefaultOutput ||
                                    command.kind == MicCommand::Kind::SetDefaultInput;
             MicState fresh;
@@ -475,9 +619,10 @@ void MicWorker::run() {
                 appliedNodeId_ = fresh.nsParams.nodeId;
                 noteWrite(fresh.nsParams, nodeId >= 0 ? nodeId : fresh.nsParams.nodeId, command.vad, command.grace);
             }
-            if (isSteadyDb && ok && fresh.steadyParams.nodeKnown) {
-                appliedSteadyNodeId_ = fresh.steadyParams.nodeId;
-                noteSteady(fresh.steadyParams, nodeId >= 0 ? nodeId : fresh.steadyParams.nodeId, command.steadyDb);
+            if (isSteadyDb && ok && sameSteadyNode(fresh.steadyParams, steadyTarget)) {
+                if (!sameSteadyNode(before.steadyParams, steadyTarget)) hiddenSteady_ = {};
+                appliedSteady_ = steadyTarget;
+                noteSteady(fresh.steadyParams, steadyTarget.nodeId, command.steadyDb);
             }
             if (ok) {
                 fresh.writeError = MicError::None;
@@ -509,7 +654,8 @@ void MicWorker::run() {
             // 自動起動の状態（systemctl）はめったに変わらないので、開いた直後と 5 秒おきだけ読む。
             // 出口とマイクの一覧（pw-dump）は、開いた直後と 5 秒おき・頼まれたとき
             const bool withAutostart = initial || refreshNow_ || now >= nextAutostart;
-            const bool withDevices = initial || refreshNow_ || devicesNow_ || now >= nextDevices;
+            const bool withDevices = initial || refreshNow_ || devicesNow_ || steadyNodeChanged || now >= nextDevices;
+            steadyNodeChanged = false;
             initial = false;
             refreshNow_ = false;
             devicesNow_ = false;
@@ -518,9 +664,9 @@ void MicWorker::run() {
             MicState fresh = readMicState(withAutostart);
             fresh.devices = withDevices ? readDevicesWithFallback() : previousDevices;
             lock.lock();
-            // ノードが作り直されていたら（id が変わった）、保存した値をかけ直す
+            // ノードが作り直されていたら、保存した値をかけ直す。
             applyDesiredIfNeeded(fresh.nsParams, lock);
-            applyDesiredSteadyIfNeeded(fresh.steadyParams, lock);
+            applyDesiredSteadyIfNeeded(fresh, lock);
             if (withAutostart) {
                 nextAutostart = after(kAutostartRefreshSec);
             } else {
@@ -561,7 +707,19 @@ void MicWorker::run() {
             // 起動した直後に WirePlumber がまだで設定を読めなかったときは、しばらく（最大 10 回）読み直す
             const bool retry = settingsRetries > 0 && (!state_.echoKnown || !state_.nsKnown) &&
                                state_.readError != MicError::NotInstalled;
-            if (!ok || (same && !retry)) continue;
+            if (!ok) continue;
+            const bool steadyChanged = std::exchange(steadyNodeChanged, false);
+            if (same && !retry) {
+                if (steadyChanged) {
+                    MicState fresh = state_;
+                    lock.unlock();
+                    fresh.steadyParams = steadyMonitor.hasNode() ? readSteadyParams() : SteadyParams();
+                    lock.lock();
+                    applyDesiredSteadyIfNeeded(fresh, lock);
+                    store(fresh);
+                }
+                continue;
+            }
             if (same) {
                 --settingsRetries;
                 std::fprintf(stderr, "[マイク] 設定をまだ読めていないので、読み直します\n");
@@ -574,7 +732,7 @@ void MicWorker::run() {
             fresh.devices = readDevicesWithFallback();
             lock.lock();
             applyDesiredIfNeeded(fresh.nsParams, lock);
-            applyDesiredSteadyIfNeeded(fresh.steadyParams, lock);
+            applyDesiredSteadyIfNeeded(fresh, lock);
             fresh.autostart = state_.autostart;
             fresh.writeError = state_.writeError;
             store(fresh);
@@ -584,7 +742,10 @@ void MicWorker::run() {
         // 起動した直後: 保存した値をまだかけていなければ、ノードが見つかるまで 5 秒おきに試す（かけたら止める）。
         // 一定の雑音を消すは、設定がある（入れて Frame を再起動した）ときだけ試す（サービスが動きだすのを待つ）
         const bool nsPending = hasDesiredNs_ && appliedNodeId_ < 0;
-        const bool steadyPending = hasDesiredSteady_ && appliedSteadyNodeId_ < 0 && state_.steadyKnown;
+        // registry がつながっている間は、ノードが現れる通知を待つ。失敗した書き込みは同じ間隔で試し直す。
+        const bool steadyPending = hasDesiredSteady_ && !appliedSteady_.nodeKnown && state_.steadyKnown &&
+                                   isSteadyOutput(state_.devices) && !steadyNodeChanged &&
+                                   (steadyMonitor.hasNode() || !steadyMonitor.connected());
         const bool applyPending = nsPending || steadyPending;
         if (applyPending && now >= nextApplyTry) {
             lock.unlock();
@@ -600,12 +761,10 @@ void MicWorker::run() {
                 }
             }
             if (steadyPending) {
-                applyDesiredSteadyIfNeeded(steadyParams, lock);
-                if (appliedSteadyNodeId_ >= 0) {
-                    MicState fresh = state_;
-                    fresh.steadyParams = steadyParams;
-                    store(fresh);
-                }
+                MicState fresh = state_;
+                fresh.steadyParams = std::move(steadyParams);
+                applyDesiredSteadyIfNeeded(fresh, lock);
+                store(fresh);
             }
             nextApplyTry = after(kApplyRetrySec);
             continue;

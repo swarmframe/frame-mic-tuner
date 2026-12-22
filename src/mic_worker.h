@@ -81,7 +81,7 @@ struct MicCommand {
  * 書き込みを頼まれたら、書いてすぐ読み直す。
  * ノイズ除去の強さは「かけたい値」を覚えておき、起動したとき（ノードが見つかるまで 5 秒おきに試す）と、
  * 読み直しでノードの id が変わっていたとき（PipeWire がノードを作り直したとき）にかけ直す。
- * 一定の雑音を消す強さも同じ（frame-mic-tuner-denoise.service が起動し直すとノードの id が変わる）。
+ * 一定の雑音を消すノードは PipeWire の registry でも見張り、パネルを閉じている間も作り直されたらかけ直す。
  */
 class MicWorker {
 public:
@@ -164,7 +164,8 @@ private:
     NsHiddenWrite hiddenNs_;      ///< 書いた値が読み返しにまだ出ていない（PipeWire 1.6。読み返しの代わりにかけたい値を見せる）
     bool hasDesiredSteady_ = false;  ///< 一定の雑音を消す強さの「かけたい値」があるか
     double desiredSteadyDb_ = kSteadyDbDefault;
-    int appliedSteadyNodeId_ = -1;   ///< かけたい値を最後にかけたノードの id（-1 = まだ）
+    std::string desiredSteadyOutput_;  ///< かけたい値を覚えた既定の出力
+    SteadyParams appliedSteady_;      ///< かけたい値を最後にかけたノード
     SteadyHiddenWrite hiddenSteady_; ///< 書いた値が読み返しにまだ出ていない（NsHiddenWrite と同じ）
     uint64_t requested_ = 0;      ///< 受け付けた書き込みの数
     uint64_t completed_ = 0;      ///< 終わった書き込みの数（捨てた分も含む）
@@ -175,8 +176,7 @@ private:
     /**
      * 書き込みを 1 つ実行する（mutex は持たずに呼ぶ）。
      * @param command 書き込み
-     * @param nodeId 強さを書くノードの id（SetNsParams なら ns_capture、SetSteadyDb なら frame_mic_denoise_capture。
-     *               -1 なら読んで探す）
+     * @param nodeId SetNsParams で書く ns_capture の id（-1 なら読んで探す）
      * @return 成功したら true
      */
     static bool execute(const MicCommand& command, int nodeId);

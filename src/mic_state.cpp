@@ -336,7 +336,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
     const bool sameSteady = a.steadyKnown == b.steadyKnown && a.steady == b.steady && a.steadyMissing == b.steadyMissing &&
                             a.steadyLeftOn == b.steadyLeftOn &&
                             sa.nodeKnown == sb.nodeKnown && sa.nodeId == sb.nodeId && sa.dbKnown == sb.dbKnown &&
-                            sa.db == sb.db && a.steadyApplied == b.steadyApplied;
+                            sa.nodeSerial == sb.nodeSerial && sa.db == sb.db && a.steadyApplied == b.steadyApplied;
     const bool sameGain = a.gainKnown == b.gainKnown && a.gain == b.gain && a.gainMissing == b.gainMissing &&
                           a.ownEchoKnown == b.ownEchoKnown;
     return a.loaded == b.loaded && a.echoKnown == b.echoKnown && a.echo == b.echo && a.nsKnown == b.nsKnown &&
@@ -367,7 +367,8 @@ namespace {
  * @param controls 見つかったときの control の書き込み先（info.params.Props の "params": [名前, 値, ...]）
  * @return ノードが見つかったら true
  */
-bool parseFilterDump(const std::string& text, const char* nodeName, int& nodeId, std::map<std::string, double>& controls) {
+bool parseFilterDump(const std::string& text, const char* nodeName, int& nodeId, std::map<std::string, double>& controls,
+                     std::string* nodeSerial = nullptr) {
     JsonValue root;
     std::string error;
     if (!parseJson(text, root, error) || root.type != JsonValue::Type::Array) return false;
@@ -379,6 +380,10 @@ bool parseFilterDump(const std::string& text, const char* nodeName, int& nodeId,
         const JsonValue* id = object.get("id");
         if (id == nullptr || !id->isNumber()) continue;
         nodeId = static_cast<int>(id->number);
+        if (nodeSerial != nullptr) {
+            const JsonValue* serial = props->get("object.serial");
+            if (serial != nullptr && (serial->isNumber() || serial->isString())) *nodeSerial = serial->text;
+        }
         // info.params.Props は複数のオブジェクトの配列。LADSPA の control は "params": [名前, 値, 名前, 値, ...] にある
         const JsonValue* paramsObject = info->get("params");
         const JsonValue* propsList = paramsObject != nullptr ? paramsObject->get("Props") : nullptr;
@@ -420,7 +425,7 @@ NsParams parseNsDump(const std::string& text) {
 SteadyParams parseSteadyDump(const std::string& text) {
     SteadyParams params;
     std::map<std::string, double> controls;
-    if (!parseFilterDump(text, kSteadyNodeName, params.nodeId, controls)) return params;
+    if (!parseFilterDump(text, kSteadyNodeName, params.nodeId, controls, &params.nodeSerial)) return params;
     params.nodeKnown = true;
     const auto db = controls.find(kSteadyDbParam);
     if (db != controls.end()) {
@@ -428,6 +433,10 @@ SteadyParams parseSteadyDump(const std::string& text) {
         params.db = db->second;
     }
     return params;
+}
+
+bool sameSteadyNode(const SteadyParams& a, const SteadyParams& b) {
+    return a.nodeKnown && b.nodeKnown && a.nodeId == b.nodeId && a.nodeSerial == b.nodeSerial;
 }
 
 bool parseNodePresent(const std::string& text, const char* nodeName) {

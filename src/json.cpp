@@ -125,12 +125,13 @@ private:
             ++pos_;
         }
         if (pos_ == start) return fail("解釈できない文字があります");
-        const std::string token = src_.substr(start, pos_ - start);
+        std::string token = src_.substr(start, pos_ - start);
         char* end = nullptr;
         const double value = std::strtod(token.c_str(), &end);
         if (end == nullptr || *end != '\0') return fail("数値の形が正しくありません: " + token);
         out.type = JsonValue::Type::Number;
         out.number = value;
+        out.text = std::move(token);
         return true;
     }
 
