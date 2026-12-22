@@ -131,6 +131,8 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     noiseBandEdges_[++numNoiseBands_] = bins_;
     smoothStep_ = step(time, 0.075);
     shortPowerStep_ = step(time, 0.028);
+    ambientStep_ = step(time, 0.80);
+    releaseStep_ = step(time, 0.022);
     detailRadius_ = std::clamp(static_cast<int>(std::round(190.0f / binHz_)), 2, 10);
     openStep_ = step(time, 0.010);
     closeStep_ = step(time, 0.060);
@@ -191,7 +193,6 @@ void SpectralDenoiserV2::resetMainsHum() noexcept {
 
 void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     std::fill_n(gain_.begin(), bins_, 1.0f);
-    std::fill_n(previousLocalRatio_.begin(), bins_, 0.0f);
     std::fill_n(linePersistence_.begin(), bins_, 0.0f);
     std::fill_n(localFloor_.begin(), bins_, 0.0f);
     coherentBins_.fill({});
@@ -214,7 +215,9 @@ void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     rumbleBedPersistence_ = 0;
     rumbleTone_ = {};
     stationaryPitchHz_ = 0;
-    motorPresence_ = stableMotorPresence_ = 0;
+    motorPresence_ = 0;
+    airflowScale_ = 1;
+    motorDrift_ = 0;
     stationaryPitchBlocks_ = 0;
     confirmedStationaryPitchHz_ = 0;
     stationaryPitchMemoryBlocks_ = 0;
@@ -742,7 +745,9 @@ void SpectralDenoiserV2::reduceCoherentNoise(bool transient) noexcept {
 
     std::array<float, kCoherentBins> evidence;
     float strongest = 0;
-    float strongestStable = 0;
+    float drift = 0;
+    const bool accelerating = airflowScale_ > 1.2f;
+    const float minAgreement = accelerating ? 0.45f : 0.90f;
     for (int k = 2; k <= last; ++k) {
         auto& bin = coherentBins_[k];
         const auto observed = spectrum_[k];
@@ -757,25 +762,41 @@ void SpectralDenoiserV2::reduceCoherentNoise(bool transient) noexcept {
         // Once learned, allow a gradual RPM change. Its lobe can cross an
         // FFT boundary, so a neighboring bin may corroborate the new phase.
         float tracking = 0.0f;
-        if (phaseMagnitude > 0.89f * std::max(kPowerFloor, bin.recentPower)) {
+        if (phaseMagnitude > 0.86f * std::max(kPowerFloor, bin.recentPower)) {
             for (int j = std::max(2, k - 1); j <= std::min(last, k + 1); ++j) {
                 const auto& reference = coherentBins_[j];
                 if (reference.evidence < 0.80f) continue;
                 const auto phase = j == k ? reference.averageAdvance : reference.advance;
                 const float agreement = (bin.advance * std::conj(phase)).real();
-                if (agreement > (j == k ? 0.90f : 0.985f) * phaseMagnitude * std::abs(phase)) {
+                if (agreement > (j == k ? minAgreement : 0.975f) * phaseMagnitude * std::abs(phase)) {
                     tracking = std::max(tracking, reference.evidence);
                 }
             }
         }
 
         const auto advance = bin.advance / std::max(phaseMagnitude, kPowerFloor);
-        const auto predicted = bin.estimate * advance;
+        // A long predictor trails a changing blade frequency. Crossfade to
+        // a one-hop prediction only when the airflow also rises. Keep the
+        // slower predictor at voice fundamentals and on large innovations.
+        auto predicted = bin.estimate * advance;
+        if (airflowScale_ > 1.15f && tracking > 0 && recentValid && !transient) {
+            const auto prior = bin.history[previous] * advance;
+            const float consistency = confidence(phaseMagnitude / bin.recentPower, 0.86f, 0.97f);
+            const float error = std::norm(observed - prior) / bin.recentPower;
+            const float share = (1.0f - confidence(error, 0.15f, 0.72f)) * consistency;
+            // For a half-window hop the phase at the bin center is k*pi.
+            // Unwrap the residual within one bin, including when the rotor
+            // and a lower voice occupy opposite slopes of the same lobe.
+            const auto offset = k % 2 == 0 ? advance : -advance;
+            const float hz = binHz_ * (k + static_cast<float>(std::arg(offset) / kPi));
+            predicted += share * confidence(hz, 130.0f, 165.0f) * (0.5f * (prior + observed) - predicted);
+        }
         const auto innovation = observed - predicted;
         evidence[k] = bin.evidence;
         if (!transient) {
             evidence[k] = std::clamp(bin.evidence + (established || tracking > 0.0f ? coherentRise_ : -coherentRise_),
                                      0.0f, std::max(bin.evidence, established ? 1.0f : tracking));
+            if (accelerating && k * binHz_ > 140.0f) evidence[k] = std::max(evidence[k], tracking);
             // During a change of speed, keep the estimate anchored to the
             // learned line while the current window can contain a syllable.
             bin.estimate = predicted + (established ? coherentLearnStep_ : 0.25f * coherentLearnStep_) * innovation;
@@ -785,7 +806,11 @@ void SpectralDenoiserV2::reduceCoherentNoise(bool transient) noexcept {
         const float learned = confidence(evidence[k], 0.65f, 1.0f);
         if (k * binHz_ < 850.0f && bin.power > 0.012f * frame_ * frameEnergy_) {
             strongest = std::max(strongest, learned);
-            if (established) strongestStable = std::max(strongestStable, learned);
+            if (tracking > 0.0f && phaseMagnitude > 0.9f * bin.recentPower) {
+                const float alignment = (advance * std::conj(bin.averageAdvance)).real();
+                const float cosine = alignment / std::max(kPowerFloor, std::abs(bin.averageAdvance));
+                drift = std::max(drift, learned * confidence(1.0f - cosine, 0.012f, 0.075f));
+            }
         }
         if (learned == 0.0f) continue;
         // Bound subtraction by what is present in this window so a stopped
@@ -797,8 +822,8 @@ void SpectralDenoiserV2::reduceCoherentNoise(bool transient) noexcept {
     for (int k = 2; k <= last; ++k) coherentBins_[k].evidence = evidence[k];
     coherentFrameValid_[coherentPosition_] = !transient;
     coherentPosition_ = (coherentPosition_ + 1) % coherentDelay_;
+    motorDrift_ += (drift > motorDrift_ ? closeStep_ : humPowerStep_) * (drift - motorDrift_);
     motorPresence_ += closeStep_ * (strongest - motorPresence_);
-    stableMotorPresence_ += closeStep_ * (strongestStable - stableMotorPresence_);
 }
 
 void SpectralDenoiserV2::applyTransientGains() noexcept {
@@ -881,7 +906,9 @@ void SpectralDenoiserV2::processFrame() noexcept {
         stationaryRiseHops_ = 0;
         pitchHold_ = bassHold_ = 0;
         stationaryPitchHz_ = 0;
-        motorPresence_ = stableMotorPresence_ = 0;
+        motorPresence_ = 0;
+        airflowScale_ = 1;
+        motorDrift_ = 0;
         stationaryPitchBlocks_ = 0;
         stationaryPitchMemoryBlocks_ = 0;
         localRiseHops_.fill(0);
@@ -892,7 +919,6 @@ void SpectralDenoiserV2::processFrame() noexcept {
             rumbleBedPersistence_ = 0;
             rumbleTone_ = {};
             std::fill_n(shortPower_.begin(), bins_, kPowerFloor);
-            std::fill_n(previousLocalRatio_.begin(), bins_, 0.0f);
         }
         if (silent_ < silenceHops_ && ++silent_ == silenceHops_) resetNoiseEstimator();
     } else {
@@ -949,7 +975,7 @@ void SpectralDenoiserV2::adaptNoiseDrop(const Bins& power) noexcept {
     for (int k = 0; k < bins_; ++k) {
         smoothed_[k] = std::max(kPowerFloor, smoothed_[k] * scale);
         shortPower_[k] = std::max(kPowerFloor, shortPower_[k] * scale);
-        previousLocalRatio_[k] = 0.0f;
+        ambient_[k] = std::max(kPowerFloor, ambient_[k] * scale);
         noise_[k] = std::max(kPowerFloor, noise_[k] * scale);
         localFloor_[k] *= scale;
         for (auto& block : history_) {
@@ -1044,6 +1070,7 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
             // Average several complete windows before retaining minima. A
             // single noisy periodogram can seed bins with deep random nulls.
             minimum = smoothed_[k];
+            ambient_[k] = smoothed_[k];
             noise_[k] = smoothed_[k];
         } else {
             minimum = std::min(minimum, smoothed_[k]);
@@ -1073,6 +1100,7 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
         for (int k = 0; k < bins_; ++k) {
             const float scale = 1.0f + (1.0f - tone[k]) * (noiseScale - 1.0f);
             noise_[k] *= scale;
+            ambient_[k] *= scale;
             localFloor_[k] = 0.0f;
             for (auto& block : history_) {
                 if (block[k] != kNoMinimum) block[k] *= scale;
@@ -1086,25 +1114,8 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
     suppressStationaryHarmonics(stationary);
     if (blockAge_ == 0 && age_ >= startupHops_) trackRumbleTone();
 
-    std::array<double, kMaxBins> backgroundPrefix;
-    std::array<float, kMaxBins> onsetPrefix;
-    Bins shortRatioPrefix;
-    double backgroundSum = 0;
-    float onsetSum = 0;
-    float shortRatioSum = 0;
-    for (int k = 0; k < bins_; ++k) {
-        const float background = noiseFloorAt(k);
-        backgroundSum += background;
-        backgroundPrefix[k] = backgroundSum;
-        onsetSum += std::min(5.0f, power[k] / std::max(smoothed_[k], 0.58f * background));
-        onsetPrefix[k] = onsetSum;
-        shortRatioSum += std::min(4.0f, shortPower_[k] / background);
-        shortRatioPrefix[k] = shortRatioSum;
-    }
-
     // A completely cold instance has no way to distinguish the first breath
     // from background. Bring in the full floor only after its first syllable.
-    const float startup = confidence(static_cast<float>(age_), startupHoldHops_, startupHops_);
     float fricative = 0.0f;
     if (age_ < fricativeFadeHops_ && hop_ * binHz_ >= 10000.0f) {
         const auto meanPower = [&](float lowHz, float highHz) {
@@ -1118,50 +1129,115 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
                                        1.35f, 2.1f);
         fricative = 0.85f * shape * (1.0f - confidence(static_cast<float>(age_), startupHops_, fricativeFadeHops_));
     }
-    const float motorBed = 0.55f * motorPresence_ + 0.25f * stableMotorPresence_;
+    updateAirflow();
+    updateMask(power, tone, tonal, stationary, attack, fricative);
+    if (++blockAge_ == blockHops_) {
+        blockAge_ = 0;
+        block_ = (block_ + 1) % kHistory;
+        std::fill_n(history_[block_].begin(), bins_, kNoMinimum);
+    }
+    if (age_ < std::max(fricativeFadeHops_, kSeedHops)) ++age_;
+}
+
+void SpectralDenoiserV2::updateAirflow() noexcept {
+    // A rising motor changes both the phase of learned lines and the
+    // broadband floor. The lower quartile rejects localized mouth sounds.
+    // Use this correction only for the mask, leaving the minima intact.
+    float scale = 1.0f;
+    if (motorDrift_ > 0.04f) {
+        Bands airflow {};
+        for (int b = 0; b < numNoiseBands_; ++b) {
+            const int first = noiseBandEdges_[b];
+            const int end = noiseBandEdges_[b + 1];
+            for (int k = first; k < end; ++k) airflow[b] += std::min(10.0f, smoothed_[k] / ambient_[k]);
+            airflow[b] /= end - first;
+        }
+        const auto quartile = airflow.begin() + numNoiseBands_ / 4;
+        std::nth_element(airflow.begin(), quartile, airflow.begin() + numNoiseBands_);
+        const float common = *quartile;
+        scale = 1.0f + confidence(motorDrift_, 0.04f, 0.31f) * std::max(0.0f, common - 1.08f);
+    }
+    airflowScale_ += closeStep_ * (scale - airflowScale_);
+}
+
+void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const Bins& tonal,
+                                    const Bins& stationary, const Bands& attack, float fricative) noexcept {
+    // The minimum envelope resists sudden changes but varies between bins.
+    // Track a clipped mean inside that envelope to calibrate local SNR.
+    // The small upward correction offsets clipping of noise power peaks.
+    const float adapt = age_ < startupHoldHops_ ? smoothStep_ : ambientStep_;
+    const float compensation = 1.0f + 0.61f * (airflowScale_ - 1.0f);
+    using Prefix = std::array<float, kMaxBins + 1>;
+    Prefix instant, recent, slow;
+    instant[0] = recent[0] = slow[0] = 0;
+    for (int k = 0; k < bins_; ++k) {
+        const float floor = noiseFloorAt(k);
+        float& mean = ambient_[k];
+        mean += adapt * (std::min(1.035f * power[k], 3.5f * mean) - mean);
+        const float lower = floor > noise_[k] ? 0.93f : 0.65f;
+        mean = std::clamp(mean, lower * floor, 1.20f * floor);
+
+        // Normalize before pooling. A single strong motor line must not
+        // mask its neighbors or make a whole region look like foreground.
+        const float background = mean * compensation;
+        instant[k + 1] = instant[k] + std::min(6.0f, power[k] / background);
+        recent[k + 1] = recent[k] + std::min(5.0f, shortPower_[k] / background);
+        slow[k + 1] = slow[k] + std::min(3.5f, smoothed_[k] / background);
+    }
+
+    const float startup = confidence(static_cast<float>(age_), startupHoldHops_, startupHops_);
+    const float settled = confidence(static_cast<float>(age_), startupHops_, fricativeFadeHops_);
+    const float ramp = confidence(airflowScale_, 1.10f, 1.30f);
     Bins target;
     for (int k = 0; k < bins_; ++k) {
-        const int lo = std::max(0, k - 8);
-        const int hi = std::min(bins_ - 1, k + 8);
-        const double background = backgroundPrefix[hi] - (lo > 0 ? backgroundPrefix[lo - 1] : 0);
-        const double foreground = prefix[hi] - (lo > 0 ? prefix[lo - 1] : 0);
-        // A rise shared by neighboring bins is more likely to be a breath
-        // or a syllable than a random peak in stationary noise.
-        const float ratio = static_cast<float>(foreground / std::max(background, static_cast<double>(kPowerFloor)));
-        const float detail = confidence(ratio, 0.95f, 2.25f) * 0.86f;
-        // Short unvoiced onsets also need support in their own neighborhood.
-        // A rise in a wide band alone would open unrelated background bins.
-        const float onset = (onsetPrefix[hi] - (lo > 0 ? onsetPrefix[lo - 1] : 0)) / (hi - lo + 1);
-        const float localOnset = 0.70f * confidence(onset, 1.32f, 2.12f) * confidence(ratio, 0.66f, 1.02f);
+        const auto average = [&](const Prefix& prefix, int radius) {
+            const int lo = std::max(0, k - radius);
+            const int end = std::min(bins_, k + radius + 1);
+            return (prefix[end] - prefix[lo]) / (end - lo);
+        };
         const float hz = k * binHz_;
-        const float binNoise = noiseFloorAt(k);
-        const float shortRatio = shortPower_[k] / binNoise;
-        const float broadAttack = attack[k * bands_ / bins_] * (0.44f + 0.56f * confidence(ratio, 0.62f, 1.12f));
-        // In the lower voice bands, avoid lifting the background alongside
-        // an onset confined to a different part of the same broad band.
-        const float lowVoice = confidence(hz, 120.0f, 245.0f) * (1.0f - confidence(hz, 1100.0f, 2200.0f));
-        const float attackSupport = confidence(shortRatio, 0.56f, 1.10f);
-        const float localAttack = broadAttack * (1.0f - 0.54f * lowVoice * (1.0f - attackSupport));
+        const float background = ambient_[k] * compensation;
+        const float ratio = shortPower_[k] / background;
+        const float local = average(recent, detailRadius_);
+        const float wide = average(recent, 3 * detailRadius_);
 
-        // Compare each bin with its own floor before pooling neighbors. A
-        // loud motor bin must not outweigh adjacent breath energy in quieter
-        // bins. Corroborate a rise with the preceding hop to reject noise peaks.
-        const int fineLo = std::max(0, k - detailRadius_);
-        const int fineHi = std::min(bins_ - 1, k + detailRadius_);
-        const float localRatio = (shortRatioPrefix[fineHi] - (fineLo > 0 ? shortRatioPrefix[fineLo - 1] : 0.0f)) /
-            (fineHi - fineLo + 1);
-        const float corroborated = localRatio - 0.66f * std::max(0.0f, localRatio - previousLocalRatio_[k]);
-        previousLocalRatio_[k] = localRatio;
-        const float breathBand = confidence(hz, 145.0f, 270.0f) * (1.0f - confidence(hz, 3700.0f, 7800.0f));
-        const float binSupport = confidence(shortRatio, 0.73f, 1.50f) * confidence(shortRatio, 0.47f, 1.34f);
-        const float breathGain = 0.96f * breathBand * confidence(corroborated, 0.99f, 1.78f) * binSupport;
+        // Estimate clean amplitude from excess power. Require neighboring
+        // support for weak bins, but allow a well-resolved harmonic alone.
+        const float narrow = confidence(ratio, 3.1f, 5.5f);
+        const float active = std::max({narrow, confidence(local, 1.28f, 2.08f), confidence(wide, 1.18f, 1.76f)});
+        const float support = std::max({narrow, confidence(local, 1.28f, 2.0f), confidence(wide, 1.06f, 1.36f)});
+        const float excess = std::max(0.0f, 1.0f - 1.08f / std::max(1.0f, ratio));
+        const float detail = active * std::sqrt(excess) * support;
 
-        const float motorBand = 1.0f - confidence(hz, 500.0f, 1150.0f);
-        const float tonalLift = smoothed_[k] / binNoise;
-        // A learned motor also colors the surrounding diffuse background.
-        // Preserve new tonal energy in those bins as it rises above the bed.
-        const float tonalSupport = 1.0f - motorBed * motorBand * (1.0f - confidence(tonalLift, 0.50f, 1.30f));
-        float protectedGain = std::max({detail, localOnset, localAttack, breathGain, tone[k] * 0.96f * tonalSupport});
+        // An unvoiced breath may never form a peak. Confirm a sustained
+        // lift over 75 ms, but follow its envelope on the 28 ms path.
+        const float air = confidence(hz, 5000.0f, 9500.0f);
+        const float body = confidence(hz, 100.0f, 250.0f) * (1.0f - air);
+        const float breath = body * confidence(average(slow, detailRadius_), 1.09f, 1.50f) *
+            confidence(local, 0.89f, 1.47f) * (0.42f + 0.56f * confidence(ratio, 0.70f, 1.68f));
+
+        // Keep short clicks and high fricatives ahead of the slow path.
+        const float peak = confidence(power[k] / background, 6.5f, 12.0f) *
+            confidence(average(instant, detailRadius_), 1.75f, 3.0f);
+        const float onset = attack[k * bands_ / bins_];
+        const float fast = (onset + 0.32f * air * onset * (1.0f - onset)) / airflowScale_;
+        const float attackGain = fast * std::max(confidence(local, 1.0f, 1.50f),
+            (0.26f + 0.74f * air) * confidence(wide, 0.55f, 1.00f)) *
+            (0.58f + 0.42f * confidence(ratio, 0.62f, 1.55f));
+
+        // During a speed change, leave low fundamentals to the coherent
+        // subtractor so broadband compensation does not erase them too.
+        const float lift = smoothed_[k] / (noiseFloorAt(k) * compensation);
+        const float sustained = tone[k] * std::max({confidence(lift, 0.71f, 1.45f),
+            (1.0f - motorPresence_) * confidence(hz, 90.0f, 170.0f) * (1.0f - air),
+            ramp * (1.0f - confidence(hz, 145.0f, 260.0f))});
+        float protectedGain = std::max({detail, breath, attackGain, peak, sustained});
+        if (settled < 1.0f) {
+            const float first = confidence(local, 1.0f, 1.52f) * confidence(ratio, 0.36f, 1.04f);
+            protectedGain = std::max(protectedGain, first * (1.0f - settled));
+        }
+        const float low = (1.0f - confidence(hz, 35.0f, 115.0f)) * (1.0f - confidence(lift, 1.55f, 5.50f));
+        protectedGain *= 1.0f - low * settled;
         if (fricative > 0.0f) {
             const float band = confidence(hz, 1000.0f, 2200.0f) * (1.0f - confidence(hz, 6000.0f, 8500.0f));
             protectedGain = std::max(protectedGain, fricative * band);
@@ -1173,14 +1249,8 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
                               target[std::min(bins_ - 1, k + 1)]) * 0.25f;
         const float foregroundGain = tonal[k] > 0 ? std::max(target[k], nearby) : nearby;
         const float desired = foregroundGain - stationary[k] * (foregroundGain - floorGain_);
-        gain_[k] += (desired > gain_[k] ? openStep_ : closeStep_) * (desired - gain_[k]);
+        gain_[k] += (desired > gain_[k] ? std::max(openStep_, desired) : releaseStep_) * (desired - gain_[k]);
     }
-    if (++blockAge_ == blockHops_) {
-        blockAge_ = 0;
-        block_ = (block_ + 1) % kHistory;
-        std::fill_n(history_[block_].begin(), bins_, kNoMinimum);
-    }
-    if (age_ < std::max(fricativeFadeHops_, kSeedHops)) ++age_;
 }
 
 void SpectralDenoiserV2::fft(bool inverse) noexcept {

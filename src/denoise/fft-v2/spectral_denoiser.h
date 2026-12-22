@@ -75,6 +75,9 @@ private:
     void fft(bool inverse) noexcept;
     void resetNoiseEstimator() noexcept;
     void updateGains(bool completeLevelDrop) noexcept;
+    void updateAirflow() noexcept;
+    void updateMask(const Bins& power, const Bins& tone, const Bins& tonal, const Bins& stationary,
+                    const Bands& attack, float fricative) noexcept;
     void adaptNoiseDrop(const Bins& power) noexcept;
     void trackPitchSample(float sample) noexcept;
     bool hasVoicedPitch(float power) const noexcept;
@@ -119,6 +122,8 @@ private:
     int detailRadius_;
     float smoothStep_;
     float shortPowerStep_;
+    float ambientStep_;
+    float releaseStep_;
     float slowRise_;
     float fastRise_;
     float openStep_;
@@ -149,7 +154,7 @@ private:
     std::array<Bins, kHistory> history_;
     Bins smoothed_;
     Bins shortPower_;
-    Bins previousLocalRatio_;
+    Bins ambient_;
     Bins noise_;
     Bins localFloor_;
     Bins gain_;
@@ -184,7 +189,8 @@ private:
     float rumbleBedPersistence_ = 0;
     float stationaryPitchHz_ = 0;
     float motorPresence_ = 0;
-    float stableMotorPresence_ = 0;
+    float airflowScale_ = 1;
+    float motorDrift_ = 0;
     int stationaryPitchBlocks_ = 0;
     float confirmedStationaryPitchHz_ = 0;
     int stationaryPitchMemoryBlocks_ = 0;
