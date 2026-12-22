@@ -66,6 +66,14 @@ double level(const Audio& input, const Result& output, double start, double end,
     return (projection ? 20 : 10) * std::log10(std::abs(signal) / reference);
 }
 
+Audio whiteNoise(std::size_t samples, float rms, unsigned seed) {
+    Audio noise(samples);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0f, rms);
+    for (float& sample : noise) sample = normal(rng);
+    return noise;
+}
+
 void checkStreaming(const char* plugin, int rate, int expectedDelay) {
     Audio input(rate / 4);
     const int peak = rate / 10;
@@ -107,6 +115,7 @@ void checkFft(const char* legacy, const char* v2) {
 
     const auto fan = process(v2, stepped, 513);
     const auto previousFan = process(legacy, stepped, 513);
+    require(level(stepped, fan, 3.7, 4) < -14, "FFT-v2 let a uniform noise step through for too long");
     require(level(stepped, fan, 4, 5) < -14 && level(stepped, fan, 4, 5) < level(stepped, previousFan, 4, 5) - 8,
             "FFT-v2 tracked a broadband noise step too slowly");
     require(level(stepped, fan, 9.5, 10.5) < -18, "FFT-v2 lost steady-state suppression");
@@ -124,12 +133,99 @@ void checkFft(const char* legacy, const char* v2) {
         require(std::abs(bypass.audio[i + bypass.delay] - low[i]) < 1e-6, "FFT-v2 zero strength did not reconstruct input");
     }
 }
+
+void checkFftResume(const char* v2) {
+    const auto noise = whiteNoise(6 * kRate, 0.002f, 225);
+    // Resume at opposite ends of the first active hop and in between.
+    for (int firstHopSamples : {8, 128, 512}) {
+        Audio input = noise;
+        const int resume = 320 * 512 - firstHopSamples;
+        std::fill(input.begin() + 3 * kRate, input.begin() + resume, 0.0f);
+        const auto output = process(v2, input, 137);
+        const double start = static_cast<double>(resume) / kRate;
+        require(level(input, output, start + 0.5, start + 0.7) < -15,
+                "FFT-v2 seeded its noise estimate from a partially silent frame");
+    }
+}
+
+void checkFftStationaryPeaks(const char* v2) {
+    const auto noise = whiteNoise(6 * kRate, 0.0007f, 307);
+    for (double frequency : {0.0, 60.0, 120.0, 937.5}) {
+        Audio tone(noise.size());
+        Audio mix = noise;
+        for (std::size_t i = kRate; i < tone.size(); ++i) {
+            tone[i] = static_cast<float>(0.015 * std::cos(2 * kPi * frequency * i / kRate));
+            mix[i] += tone[i];
+        }
+        const auto output = process(v2, mix, 513);
+        require(level(tone, output, 1.0, 1.3, true) > -5, "FFT-v2 suppressed a new tonal attack");
+        require(level(tone, output, 4.5, 5.5, true) < -16, "FFT-v2 retained an isolated stationary peak");
+    }
+
+    Audio mix = whiteNoise(9 * kRate, 0.0013f, 403);
+    Audio hum(mix.size());
+    Audio voice(mix.size());
+    double phase = 0;
+    for (std::size_t i = 0; i < mix.size(); ++i) {
+        const double time = static_cast<double>(i) / kRate;
+        hum[i] = static_cast<float>(0.012 * std::sin(2 * kPi * 120 * time));
+        if (time >= 3.25 && time < 6.25) {
+            phase += 2 * kPi * (128 + 6 * std::sin(2 * kPi * 3.1 * time)) / kRate;
+            for (int harmonic = 1; harmonic <= 6; ++harmonic) {
+                voice[i] += static_cast<float>(0.008 * std::sin(harmonic * phase) / harmonic);
+            }
+        }
+        mix[i] += hum[i] + voice[i];
+    }
+    const auto output = process(v2, mix, 513);
+    require(level(hum, output, 2, 3, true) < -16 && level(hum, output, 8, 8.9, true) < -16,
+            "FFT-v2 retained hum during speech gaps");
+    require(level(voice, output, 3.3, 6.2, true) > -5,
+            "FFT-v2 suppressed a moving harmonic voice near an established hum");
+}
+
+void checkFftWeakOnset(const char* v2) {
+    auto mix = whiteNoise(5 * kRate, 0.002f, 225);
+    const auto shape = whiteNoise(mix.size(), 1.0f, 877);
+    Audio fricative(mix.size());
+    for (int i = 3 * kRate; i < 3 * kRate + 8640; ++i) {
+        const double time = static_cast<double>(i - 3 * kRate) / kRate;
+        const double envelope = std::min({1.0, time / 0.006, (0.180 - time) / 0.012});
+        // First-differenced noise gives the burst more energy in the high bands.
+        fricative[i] = static_cast<float>(0.000502 * envelope * (shape[i] - shape[i - 1]));
+        mix[i] += fricative[i];
+    }
+    const auto output = process(v2, mix, 511);
+    require(level(fricative, output, 3, 3.03, true) > -15, "FFT-v2 lost a weak fricative onset");
+    require(level(fricative, output, 3, 3.12, true) > -15, "FFT-v2 lost a weak sustained fricative");
+    require(level(mix, output, 2, 3) < -17, "FFT-v2 opened repeatedly on steady noise");
+
+    const auto lowRateNoise = whiteNoise(4 * kRate, 0.002f, 128);
+    const auto lowRate = process(v2, lowRateNoise, 511, 20, 16000);
+    require(level(lowRateNoise, lowRate, 1, 3) < -17, "FFT-v2 opened repeatedly on low-rate steady noise");
+}
+
+void checkFftStrength(const char* v2) {
+    const auto noise = whiteNoise(2 * kRate, 0.002f, 155);
+    const auto bypass = process(v2, noise, 137, 0);
+    for (float strength : {-1.0f, -2.0f, std::numeric_limits<float>::quiet_NaN(),
+                           std::numeric_limits<float>::infinity()}) {
+        require(process(v2, noise, 137, strength).audio == bypass.audio,
+                "FFT-v2 failed to normalize an out-of-range strength to zero");
+    }
+    require(process(v2, noise, 137, 41).audio == process(v2, noise, 137, 40).audio,
+            "FFT-v2 failed to clamp strength at 40 dB");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc != 4) return 2;
     try {
         checkFft(argv[1], argv[2]);
+        checkFftResume(argv[2]);
+        checkFftStationaryPeaks(argv[2]);
+        checkFftWeakOnset(argv[2]);
+        checkFftStrength(argv[2]);
         checkStreaming(argv[2], kRate, 1024);
         checkStreaming(argv[2], 16000, 256);
         checkStreaming(argv[3], kRate, 1440);

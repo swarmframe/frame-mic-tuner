@@ -28,7 +28,6 @@ struct Instance {
     explicit Instance(unsigned long rate) : denoiser(rate) {}
     SpectralDenoiserV2 denoiser;
     LADSPA_Data* ports[kPortCount] = {};
-    float appliedStrength = -1.0f;
 };
 
 LADSPA_Handle instantiate(const LADSPA_Descriptor*, unsigned long sampleRate) {
@@ -42,14 +41,12 @@ void connectPort(LADSPA_Handle handle, unsigned long port, LADSPA_Data* location
 void activate(LADSPA_Handle handle) {
     auto* self = static_cast<Instance*>(handle);
     self->denoiser.reset();
-    self->appliedStrength = -1.0f;
 }
 
 void run(LADSPA_Handle handle, unsigned long sampleCount) {
     auto* self = static_cast<Instance*>(handle);
-    if (self->ports[kStrength] != nullptr && *self->ports[kStrength] != self->appliedStrength) {
-        self->appliedStrength = *self->ports[kStrength];
-        self->denoiser.setStrengthDb(self->appliedStrength);
+    if (self->ports[kStrength] != nullptr) {
+        self->denoiser.setStrengthDb(*self->ports[kStrength]);
     }
     if (self->ports[kLatency] != nullptr) *self->ports[kLatency] = static_cast<float>(self->denoiser.latency());
     if (self->ports[kInput] == nullptr || self->ports[kOutput] == nullptr) return;
