@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-23)
 
-- Check for and install updates from the [project Releases](https://github.com/swarmframe/frame-mic-tuner/releases).
-- The Updates screen shows the app version and update controls. Install and uninstall manually on the headset.
+- **Two new noise filters.** In **Fine-tune**, choose **FFT-v2** to quiet changing background sounds, like a fan speeding up, while helping breaths and whispers come through. You can also try **XiphRNN**, an experimental filter for voice chat.
+- **Save your Voice check recordings.** Choose **Export WAV** on any clip to save it on your Steam Frame, so you can listen back later or share how your mic sounds.
+- **Find Dragon Mic in SteamVR.** Look for the new name and dragon icon in the dashboard.
+- **Dragon Mic updates.** Open **Updates** to check for and install the latest releases from the Dragon Mic project. [Browse releases](https://github.com/swarmframe/frame-mic-tuner/releases)
+- **Keep your device choices when you uninstall.** Uninstalling restores the Steam Frame’s built-in mic behavior and keeps your current microphone and audio output selections.
+
+Restart your Steam Frame after updating to use the new noise filters.
 
 ## 0.4.1 (2026-12-01)
 
