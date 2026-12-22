@@ -18,4 +18,13 @@ int main() {
         std::fprintf(stderr, "Polling did not preserve the child's output and exit status\n");
         return 1;
     }
+
+    const std::vector<std::string> command = {"/bin/sh", "-c", "head -c 1048577 /dev/zero"};
+    const auto limited = runCommand(command);
+    const auto full = runCommand(command, 2000, kPipeWireGraphOutputLimit);
+    if (limited.status != CommandResult::Status::OutputLimit || limited.out.size() != 1048576 ||
+        !full.ok() || full.out.size() != 1048577) {
+        std::fprintf(stderr, "Large stdout must be captured in full or reported as truncated\n");
+        return 1;
+    }
 }

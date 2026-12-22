@@ -242,7 +242,7 @@ struct NoiseGraph {
     NoiseRoute route = NoiseRoute::Unknown;
     std::set<std::string> recorders;
     std::set<std::string> frameRecorders;
-    std::optional<NoiseMode> recordingNoise;
+    std::optional<RecordingRoute> recordingRoute;
 };
 
 std::string captureForSource(const std::string& name) {
@@ -334,9 +334,20 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     if (!recorderId.empty()) {
         const auto recorder = nodes.find(recorderId);
         const auto input = inputs.find(recorderId);
-        if (recorder != nodes.end() && recorder->second.recorder && input != inputs.end()) {
-            graph.recordingNoise = traceInputs(traceInputs, input->second, NoiseMode::Off, kMaxStages);
+        if (recorder == nodes.end() || !recorder->second.recorder || input == inputs.end()) return graph;
+        if (const auto noise = traceInputs(traceInputs, input->second, NoiseMode::Off, kMaxStages)) {
+            graph.recordingRoute = RecordingRoute{noise, {}};
+            return graph;
         }
+        // Accept bypass only when all active channels come directly from the same external source.
+        const NoiseRouteNode* external = nullptr;
+        for (const Link& link : input->second) {
+            if (!link.active) continue;
+            if (!link.source || !link.source->available || !link.source->audioSource ||
+                frameRouteSource(link.source->name) || (external && external != link.source)) return graph;
+            external = link.source;
+        }
+        if (external) graph.recordingRoute = RecordingRoute{std::nullopt, external->name};
         return graph;
     }
 
@@ -403,7 +414,8 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         const bool available = !state || state->text != "error";
         nodes.emplace(id->text, NoiseRouteNode{name->text, group ? group->text : "", identity,
                                                target ? target->text : "", recorder,
-                                               state && state->text == "running", available});
+                                               state && state->text == "running", available,
+                                               mediaClass && mediaClass->text == "Audio/Source"});
     }
 
     std::vector<NoiseRouteLink> links;
@@ -421,7 +433,14 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
 }
 
 NoiseGraph readNoiseGraph(NoiseMode mode) {
-    const CommandResult graph = runCommand({"pw-dump"}, 300);
+    const std::vector<std::string> argv = {"pw-dump"};
+    const CommandResult graph = runCommand(argv, 300, kPipeWireGraphOutputLimit);
+    static thread_local DiagnosticState graphOutput;
+    const bool limited = graph.status == CommandResult::Status::OutputLimit;
+    if (graphOutput.changed(limited ? "limited" : "within_limit") && limited) {
+        diagnosticLog(LOG_WARNING, "event=mic.graph_read outcome=output_limit detail=%s",
+                      describeCommand(argv, graph).c_str());
+    }
     return graph.ok() ? parseNoiseGraph(graph.out, mode) : NoiseGraph{};
 }
 }  // namespace
@@ -429,13 +448,14 @@ NoiseGraph readNoiseGraph(NoiseMode mode) {
 NoiseRoute parseNoiseRoute(NoiseMode mode, const std::string& dump) { return parseNoiseGraph(dump, mode).route; }
 
 std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32_t recorderId) {
-    return parseNoiseGraph(dump, NoiseMode::Off, std::to_string(recorderId)).recordingNoise;
+    const auto route = parseNoiseGraph(dump, NoiseMode::Off, std::to_string(recorderId)).recordingRoute;
+    return route ? route->noiseMode : std::nullopt;
 }
 
-std::optional<NoiseMode> traceRecordingNoise(const NoiseRouteNodes& nodes,
-                                             const std::vector<NoiseRouteLink>& links,
-                                             const std::string& recorderId) {
-    return classifyNoiseGraph(nodes, links, NoiseMode::Off, recorderId).recordingNoise;
+std::optional<RecordingRoute> traceRecordingRoute(const NoiseRouteNodes& nodes,
+                                                   const std::vector<NoiseRouteLink>& links,
+                                                   const std::string& recorderId) {
+    return classifyNoiseGraph(nodes, links, NoiseMode::Off, recorderId).recordingRoute;
 }
 
 bool parseMute(const std::string& text, bool& muted) {
@@ -709,7 +729,7 @@ namespace {
  */
 bool readOwnEchoPresent() {
     const std::vector<std::string> argv = {"pw-dump"};
-    const CommandResult result = runCommand(argv, 300);
+    const CommandResult result = runCommand(argv, 300, kPipeWireGraphOutputLimit);
     if (!result.ok()) {
         std::fprintf(stderr, "[エコー除去] 自動音量調整なしの方を読めません: %s\n", describeCommand(argv, result).c_str());
         return false;

@@ -136,7 +136,7 @@ A change made this way (or by an aux button) is noticed while the panel is open,
 - **The panel says "Mic switch is not installed"**: the WirePlumber script isn't loaded yet. Run `./install.sh`, then restart the headset.
 - **Autostart buttons are grey**: the systemd unit isn't installed. Run `./install.sh`.
 - **New noise modes are greyed out**. Restart the headset to load the installed WirePlumber configuration.
-- **"Noise filter unavailable"**. Check `systemctl --user status frame-mic-tuner-denoise.service`. During recording, an unavailable custom filter falls back to SteamOS's built-in RNN. If the mic path still fails to reconnect, WirePlumber bypasses the filters for that recording session.
+- **"Noise filter unavailable"**. Check `systemctl --user status frame-mic-tuner-denoise.service`. During recording, an unavailable custom filter falls back to SteamOS's built-in RNN. After a link failure, WirePlumber retries the selected filter once the fallback recording path is stable. If the mic path still fails to reconnect, WirePlumber can bypass the filters.
 - **Auto gain is greyed out ("Restart the Frame to switch Auto gain")**: restart the headset once after installing.
 - **"Echo cancel without auto gain isn't running"**. The custom echo canceller or its audio links are unavailable. WirePlumber tries the SteamOS echo canceller with auto gain, which can change the mic level during the call.
 - **Recordings are silent, or others can't hear you at all**: check the microphone volume in the headset's mixer (read only; this is safe):
@@ -172,7 +172,7 @@ Start with `diagnostics/summary.json` for service status, the tracker's readines
 
 ## Privacy
 
-- Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the devices, EC/AGC, and available settings from the start of recording. For built-in mic recordings, the filename uses `ns-unknown` if the noise mode changes or the route cannot be verified during the clip. The headset keeps the 20 most recent exports and removes them on uninstall.
+- Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the output and available settings from the start of recording. If the input or noise mode changes, or the recording route cannot be verified throughout the clip, the filename uses `mic-unknown` and `ns-unknown`. The headset keeps the 20 most recent exports and removes them on uninstall.
 - While it records, the panel shows "● Recording". Recording stops as soon as you close the panel.
 - The microphone may pick up the voices of people around you. Keep that in mind before recording.
 - To pick the default language it reads the `language` line of Steam's `~/.steam/registry.vdf` once at startup (read only).

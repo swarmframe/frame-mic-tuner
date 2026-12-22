@@ -9,6 +9,7 @@
 #include "mic_panel.h"
 #include "mic_state.h"
 #include "mic_worker.h"
+#include "noise_route.h"
 #include "output_sync.h"
 #include "outputs.h"
 #include "self_test.h"
@@ -1537,6 +1538,30 @@ int runSelfTest() {
         expect("Voice Check: distinguish a raw route from an unverified route",
                parseRecordingNoiseMode(graph + link(1, 2) + link(3, 4) + "]", 4) == NoiseMode::Off &&
                !parseRecordingNoiseMode(graph + link(1, 5, "paused") + link(6, 4) + "]", 4));
+
+        NoiseRouteNodes liveNodes;
+        liveNodes["recorder"].recorder = true;
+        liveNodes["usb"].name = "alsa_input.usb-mic";
+        liveNodes["usb"].audioSource = true;
+        liveNodes["frame"].name = "alsa_input.platform-sound.HiFi__Mic__source";
+        liveNodes["frame"].audioSource = true;
+        const NoiseRouteLink usbLink{"usb", "recorder", true};
+        const NoiseRouteLink frameLink{"frame", "recorder", true};
+        const auto external = traceRecordingRoute(liveNodes, {usbLink}, "recorder");
+        const auto builtin = traceRecordingRoute(liveNodes, {frameLink}, "recorder");
+        RecordingRouteHistory history;
+        history.observe(external);
+        history.observe(builtin);
+        history.observe(external);
+        expect("Voice Check: switching input mid-clip invalidates the external bypass label",
+               external && external->externalSource == "alsa_input.usb-mic" && !external->noiseMode &&
+                   builtin && builtin->noiseMode == NoiseMode::Off && !history.takeVerified() &&
+                   !traceRecordingRoute(liveNodes, {usbLink, frameLink}, "recorder"));
+        RecordingRouteHistory stable;
+        stable.observe(external);
+        stable.observe(external);
+        expect("Voice Check: a stable external input retains its bypass classification",
+               stable.takeVerified() == external);
     }
 
     // pw-dump ns_capture の出力（ノードの id と、判定の厳しさ・余韻）
@@ -1697,6 +1722,34 @@ int runSelfTest() {
         model.activeOutputKey = s.devices.defaultOutputKey;
         return model;
     };
+
+    {
+        MicPanel panel(fonts);
+        Config config;
+        PanelModel model = loadedModel(false);
+        auto clip = std::make_shared<VoiceClip>();
+        clip->id = 1;
+        model.voice.clips = {clip};
+        panel.render(config, model);
+        panel.submitInputLayout();
+        expect("Overlay: an uploaded frame cannot receive clicks before presentation", !panel.inputMatchesPresented(1.0));
+        panel.presentInputLayout(1.0);
+        expect("Overlay: the first presented recording row is actionable", panel.inputMatchesPresented(1.1));
+
+        auto next = std::make_shared<VoiceClip>();
+        next->id = 2;
+        model.voice.clips.front() = next;
+        panel.render(config, model);
+        panel.submitInputLayout();
+        expect("Overlay: a new clip in the same row cannot receive the old frame's click", !panel.inputMatchesPresented(1.9));
+        panel.presentInputLayout(2.0);
+        expect("Overlay: a queued click cannot act on a layout presented after it", !panel.inputMatchesPresented(1.9));
+        panel.submitInputLayout();
+        panel.presentInputLayout(2.2);
+        expect("Overlay: drawing the same controls does not invalidate clicks", panel.inputMatchesPresented(2.1));
+        panel.clearPresentedInput();
+        expect("Overlay: a discarded panel's controls cannot receive clicks", !panel.inputMatchesPresented(2.3));
+    }
 
     // バーのドラッグ: 細かく調整のタブで判定の厳しさのバーをつかんで動かし、タブを切り替える（= ドラッグを終わらせる）と、
     // 最後の値が返り、ドラッグは終わっている
@@ -2555,9 +2608,10 @@ int runOverlay(const Options& options) {
                 break;
             case PanelAction::MuteToggle: {
                 if (!state.muteKnown) break;
-                std::fprintf(stderr, "[操作] %s\n", state.muted ? "ミュートを解除" : "ミュートする");
+                const bool muted = hit.key == "mute";
+                std::fprintf(stderr, "[操作] %s\n", muted ? "ミュートする" : "ミュートを解除");
                 MicCommand command {MicCommand::Kind::SetMute};
-                command.value = !state.muted;
+                command.value = muted;
                 worker.request(command);
                 break;
             }
@@ -2605,31 +2659,36 @@ int runOverlay(const Options& options) {
                 }
                 break;
             case PanelAction::Record:
-                if (voice.recording()) {
+                if (hit.key == "stop" && voice.recording()) {
                     std::fprintf(stderr, "[操作] 録音を止める\n");
                     voice.stopRecording();
-                } else if (vr.panelVisible()) {
+                } else if (hit.key == "start" && !voice.recording() && vr.panelVisible()) {
                     std::fprintf(stderr, "[操作] 録音\n");
                     voice.startRecording(state, panelIsVisible);
                 }
                 break;
-            case PanelAction::Play: {
-                if (hit.index < 0 || hit.index >= static_cast<int>(voiceView.clips.size())) break;
-                const uint64_t id = voiceView.clips[hit.index]->id;
+            case PanelAction::Play:
+            case PanelAction::ExportRecording: {
+                if (!vr.panelVisible()) break;
+                const auto& clips = voice.clips();
+                const auto clip = std::find_if(clips.begin(), clips.end(), [&](const auto& item) {
+                    return std::to_string(item->id) == hit.key;
+                });
+                if (clip == clips.end()) break;
+                const uint64_t id = (*clip)->id;
+                if (action == PanelAction::ExportRecording) {
+                    voice.exportRecording(**clip);
+                    break;
+                }
                 if (voice.playingId() == id) {
                     std::fprintf(stderr, "[操作] 再生を止める\n");
                     voice.stopPlayback();
-                } else if (vr.panelVisible()) {
+                } else {
                     std::fprintf(stderr, "[操作] %d 件目を再生\n", hit.index + 1);
                     voice.play(id);
                 }
                 break;
             }
-            case PanelAction::ExportRecording:
-                if (vr.panelVisible() && hit.index >= 0 && hit.index < static_cast<int>(voiceView.clips.size()) &&
-                    hit.key == std::to_string(voiceView.clips[hit.index]->id))
-                    voice.exportRecording(*voiceView.clips[hit.index]);
-                break;
             case PanelAction::UpdateCheckNow:
                 std::fprintf(stderr, "[更新] 確認します\n");
                 updater.checkNow();
@@ -2685,6 +2744,16 @@ int runOverlay(const Options& options) {
         if (wasSteadyDragging) sendSteadyDb(db, true);
         handleHit(hit);
     };
+    const auto closePanel = [&] {
+        if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
+        voice.shutdown();
+        finishAnyDrag();
+        panel.pointerLeave();
+        panel.resetView();
+        panel.clearPresentedInput();
+        panelPending = false;
+        dirty = true;
+    };
     double nextOverlayCheck = nowSeconds() + kOverlayCheckSec;
     /**
      * 自己修復: 自分のダッシュボードのオーバーレイがまだ SteamVR にあるかを確かめ（FindOverlay 1 回）、
@@ -2692,21 +2761,14 @@ int runOverlay(const Options& options) {
      */
     const auto checkOverlayNow = [&]() {
         nextOverlayCheck = nowSeconds() + kOverlayCheckSec;
-        if (vr.ensureOverlay() != OverlayRepair::Repaired) return;
+        if (vr.ensureOverlay(closePanel) != OverlayRepair::Repaired) return;
         thumbnailPending = true;
         drawnUpdateRevision = updater.revision();
+        voiceView = voice.view();
         panel.render(config, makeModel());
         panel.toRgba();
         panelPending = true;
         firstSubmit = true;
-        dirty = true;
-    };
-    const auto closePanel = [&] {
-        if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
-        voice.shutdown();
-        finishAnyDrag();
-        panel.pointerLeave();
-        panel.resetView();
         dirty = true;
     };
     while (!gStopRequested && !userQuit) {
@@ -2717,7 +2779,7 @@ int runOverlay(const Options& options) {
             vr.showPanel();
         }
         // 自己修復: 閉じている間も 3 秒おきに、自分のオーバーレイがまだ SteamVR にあるかを確かめる
-        if (nowSeconds() >= nextOverlayCheck) checkOverlayNow();
+        if (vr.graphicsDeviceLost() || nowSeconds() >= nextOverlayCheck) checkOverlayNow();
         const VrEvents events = vr.pollEvents();
         // SteamVR 自体の終了（VREvent_Quit）は終了コード 0。ダッシュボードのアイコンの「閉じる」
         // （VREvent_OverlayClosed）はユーザーの終了なので、「終了」と同じく終了コード 3
@@ -2765,6 +2827,7 @@ int runOverlay(const Options& options) {
             switch (input.type) {
                 case PointerInput::Type::Move: dirty |= panel.pointerMove(input.x, input.y); break;
                 case PointerInput::Type::Down: {
+                    if (!panel.inputMatchesPresented(input.occurredAt)) break;
                     const PanelHit hit = panel.pointerDown(input.x, input.y, nowSeconds());
                     if (hit.action == PanelAction::NsVadSlider || hit.action == PanelAction::NsGraceSlider) {
                         // バーを押した直後は、押したところの値を送る（保存は離したとき）
@@ -2783,14 +2846,16 @@ int runOverlay(const Options& options) {
                     break;
                 }
                 case PointerInput::Type::Up:
-                    releasePointer(false);
+                    releasePointer(!panel.inputMatchesPresented(input.occurredAt));
                     dirty = true;
                     break;
                 case PointerInput::Type::Leave:
                     releasePointer(true);
                     dirty = true;
                     break;
-                case PointerInput::Type::Scroll: dirty |= panel.scroll(input.y); break;
+                case PointerInput::Type::Scroll:
+                    if (panel.inputMatchesPresented(input.occurredAt)) dirty |= panel.scroll(input.y);
+                    break;
             }
         }
         if (userQuit) break;
@@ -2835,15 +2900,21 @@ int runOverlay(const Options& options) {
 
         // GPU の完了を待たずにイベント処理へ戻る。転送を始められなければ最新画像を次の周回へ持ち越す。
         const auto presented = vr.presentTextures();
-        if (presented.panel == OverlayTexture::PresentResult::Presented && firstSubmit) {
-            firstSubmit = false;
-            diagnosticLog(LOG_NOTICE, "event=overlay.texture outcome=presented");
-            vr.logOverlayState("パネルの画像を送った後");
+        if (presented.panel == OverlayTexture::PresentResult::Presented) {
+            panel.presentInputLayout(nowSeconds());
+            if (firstSubmit) {
+                firstSubmit = false;
+                diagnosticLog(LOG_NOTICE, "event=overlay.texture outcome=presented");
+                vr.logOverlayState("パネルの画像を送った後");
+            }
         }
         thumbnailPending |= presented.thumbnail == OverlayTexture::PresentResult::Rejected;
-        panelPending |= presented.panel == OverlayTexture::PresentResult::Rejected;
+        panelPending |= (visible || firstSubmit) && presented.panel == OverlayTexture::PresentResult::Rejected;
         if (thumbnailPending && vr.submitThumbnail(thumbnail.data(), kThumbnailSize)) thumbnailPending = false;
-        if (panelPending && vr.submitPanel(panelRgba.data())) panelPending = false;
+        if (panelPending && vr.submitPanel(panelRgba.data())) {
+            panel.submitInputLayout();
+            panelPending = false;
+        }
 
         // 待つ: パネルが見えている間はポインターに素早く応えるため短く
         sleepInterruptible(visible ? kPanelPollSec : kClosedPollSec);

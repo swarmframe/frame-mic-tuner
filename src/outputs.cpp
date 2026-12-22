@@ -351,7 +351,7 @@ bool readDefaultNames(std::string& sink, std::string& source) {
 
 AudioDevices readAudioDevices() {
     const std::vector<std::string> argv = {"pw-dump"};
-    const CommandResult result = runCommand(argv);
+    const CommandResult result = runCommand(argv, 2000, kPipeWireGraphOutputLimit);
     if (!result.ok()) {
         std::fprintf(stderr, "[出口] 一覧を読めません: %s\n", describeCommand(argv, result).c_str());
         return AudioDevices();

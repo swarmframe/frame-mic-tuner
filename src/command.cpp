@@ -30,14 +30,16 @@ long long nowMs() {
  * @param text 追加先
  * @return まだ開いている（EOF でない）なら true
  */
-bool drain(int fd, std::string& text) {
+bool drain(int fd, std::string& text, std::size_t limit, bool& truncated) {
     char buffer[4096];
-    constexpr size_t kOutputLimit = 1024 * 1024;
     // Give the other pipe and the deadline a turn even during continuous output.
     for (int reads = 0; reads < 16; ++reads) {
         const ssize_t n = ::read(fd, buffer, sizeof(buffer));
         if (n > 0) {
-            text.append(buffer, std::min(static_cast<size_t>(n), kOutputLimit - text.size()));
+            const auto count = static_cast<std::size_t>(n);
+            const auto captured = std::min(count, limit - text.size());
+            text.append(buffer, captured);
+            truncated |= captured < count;
             continue;
         }
         if (n == 0) return false;
@@ -67,7 +69,7 @@ std::string audioPreferencesHelper() {
     return ::access(path.c_str(), X_OK) == 0 ? path : std::string();
 }
 
-CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
+CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, std::size_t stdoutLimit) {
     CommandResult result;
     if (argv.empty()) return result;
 
@@ -123,6 +125,8 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
     const long long deadline = nowMs() + timeoutMs;
     bool outOpen = true;
     bool errOpen = true;
+    bool outTruncated = false;
+    bool errTruncated = false;
     bool timedOut = false;
     int status = 0;
     bool childExited = false;
@@ -156,8 +160,8 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
             timedOut = true;  // poll が使えないときも、待ち続けずに止める
             break;
         }
-        if (outOpen && fds[0].revents != 0) outOpen = drain(outPipe[0], result.out);
-        if (errOpen && fds[1].revents != 0) errOpen = drain(errPipe[0], result.err);
+        if (outOpen && fds[0].revents != 0) outOpen = drain(outPipe[0], result.out, stdoutLimit, outTruncated);
+        if (errOpen && fds[1].revents != 0) errOpen = drain(errPipe[0], result.err, 1024 * 1024, errTruncated);
     }
     closePipe(outPipe);
     closePipe(errPipe);
@@ -170,14 +174,16 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
         result.status = CommandResult::Status::Timeout;
     } else if (!waitFailed && WIFEXITED(status)) {
         result.exitCode = WEXITSTATUS(status);
-        result.status = result.exitCode == 0 ? CommandResult::Status::Ok : CommandResult::Status::Failed;
-        if (result.exitCode == 127 && result.out.empty() && result.err.empty()) {
+        result.status = result.exitCode != 0 ? CommandResult::Status::Failed
+                     : outTruncated ? CommandResult::Status::OutputLimit : CommandResult::Status::Ok;
+        if (result.exitCode == 127 && !outTruncated && result.out.empty() && result.err.empty()) {
             result.status = CommandResult::Status::SpawnFailed;
             result.err = "コマンドが見つかりません";
         }
     } else {
         result.status = CommandResult::Status::Failed;
     }
+    if (errTruncated) result.err += "\n[stderr truncated]";
     return result;
 }
 
@@ -191,6 +197,7 @@ std::string describeCommand(const std::vector<std::string>& argv, const CommandR
             break;
         case CommandResult::Status::Timeout: line += " -> 時間切れで止めました"; break;
         case CommandResult::Status::SpawnFailed: line += " -> 起動できません"; break;
+        case CommandResult::Status::OutputLimit: line += " -> stdout exceeded capture limit"; break;
     }
     std::string err = result.err;
     while (!err.empty() && (err.back() == '\n' || err.back() == ' ')) err.pop_back();

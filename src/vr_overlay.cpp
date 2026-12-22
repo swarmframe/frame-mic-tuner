@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -180,11 +181,12 @@ bool VrOverlay::createDashboardOverlay(std::string& message) {
     return true;
 }
 
-OverlayRepair VrOverlay::ensureOverlay() {
+OverlayRepair VrOverlay::ensureOverlay(const std::function<void()>& beforeReplace) {
     if (!connected_ || vulkan_.lost()) {
         if (connected_) {
             diagnosticLog(LOG_WARNING, "event=overlay.repair outcome=started reason=vulkan_device_lost");
             reopenAfterRecovery_ = panelVisible();
+            beforeReplace();
             shutdown();
         }
         std::string message;
@@ -223,6 +225,7 @@ OverlayRepair VrOverlay::ensureOverlay() {
     if (!repairFailing_) {
         diagnosticLog(LOG_WARNING, "event=overlay.repair outcome=started reason=overlay_missing detail=%s", reason);
     }
+    if (dashboardHandle_ != 0) beforeReplace();
     // 古いハンドル（自分のもの）を片付ける。消えている前提なので、エラーは無視する。
     // 別のハンドルがキーを持っていても、それには触らない（自分のハンドルだけを消す）
     if (dashboardHandle_ != 0) {
@@ -290,11 +293,14 @@ VrEvents VrOverlay::pollEvents() {
         if (event.eventType == vr::VREvent_Quit) result.quit = true;
     }
     if (dashboardHandle_ != 0) {
-        const auto addMouseInput = [&](PointerInput::Type type) {
-            // マウス座標は左下が原点なので、上が原点になるよう反転する
-            result.addPointer({type, event.data.mouse.x, panelHeight_ - event.data.mouse.y});
-        };
         while (vr::VROverlay()->PollNextOverlayEvent(dashboardHandle_, &event, sizeof(event))) {
+            using namespace std::chrono;
+            const double occurredAt = duration<double>(steady_clock::now().time_since_epoch()).count() -
+                                      std::max(0.0f, event.eventAgeSeconds);
+            const auto addMouseInput = [&](PointerInput::Type type) {
+                // マウス座標は左下が原点なので、上が原点になるよう反転する
+                result.addPointer({type, event.data.mouse.x, panelHeight_ - event.data.mouse.y, occurredAt});
+            };
             switch (event.eventType) {
                 case vr::VREvent_MouseMove: addMouseInput(PointerInput::Type::Move); break;
                 case vr::VREvent_MouseButtonDown:
@@ -307,10 +313,10 @@ VrEvents VrOverlay::pollEvents() {
                         addMouseInput(PointerInput::Type::Up);
                     }
                     break;
-                case vr::VREvent_FocusLeave: result.addPointer({PointerInput::Type::Leave, 0, 0}); break;
+                case vr::VREvent_FocusLeave: result.addPointer({PointerInput::Type::Leave, 0, 0, occurredAt}); break;
                 case vr::VREvent_ScrollSmooth:
                 case vr::VREvent_ScrollDiscrete:
-                    result.addPointer({PointerInput::Type::Scroll, 0, event.data.scroll.ydelta});
+                    result.addPointer({PointerInput::Type::Scroll, 0, event.data.scroll.ydelta, occurredAt});
                     break;
                 // ダッシュボードのアイコンにホバーしたときの「閉じる」（VROverlayFlags_EnableControlBarClose）。
                 // SteamVR 自体の終了（VRSystem 側の VREvent_Quit）とは別のイベント

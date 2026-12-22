@@ -129,23 +129,29 @@ public:
     }
 
     void observeStart() noexcept {
-        if (!firstMode_) observeChange();
+        if (!history_.first()) observeChange();
     }
 
-    std::optional<NoiseMode> firstMode() const { return firstMode_; }
+    const char* firstRouteLabel() const { return label(history_.first()); }
 
-    std::optional<NoiseMode> verifiedMode() const {
-        return valid_ && consistent_ ? firstMode_ : std::nullopt;
+    std::optional<RecordingRoute> takeVerifiedRoute() noexcept {
+        return valid_ ? history_.takeVerified() : std::nullopt;
     }
 
-    std::optional<NoiseMode> observeEnd() noexcept {
-        const auto mode = currentMode();
-        remember(mode);
-        return mode;
+    const char* observeEnd() noexcept {
+        auto route = currentRoute();
+        const char* end = label(route);
+        history_.observe(std::move(route));
+        return end;
     }
 
 private:
-    std::optional<NoiseMode> currentMode() const noexcept {
+    static const char* label(const std::optional<RecordingRoute>& route) {
+        if (!route) return "unverified";
+        return route->noiseMode ? noiseModeName(*route->noiseMode) : "bypass";
+    }
+
+    std::optional<RecordingRoute> currentRoute() const noexcept {
         if (!valid_) return std::nullopt;
         const uint32_t recorderId = pw_stream_get_node_id(stream_);
         if (recorderId == PW_ID_ANY) return std::nullopt;
@@ -157,24 +163,16 @@ private:
                     links.push_back({std::to_string(link.output), std::to_string(link.input), link.active});
                 }
             }
-            return traceRecordingNoise(nodes_, links, std::to_string(recorderId));
+            return traceRecordingRoute(nodes_, links, std::to_string(recorderId));
         } catch (const std::bad_alloc&) {
             return std::nullopt;
         }
     }
 
     void observeChange() noexcept {
-        if (valid_ && consistent_ && frames_.load(std::memory_order_acquire) > kWarmupFrames) {
-            remember(currentMode());
+        if (valid_ && history_.consistent() && frames_.load(std::memory_order_acquire) > kWarmupFrames) {
+            history_.observe(currentRoute());
         }
-    }
-
-    void remember(std::optional<NoiseMode> mode) noexcept {
-        // Once the route changed or could not be traced, later matches cannot
-        // establish a single mode for all of the recorded samples.
-        if (!consistent_) return;
-        if (!firstMode_) firstMode_ = mode;
-        consistent_ = mode && mode == firstMode_;
     }
 
     struct Link {
@@ -204,6 +202,7 @@ private:
         auto& node = nodes_[std::to_string(id)];
         node.name = name;
         node.group = group != nullptr ? group : "";
+        node.audioSource = mediaClass != nullptr && std::strcmp(mediaClass, "Audio/Source") == 0;
         node.recorder = mediaClass != nullptr && std::strcmp(mediaClass, "Stream/Input/Audio") == 0 &&
                         (virtualNode == nullptr || std::strcmp(virtualNode, "true") != 0);
         observeChange();
@@ -259,8 +258,7 @@ private:
     spa_hook registryListener_ {};
     NoiseRouteNodes nodes_;
     std::map<uint32_t, Link> links_;
-    std::optional<NoiseMode> firstMode_;
-    bool consistent_ = true;
+    RecordingRouteHistory history_;
     bool valid_ = true;
 };
 
@@ -491,6 +489,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     pending_.inputKnown = !devices.defaultInputKey.empty();
     pending_.externalMic = pending_.inputKnown && !isBuiltinMic(devices.defaultInputKey);
     pending_.micName = input != nullptr ? input->name : devices.defaultInputKey;
+    recordSourceName_ = devices.defaultSourceName;
     recordBuffer_.assign(kRecordFrames, 0);
     recordFrames_ = 0;
     lastRecordFrames_ = 0;
@@ -516,7 +515,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
             recordStream_ = nullptr;
         }
     }
-    if (recordStream_ != nullptr && !pending_.externalMic) {
+    if (recordStream_ != nullptr) {
         recordRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_));
         if (recordRoute_) recordRoute_->attach(recordStream_);
     }
@@ -554,13 +553,13 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     const bool hasClip = recordFrames_.load(std::memory_order_acquire) >= kWarmupFrames + kMinClipFrames;
     const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
     const StreamFailure failure = recordFailure_;
-    std::optional<NoiseMode> startMode;
-    std::optional<NoiseMode> endMode;
-    std::optional<NoiseMode> verifiedMode;
+    const char* startMode = "unverified";
+    const char* endMode = "unverified";
+    std::optional<RecordingRoute> verifiedRoute;
     if (recordRoute_ && !failure.reason && hasClip) {
         endMode = recordRoute_->observeEnd();
-        startMode = recordRoute_->firstMode();
-        verifiedMode = recordRoute_->verifiedMode();
+        startMode = recordRoute_->firstRouteLabel();
+        verifiedRoute = recordRoute_->takeVerifiedRoute();
     }
     recordRoute_.reset();
     pw_stream_destroy(recordStream_);
@@ -568,10 +567,20 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     pw_thread_loop_unlock(loop_);
     const size_t frames = recordFrames_.load(std::memory_order_acquire);
     const size_t count = frames - std::min(kWarmupFrames, frames);
-    if (verifiedMode) {
-        pending_.steadyDbKnown = pending_.steadyDbKnown && *verifiedMode == pending_.noiseMode;
-        pending_.noiseMode = *verifiedMode;
+    if (verifiedRoute && verifiedRoute->noiseMode) {
+        const bool expectedBuiltin = pending_.inputKnown && !pending_.externalMic;
+        pending_.inputKnown = true;
+        pending_.externalMic = false;
+        pending_.echoKnown &= expectedBuiltin;
+        pending_.steadyDbKnown &= expectedBuiltin && *verifiedRoute->noiseMode == pending_.noiseMode;
+        pending_.noiseMode = *verifiedRoute->noiseMode;
         pending_.noiseKnown = true;
+    } else {
+        const bool verifiedBypass = pending_.externalMic && verifiedRoute &&
+            !recordSourceName_.empty() && recordSourceName_ == verifiedRoute->externalSource;
+        pending_.inputKnown = verifiedBypass;
+        pending_.externalMic = verifiedBypass;
+        pending_.echoKnown = false;
     }
     if (failure.reason) reason = failure.reason;
     if (failed || failure.reason) {
@@ -598,8 +607,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     diagnosticLog(LOG_NOTICE, "event=voice.record_finished clip=%llu node=%u outcome=retained reason=%s"
                   " frames=%zu peak_dbfs=%.1f noise_start=%s noise_end=%s noise_verified=%d",
                   static_cast<unsigned long long>(clip->id), nodeId, reason, count, clip->peakDb,
-                  startMode ? noiseModeName(*startMode) : "unverified",
-                  endMode ? noiseModeName(*endMode) : "unverified", clip->noiseKnown);
+                  startMode, endMode, clip->noiseKnown || clip->externalMic);
     clips_.push_front(clip);
     while (clips_.size() > kVoiceHistory) {
         if (playingId() == clips_.back()->id) stopPlayback();

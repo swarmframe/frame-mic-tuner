@@ -84,6 +84,8 @@ local ec_pair = nil
 local ec_fallback = false
 local noise_pair = nil
 local noise_fallback = false
+local noise_retry_used = false
+local noise_ready_checks = 0
 local trial_mode, trial_base, trial_generation = 0, 0, 0
 local frame_recorders = {}
 local selected_ec, selected_ns
@@ -369,6 +371,7 @@ local function watch_recording_route ()
   local ec_ok = not selected_ec or (ec_playback_linked and routes (OWN_EC_SOURCE))
   local ns_ok = not selected_ns or routes (selected_ns)
   route_ready = ec_ok and ns_ok and routes ()
+  if not route_ready then noise_ready_checks = 0 end
   if route_ready then
     route_failures = 0
     bypass_checks = 0
@@ -401,6 +404,19 @@ local function watch_recording_route ()
       end
     else
       bypass_ready_checks = 0
+    end
+    -- Keep the recording usable during a relink. Once the fallback route is
+    -- stable, retry the requested filter once for this pair and selection.
+    if not bypass_filters and noise_fallback and not noise_retry_used and monitored > 0 then
+      noise_ready_checks = noise_ready_checks + 1
+      if noise_ready_checks == ROUTE_CONFIRM_CHECKS then
+        noise_fallback, noise_retry_used, noise_ready_checks = false, true, 0
+        Log.notice ("frame-mic-diag level=notice event=route.retry reason=noise_fallback_reconnected")
+        apply_all ()
+        return true
+      end
+    else
+      noise_ready_checks = 0
     end
     if not tracker_ready then apply_all () end
   elseif bypass_filters then
@@ -460,6 +476,7 @@ apply_all = function ()
   if recording and filter then pair, missing_noise_node = node_generation ({ filter.source, filter.capture }) end
   if pair ~= noise_pair then
     noise_pair, noise_fallback = pair, false
+    noise_retry_used, noise_ready_checks = false, 0
   end
   if not recording then
     bypass_filters, route_ready, frame_recorders = false, false, {}

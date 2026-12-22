@@ -163,6 +163,7 @@ private:
     std::unique_ptr<RecordingNoiseRoute> recordRoute_;
     std::atomic<int> levelPeak_ {0};  // Absolute PCM peak since the last UI snapshot.
     VoiceClip pending_;          ///< 録っている 1 件の設定と時刻
+    std::string recordSourceName_;
 
     // ---- 再生 ----
     std::atomic<pw_stream*> playStream_ {nullptr};

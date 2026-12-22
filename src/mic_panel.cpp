@@ -21,6 +21,7 @@
 #include <ctime>
 #include <functional>
 #include <initializer_list>
+#include <utility>
 
 namespace {
 
@@ -1301,7 +1302,7 @@ void MicPanel::drawHeader(const frame_ui::Canvas& ui, const UiText& t, const Pan
         ui.text(x + iconW + iconGap, frame_ui::centerBaseline(muteRect.y, muteRect.h, textSize), text, textSize,
                 rgb(kText), true);
     });
-    addButton({PanelAction::MuteToggle}, muteHit);
+    addButton({PanelAction::MuteToggle, 0, muted ? "unmute" : "mute"}, muteHit);
 
     // 右: 「更新」（新しい版があるときはピンクの点）/ 更新の画面では「← マイクの設定へ」
     const bool showingUpdates = view_ == PanelView::Updates;
@@ -1959,7 +1960,7 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
         ui.text(bx + 24, frame_ui::centerBaseline(record.y, record.h, size), label, size,
                 rgb(voice.recording ? kOnAccent : kText), true);
     }
-    addButton({PanelAction::Record}, recordHit);
+    addButton({PanelAction::Record, 0, voice.recording ? "stop" : "start"}, recordHit);
 
     // 録音のボタンの下の行: 録音中は「● 録音中」・経過と残り・ピークのメーター、失敗は赤、ほかは説明
     const double lineTop = 180;
@@ -2022,7 +2023,7 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
             cairo_stroke(cr);
             drawPlayIcon(cr, play.x + 27, cy, 16, kText);
         }
-        addButton({PanelAction::Play, index}, play);
+        addButton({PanelAction::Play, index, std::to_string(clip.id)}, play);
 
         // 時刻・長さ（1 行目）と、録ったときの出口と設定（2 行目。例:「AB13X・エコー除去オフ」）
         const double tx = play.right() + 14;
@@ -2683,6 +2684,28 @@ void MicPanel::render(const Config& config, const PanelModel& model) {
 const std::vector<uint8_t>& MicPanel::toRgba() {
     surfaceToRgba(surface_, rgba_);
     return rgba_;
+}
+
+void MicPanel::submitInputLayout() {
+    submittedInput_ = InputLayout{buttons_, view_, overlay_, viewKey_, viewedKey_, languageOpen_};
+}
+
+void MicPanel::presentInputLayout(double now) {
+    if (!presentedInput_ || !submittedInput_ || !(*presentedInput_ == *submittedInput_)) presentedInputSince_ = now;
+    presentedInput_ = std::move(submittedInput_);
+    submittedInput_.reset();
+}
+
+void MicPanel::clearPresentedInput() {
+    submittedInput_.reset();
+    presentedInput_.reset();
+}
+
+bool MicPanel::inputMatchesPresented(double occurredAt) const {
+    return presentedInput_ && occurredAt >= presentedInputSince_ &&
+           view_ == presentedInput_->view && overlay_ == presentedInput_->overlay &&
+           viewKey_ == presentedInput_->selectedOutput && viewedKey_ == presentedInput_->viewedOutput &&
+           languageOpen_ == presentedInput_->languageOpen && buttons_ == presentedInput_->buttons;
 }
 
 bool MicPanel::writePng(const std::string& path) const {

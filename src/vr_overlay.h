@@ -4,6 +4,7 @@
 #include "vk_texture.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,6 +21,7 @@ struct PointerInput {
     Type type;
     double x = 0.0;
     double y = 0.0;
+    double occurredAt = 0.0;  ///< Seconds on the local monotonic clock.
 };
 
 /** 自分のダッシュボードのオーバーレイが、まだ SteamVR にあるかの判定。 */
@@ -121,6 +123,7 @@ public:
      * @return 生きている（または確かめられない）なら true
      */
     bool steamVrAlive() const;
+    bool graphicsDeviceLost() const { return vulkan_.lost(); }
 
     /**
      * パネル（ダッシュボードでこのアプリを選んだ状態）が今見えているか。
@@ -156,9 +159,10 @@ public:
      * 消えていれば（別のハンドルになっていれば）作り直す。古いハンドルへの Clear / Destroy はエラーでも無視する。
      * 別のプロセスが同じキーを持っていて作れない（KeyInUse）ときは、相手を消さずに Failed を返す。
      * Vulkan デバイスが失われた場合は OpenVR ごとつなぎ直す。画像の送り直しは呼び出し側が行う。
+     * @param beforeReplace Called before discarding the previous panel or its OpenVR connection.
      * @return 結果
      */
-    OverlayRepair ensureOverlay();
+    OverlayRepair ensureOverlay(const std::function<void()>& beforeReplace);
 
     /**
      * 確認用: キーからオーバーレイを探し直し、画像の大きさなどをログに出す。

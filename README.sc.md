@@ -136,7 +136,7 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 - **面板显示「设置不可用，请重新安装并重启 Frame」**：WirePlumber 脚本还没加载。运行 `./install.sh`，然后重启头显。
 - **自启动按钮是灰色的**：systemd 单元还没安装。运行 `./install.sh`。
 - **新降噪模式是灰色的**。重启头显以加载安装后的 WirePlumber 配置。
-- **显示「降噪暂不可用」**。可用 `systemctl --user status frame-mic-tuner-denoise.service` 查看服务。录音时，自定义降噪不可用会回退到 SteamOS 自带 RNN。如果麦克风链路仍接不通，WirePlumber 会在本次录音期间绕过滤镜。
+- **显示「降噪暂不可用」**。可用 `systemctl --user status frame-mic-tuner-denoise.service` 查看服务。录音时，自定义降噪不可用会回退到 SteamOS 自带 RNN。链路故障后，WirePlumber 会等回退录音链路稳定，再重试一次所选滤镜。如果麦克风链路仍接不通，WirePlumber 可能会绕过滤镜。
 - **自动增益是灰色的（「重启 Frame 后可切换自动增益」）**：安装后重启一次头显。
 - **显示「自动增益仍开启」**。自定义回声消除或其音频链路不可用。WirePlumber 会尝试切回带自动增益的 SteamOS 回声消除，通话中的麦克风音量可能变化。
 - **录音没有声音，或者对方完全听不到你**：检查头显混音器里的麦克风音量（只读，是安全的）：
@@ -172,7 +172,7 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 ## 隐私
 
-- 收音测试的录音默认只保存在内存中，退出应用后消失。手动导出的 48 kHz 单声道 WAV 存在 `~/.local/share/frame-mic-tuner/recordings/`。文件名包含录音开始时的设备、EC／AGC 和可读取的设置。使用内置麦克风录音时，如果中途切换了降噪模式，或者有一段路由无法验证，文件名会标记为 `ns-unknown`。头显保留最近导出的 20 条，卸载时会一起清理。
+- 收音测试的录音默认只保存在内存中，退出应用后消失。手动导出的 48 kHz 单声道 WAV 存在 `~/.local/share/frame-mic-tuner/recordings/`。文件名包含录音开始时的输出设备和能确认的设置。如果录音中途更换了输入设备或降噪模式，或者有一段路由无法验证，文件名会标记为 `mic-unknown` 和 `ns-unknown`。头显保留最近导出的 20 条，卸载时会一起清理。
 - 录音时面板显示「● 录音中」。关掉面板，录音会马上停止。
 - 麦克风可能会录到周围人的声音。录音前请注意。
 - 为了决定初始语言，启动时会读一次 Steam 的 `~/.steam/registry.vdf` 里的 `language` 行（只读）。

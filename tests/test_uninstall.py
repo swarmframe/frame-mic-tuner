@@ -93,6 +93,10 @@ class UninstallTests(unittest.TestCase):
         stdout = "enabled\n" if args[0] == "is-enabled" and kwargs.get("check", True) else ""
         return SimpleNamespace(stdout=stdout, stderr="", returncode=status)
 
+    @staticmethod
+    def filter_node(name, state="suspended"):
+        return {"type": "PipeWire:Interface:Node", "info": {"state": state, "props": {"node.name": name}}}
+
     def run_uninstall(self):
         removal.uninstall(self.home, self.state_path, self.paths, self.script)
 
@@ -760,7 +764,7 @@ class UninstallTests(unittest.TestCase):
         self.system_calls.clear()
         graph = [
             {"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}},
-            {"info": {"props": {"node.name": "frame_mic_denoise_capture"}}},
+            self.filter_node("frame_mic_denoise_capture"), self.filter_node("frame_mic_denoise_source"),
         ]
         with patch.object(installer, "stage_tracker", return_value="custom.frame-mic-tracker\n"), \
                 patch.object(shared, "wait_for_graph", self.check_graph):
@@ -797,11 +801,15 @@ class UninstallTests(unittest.TestCase):
         old = self.fake_release(self.home / "old", "old version")
         new = self.fake_release(self.home / "new", "new version")
         self.assertEqual(self.install_package(old), 0)
-        self.install_graph = [{"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}}]
+        tracker = {"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}}
         current_store = self.state_path.parent / "installations"
         old_previous = (current_store / "previous").readlink()
-        for failure in ("enable", "not-enabled", "restart", "no-node"):
+        for failure in ("enable", "not-enabled", "restart", "missing-source", "capture-error"):
             with self.subTest(failure=failure):
+                capture = self.filter_node("frame_mic_denoise_capture", "error" if failure == "capture-error" else "idle")
+                self.install_graph = [tracker, capture]
+                if failure != "missing-source":
+                    self.install_graph.append(self.filter_node("frame_mic_denoise_source"))
                 self.filter_active = True
                 restarts = []
 

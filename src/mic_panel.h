@@ -11,6 +11,7 @@
 #include "update_check.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -206,6 +207,12 @@ public:
      */
     const std::vector<uint8_t>& toRgba();
 
+    // Input is actionable only while the current controls match the accepted texture.
+    void submitInputLayout();
+    void presentInputLayout(double now);
+    void clearPresentedInput();
+    bool inputMatchesPresented(double occurredAt) const;
+
     /**
      * 描いた画像を PNG で保存する。
      * @param path 保存先
@@ -340,6 +347,11 @@ private:
         PanelHit hit;
         frame_ui::Rect rect;
         bool inList;  ///< 重ねた画面の一覧の中（離したときに返す）
+
+        bool operator==(const Button& other) const {
+            return hit == other.hit && inList == other.inList && rect.x == other.rect.x && rect.y == other.rect.y &&
+                   rect.w == other.rect.w && rect.h == other.rect.h;
+        }
     };
     /** バーの溝の位置（当たり判定とドラッグの値の計算用）。 */
     struct Track {
@@ -349,6 +361,20 @@ private:
         double cy;          ///< 溝の縦の真ん中（px）
     };
 
+    struct InputLayout {
+        std::vector<Button> buttons;
+        PanelView view;
+        PanelOverlay overlay;
+        std::string selectedOutput;
+        std::string viewedOutput;
+        bool languageOpen;
+
+        bool operator==(const InputLayout& other) const {
+            return view == other.view && overlay == other.overlay && selectedOutput == other.selectedOutput &&
+                   viewedOutput == other.viewedOutput && languageOpen == other.languageOpen && buttons == other.buttons;
+        }
+    };
+
     const FontSet& fonts_;
     cairo_surface_t* surface_ = nullptr;
     cairo_t* cr_ = nullptr;
@@ -356,6 +382,9 @@ private:
     std::vector<uint8_t> rgba_;
     std::vector<Button> buttons_;  ///< 最後に描いたときの配置
     std::vector<Track> tracks_;    ///< 最後に描いたときのバーの溝
+    std::optional<InputLayout> submittedInput_;
+    std::optional<InputLayout> presentedInput_;
+    double presentedInputSince_ = 0.0;
 
     frame_ui::Pointer pointer_;    ///< レーザーの今（乗っている・押している見た目は frame-ui の部品がこれを見て決める）
     PanelHit hover_;               ///< 乗っているボタン（描き直しの判定用）

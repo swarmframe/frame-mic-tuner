@@ -223,6 +223,17 @@ def restore_activation(journal):
     shared.log("Restored the previous installation and service configuration.")
 
 
+def filters_ready(objects):
+    settings = shared.metadata(objects, "sm-settings") or {}
+    plugins = shared.DENOISE_PLUGINS
+    required = plugins.values() if shared.NOISE_MODE_KEY in settings else (plugins["frame-mic-denoise.so"],)
+    available = {shared.node_props(obj).get("node.name") for obj in objects
+                 if obj.get("type") == "PipeWire:Interface:Node"
+                 and (obj.get("info") or {}).get("state") in ("suspended", "idle", "running")}
+    return all(capture in available and capture.removesuffix("_capture") + "_source" in available
+               for _, capture in required)
+
+
 def activate_release(home, paths, release, source, autostart, denoise_changed, journal):
     store = release.parent
     current = store / "current"
@@ -283,14 +294,7 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
         if tracker_active:
             shared.systemctl("restart" if unit_changed or denoise_changed else "start", shared.FILTER)
             shared.systemctl("is-active", "--quiet", shared.FILTER)
-            def filters_present(objects):
-                names = {shared.node_props(obj).get("node.name") for obj in objects}
-                settings = shared.metadata(objects, "sm-settings") or {}
-                expected = ([node for _, node in shared.DENOISE_PLUGINS.values()]
-                            if shared.NOISE_MODE_KEY in settings else [shared.DENOISE_PLUGINS["frame-mic-denoise.so"][1]])
-                return set(expected) <= names
-
-            shared.wait_for_graph(filters_present, f"the {shared.FILTER} PipeWire nodes", timeout=5)
+            shared.wait_for_graph(filters_ready, f"the {shared.FILTER} PipeWire nodes", timeout=5)
         else:
             shared.systemctl("stop", shared.FILTER)
             shared.log("Noise removal will start when the custom microphone tracker is ready.")
