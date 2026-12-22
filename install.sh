@@ -176,8 +176,24 @@ if [[ ! -f "$denoise_conf" ]] || ! cmp -s "$tmp" "$denoise_conf"; then
     install -Dm644 "$tmp" "$denoise_conf"
     denoise_changed=1
 fi
-if [[ ! -f "$unit_dir/$denoise_unit" ]] || ! cmp -s "contrib/denoise/$denoise_unit" "$unit_dir/$denoise_unit"; then
-    install -Dm644 "contrib/denoise/$denoise_unit" "$unit_dir/$denoise_unit"
+# Render the same absolute path into ExecStart, with systemd quoting and literal percent signs.
+python3 - "$denoise_conf" "contrib/denoise/$denoise_unit" > "$tmp" <<'PY'
+import sys
+from pathlib import Path
+
+config_path = sys.argv[1].translate(str.maketrans({
+    "\\": r"\\",
+    '"': r'\"',
+    "\t": r"\t",
+    "\n": r"\n",
+    "\r": r"\r",
+    "%": "%%",
+}))
+unit = Path(sys.argv[2]).read_text(encoding="utf-8")
+sys.stdout.write(unit.replace("@CONFIG_PATH@", config_path))
+PY
+if [[ ! -f "$unit_dir/$denoise_unit" ]] || ! cmp -s "$tmp" "$unit_dir/$denoise_unit"; then
+    install -Dm644 "$tmp" "$unit_dir/$denoise_unit"
     systemctl --user daemon-reload
     denoise_changed=1
 fi

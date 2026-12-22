@@ -5,7 +5,7 @@ After=pipewire.service
 BindsTo=pipewire.service
 
 [Service]
-ExecStart=/usr/bin/pipewire -c %h/.local/share/frame-mic-tuner/frame-mic-denoise.conf
+ExecStart=:/usr/bin/pipewire -c "@CONFIG_PATH@"
 Restart=on-failure
 RestartSec=2
 
