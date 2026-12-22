@@ -37,6 +37,10 @@ float confidence(float ratio, float low, float high) {
     return std::clamp((ratio - low) / (high - low), 0.0f, 1.0f);
 }
 
+bool isPeak(float left, float center, float right) noexcept {
+    return center >= left && center > right;
+}
+
 template <std::size_t Size>
 std::array<float, Size / 4 + 1> pitchCorrelations(
         const std::array<float, Size>& ring, int position, int minLag, int maxLag) noexcept {
@@ -71,8 +75,10 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     blockHops_ = std::max(2, static_cast<int>(std::round(0.12 / time)));
     startupHoldHops_ = std::max(1, static_cast<int>(std::round(0.24 / time)));
     startupHops_ = std::max(startupHoldHops_ + 1, static_cast<int>(std::round(0.65 / time)));
+    fricativeFadeHops_ = std::max(startupHops_ + 1, static_cast<int>(std::round(1.20 / time)));
     silenceHops_ = std::max(1, static_cast<int>(std::round(3.0 / time)));
     noiseStepHops_ = std::max(1, static_cast<int>(std::round(0.60 / time)));
+    gradualRiseHops_ = std::max(noiseStepHops_ + 1, static_cast<int>(std::round(1.25 / time)));
     localStepHops_ = std::max(2 * blockHops_, static_cast<int>(std::round(0.38 / time)));
     transientSamples_ = std::clamp(static_cast<int>(sampleRate / 500), 1, frame_ / 8);
     pitchDecimation_ = static_cast<int>((sampleRate + 3999) / 4000);
@@ -83,6 +89,14 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     bassMinLag_ = std::max(1, static_cast<int>(std::round(pitchRate / 320)));
     bassMaxLag_ = std::min(kBassPitchSamples / 12, static_cast<int>(std::round(pitchRate / 135)));
     pitchLowPassStep_ = step(1.0 / pitchRate, 1.0 / (2 * kPi * 900));
+    // Anti-alias the bass signal before the additional 2:1 decimation.
+    const double bassCutoff = std::min(500.0, 0.225 * pitchRate);
+    const double angle = 2 * kPi * bassCutoff / pitchRate;
+    const double cosine = std::cos(angle);
+    const double alpha = std::sin(angle) / std::sqrt(2.0);
+    bassFilterFeed_ = static_cast<float>((1 - cosine) / (2 * (1 + alpha)));
+    bassFilterFeedback1_ = static_cast<float>(2 * cosine / (1 + alpha));
+    bassFilterFeedback2_ = static_cast<float>((alpha - 1) / (1 + alpha));
     humHoldHops_ = std::max(1, static_cast<int>(std::round(0.40 / time)));
     humPowerStep_ = step(time, 0.12);
     // Unity at resonance, about 2 Hz wide. Adjacent voice pitches do
@@ -139,6 +153,7 @@ void SpectralDenoiserV2::reset() noexcept {
     pitchSignal_.fill(0.0f);
     bassPitchSignal_.fill(0.0f);
     pitchSum_ = pitchLow_ = pitchHigh_ = pitchBias_ = bassDc_ = 0.0f;
+    bassFilterDelay1_ = bassFilterDelay2_ = 0.0f;
     pitchCount_ = pitchPosition_ = bassPosition_ = 0;
     resetMainsHum();
     resetNoiseEstimator();
@@ -165,6 +180,8 @@ void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     blockAge_ = 0;
     bootstrapHops_ = 0;
     broadbandRiseHops_ = 0.0f;
+    abruptRiseHops_ = 0;
+    abruptBroadbandRise_ = false;
     localRiseHops_.fill(0);
     pitchHold_ = bassHold_ = 0;
     pitchCheckCountdown_ = 0;
@@ -172,6 +189,10 @@ void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     subBassLevel_ = 0;
     stationaryPitchHz_ = 0;
     stationaryPitchBlocks_ = 0;
+    confirmedStationaryPitchHz_ = 0;
+    stationaryPitchMemoryBlocks_ = 0;
+    frameEnergy_ = 0.0f;
+    levelDropChecked_ = false;
 }
 
 void SpectralDenoiserV2::setStrengthDb(float db) noexcept {
@@ -210,33 +231,49 @@ void SpectralDenoiserV2::trackPitchSample(float sample) noexcept {
     pitchBias_ += 0.45f * (band - pitchBias_);
     pitchSignal_[pitchPosition_] = band - pitchBias_;
     pitchPosition_ = (pitchPosition_ + 1) & (kPitchSamples - 1);
+    const float bass = bassFilterFeed_ * average + bassFilterDelay1_;
+    bassFilterDelay1_ = 2 * bassFilterFeed_ * average + bassFilterFeedback1_ * bass + bassFilterDelay2_;
+    bassFilterDelay2_ = bassFilterFeed_ * average + bassFilterFeedback2_ * bass;
     if (pitchPosition_ % 2 == 0) {
-        bassDc_ += 0.07f * (average - bassDc_);
-        bassPitchSignal_[bassPosition_] = average - bassDc_;
+        bassDc_ += 0.07f * (bass - bassDc_);
+        bassPitchSignal_[bassPosition_] = bass - bassDc_;
         bassPosition_ = (bassPosition_ + 1) & (kBassPitchSamples - 1);
     }
 }
 
-bool SpectralDenoiserV2::hasVoicedPitch() const noexcept {
-    const auto correlations = pitchCorrelations(pitchSignal_, pitchPosition_, pitchMinLag_, 2 * pitchMaxLag_);
+bool SpectralDenoiserV2::hasPitchBandEnergy(float power, float cutoff) const noexcept {
+    // Check the original spectrum before trusting the decimated pitch signal.
+    // An out-of-band line can alias into a plausible pitch after decimation.
+    float inBand = 0.0f;
+    const int last = std::min(hop_, static_cast<int>(cutoff / binHz_));
+    for (int k = 0; k <= last; ++k) inBand += smoothed_[k];
+    return inBand >= 0.01f * power;
+}
+
+bool SpectralDenoiserV2::hasVoicedPitch(float power) const noexcept {
+    if (!hasPitchBandEnergy(power, 1000.0f)) return false;
+    const auto correlations = pitchCorrelations(pitchSignal_, pitchPosition_, pitchMinLag_ - 1, 2 * pitchMaxLag_);
     for (int lag = pitchMinLag_; lag <= pitchMaxLag_; ++lag) {
-        if (correlations[lag] > 0.24f && correlations[2 * lag] > 0.18f) return true;
+        if (correlations[lag] > 0.24f && correlations[2 * lag] > 0.18f &&
+            isPeak(correlations[lag - 1], correlations[lag], correlations[lag + 1])) return true;
     }
     return false;
 }
 
-bool SpectralDenoiserV2::hasBassPitch() const noexcept {
+bool SpectralDenoiserV2::hasBassPitch(float power) const noexcept {
+    if (!hasPitchBandEnergy(power, kBassProtectionHz)) return false;
     // Average several periods in a longer history. A bass fundamental can
     // be much clearer here than in the whitened pitch signal.
-    const auto correlations = pitchCorrelations(bassPitchSignal_, bassPosition_, bassMinLag_, 3 * bassMaxLag_);
+    const auto correlations = pitchCorrelations(bassPitchSignal_, bassPosition_, bassMinLag_ - 1, 3 * bassMaxLag_);
     for (int lag = bassMinLag_; lag <= bassMaxLag_; ++lag) {
         const float score = 0.50f * correlations[lag] + 0.30f * correlations[2 * lag] + 0.20f * correlations[3 * lag];
-        if (score > 0.086f) return true;
+        if (score > 0.11f &&
+            isPeak(correlations[lag - 1], correlations[lag], correlations[lag + 1])) return true;
     }
     return false;
 }
 
-void SpectralDenoiserV2::adaptNoiseBands(const Bins& tone) noexcept {
+void SpectralDenoiserV2::adaptNoiseBands(const Bins& tone, float power) noexcept {
     bool checkPitch = false;
     bool checkBass = false;
     for (int band = 0; band < numNoiseBands_; ++band) {
@@ -271,8 +308,8 @@ void SpectralDenoiserV2::adaptNoiseBands(const Bins& tone) noexcept {
     pitchHold_ = std::max(0, pitchHold_ - 1);
     bassHold_ = std::max(0, bassHold_ - 1);
     if (pitchCheckCountdown_ == 0) {
-        if (checkPitch && hasVoicedPitch()) pitchHold_ = 2 * blockHops_;
-        if (checkBass && hasBassPitch()) bassHold_ = 2 * blockHops_;
+        if (checkPitch && hasVoicedPitch(power)) pitchHold_ = 2 * blockHops_;
+        if (checkBass && hasBassPitch(power)) bassHold_ = 2 * blockHops_;
         if (checkPitch || checkBass) pitchCheckCountdown_ = 2;
     } else {
         --pitchCheckCountdown_;
@@ -315,7 +352,7 @@ void SpectralDenoiserV2::suppressStationarySubBass(Bins& stationary) noexcept {
     subBassPersistence_ = std::clamp(subBassPersistence_ +
         (steadySubBass ? lineStep_ : -6.0f * lineStep_), 0.0f, 1.0f);
     const float line = confidence(subBassPersistence_, 0.75f, 1.0f);
-    const int last = std::min(hop_, static_cast<int>(85.0f / binHz_ + 0.5f));
+    const int last = std::min(hop_, static_cast<int>(85.0f / binHz_));
     for (int k = 0; k <= last; ++k) stationary[k] = std::max(stationary[k], line);
 }
 
@@ -323,7 +360,10 @@ void SpectralDenoiserV2::suppressStationaryHarmonics(Bins& stationary) noexcept 
     // Adjacent harmonics can overlap in a short FFT and make individual peaks
     // fluctuate. A stable period across several FFT blocks confirms the stack.
     constexpr int holdBlocks = 12;
+    constexpr int resumeBlocks = 2;
+    constexpr int rememberBlocks = 24;
     if (blockAge_ == 0) {
+        stationaryPitchMemoryBlocks_ = std::max(0, stationaryPitchMemoryBlocks_ - 1);
         const auto correlations = pitchCorrelations(pitchSignal_, pitchPosition_, pitchMinLag_ - 1, pitchMaxLag_ + 1);
         float hz = 0;
         for (int lag = pitchMinLag_; lag <= pitchMaxLag_; ++lag) {
@@ -342,7 +382,13 @@ void SpectralDenoiserV2::suppressStationaryHarmonics(Bins& stationary) noexcept 
             stationaryPitchBlocks_ = std::min(holdBlocks, stationaryPitchBlocks_ + 1);
         }
     }
-    if (stationaryPitchBlocks_ < holdBlocks) return;
+    // Reacquire a previously confirmed stack once its stable pitch comes
+    // back. During an interruption, require fresh evidence before masking.
+    const bool restored = stationaryPitchMemoryBlocks_ > 0 &&
+        std::abs(stationaryPitchHz_ - confirmedStationaryPitchHz_) <= 0.5f;
+    if (stationaryPitchBlocks_ < (restored ? resumeBlocks : holdBlocks)) return;
+    if (!restored) confirmedStationaryPitchHz_ = stationaryPitchHz_;
+    stationaryPitchMemoryBlocks_ = rememberBlocks;
     const float strongest = *std::max_element(smoothed_.begin(), smoothed_.begin() + bins_);
     for (int harmonic = 1; harmonic <= 6; ++harmonic) {
         const int bin = static_cast<int>(stationaryPitchHz_ * harmonic / binHz_ + 0.5f);
@@ -433,16 +479,18 @@ float SpectralDenoiserV2::updateBandAttacks(const Bands& power, const Bands& wei
     }
     average /= bands_;
 
-    // A moderate, even rise can be a sustained breath. Give it the longer
-    // confirmation time. Large increases across every band can accumulate
-    // evidence up to three times faster, even with more variation by band.
+    // A sustained breath can raise every band. Use the fast confirmation
+    // only when a sharp, sustained edge preceded the spectral rise.
     const auto [lowest, highest] = std::minmax_element(lift.begin(), lift.begin() + bands_);
     const float strongRise = confidence(*lowest, 3.5f, 5.5f);
     const bool uniformRise = age_ >= kSeedHops && *lowest > 1.65f &&
                              *highest < (1.50f + 0.25f * strongRise) * *lowest;
-    broadbandRiseHops_ = uniformRise ? broadbandRiseHops_ + 1.0f + 2.0f * strongRise
+    if (uniformRise && broadbandRiseHops_ == 0.0f) abruptBroadbandRise_ = abruptRiseHops_ != 0;
+    const float riseRate = abruptBroadbandRise_ ? 1.0f + 2.0f * strongRise : 1.0f;
+    const int confirmHops = abruptBroadbandRise_ ? noiseStepHops_ : gradualRiseHops_;
+    broadbandRiseHops_ = uniformRise ? broadbandRiseHops_ + riseRate
                                     : std::max(0.0f, broadbandRiseHops_ - 2.0f);
-    if (broadbandRiseHops_ >= noiseStepHops_) {
+    if (broadbandRiseHops_ >= confirmHops) {
         const float scale = average;
         for (int band = 0; band < bands_; ++band) bandLevel_[band] /= scale;
         attack.fill(0);
@@ -467,18 +515,25 @@ float SpectralDenoiserV2::updateBandAttacks(const Bands& power, const Bands& wei
 
 void SpectralDenoiserV2::processFrame() noexcept {
     float energy = 0;
+    float firstHalfEnergy = 0;
     float recent = 0;
     float previous = 0;
     float earlier = 0;
     float peak = 0;
+    bool abruptRise = false;
     int untilBucket = transientSamples_;
     for (int i = 0; i < frame_; ++i) {
         spectrum_[i] = {input_[i] * window_[i], 0};
         const float power = input_[i] * input_[i];
         recent += power;
         energy += power;
+        if (i == hop_ - 1) firstHalfEnergy = energy;
         if (--untilBucket == 0 || i == frame_ - 1) {
             peak = std::max(peak, earlier + previous + recent);
+            // A short, sustained step can open the fast broadband path.
+            // Require a complete bucket after the edge to exclude pops.
+            abruptRise |= untilBucket == 0 && earlier > transientSamples_ * 1e-16f &&
+                previous >= 2.0f * earlier && recent >= std::max(4.5f * earlier, 0.8f * previous);
             earlier = previous;
             previous = recent;
             recent = 0;
@@ -490,12 +545,21 @@ void SpectralDenoiserV2::processFrame() noexcept {
     // A localized pop should pass through, but must not leave a broadband
     // rise in the estimator after the samples that caused it are gone.
     const bool transient = peak > 0.80f * energy && peak > frame_ * 1e-7f;
+    const float secondHalfEnergy = energy - firstHalfEnergy;
+    const bool levelDrop = energy < 0.35f * frameEnergy_;
+    const bool completeLevelDrop = levelDrop &&
+        firstHalfEnergy >= 0.35f * secondHalfEnergy && secondHalfEnergy >= 0.35f * firstHalfEnergy;
+    frameEnergy_ += smoothStep_ * (energy - frameEnergy_);
+    if (!levelDrop) levelDropChecked_ = false;
+    abruptRiseHops_ = abruptRise ? blockHops_ : std::max(0, abruptRiseHops_ - 1);
     if (energy < frame_ * 1e-16f) {
         bootstrapHops_ = 0;
         broadbandRiseHops_ = 0.0f;
+        abruptRiseHops_ = 0;
         pitchHold_ = bassHold_ = 0;
         stationaryPitchHz_ = 0;
         stationaryPitchBlocks_ = 0;
+        stationaryPitchMemoryBlocks_ = 0;
         localRiseHops_.fill(0);
         if (silent_ < silenceHops_ && ++silent_ == silenceHops_) resetNoiseEstimator();
     } else {
@@ -503,7 +567,12 @@ void SpectralDenoiserV2::processFrame() noexcept {
     }
     // The first two active windows can still contain silence. Keep their audio
     // in the overlap-add, but keep their low powers out of the minimum history.
-    if (!transient && silent_ == 0 && (age_ != 0 || ++bootstrapHops_ == kBootstrapHops)) updateGains();
+    if (!transient && silent_ == 0 && (age_ != 0 || ++bootstrapHops_ == kBootstrapHops)) {
+        // Inspect the first full frame after the drop. Looking for an onset
+        // in every subsequent quiet frame can reopen a flat noise bed.
+        updateGains(completeLevelDrop && !levelDropChecked_);
+        levelDropChecked_ |= completeLevelDrop;
+    }
 
     for (int k = 0; k < bins_; ++k) {
         if (!transient && floorGain_ < 1.0f) spectrum_[k] *= std::max(gain_[k], floorGain_);
@@ -520,7 +589,38 @@ void SpectralDenoiserV2::processFrame() noexcept {
     std::copy_n(input_.begin() + hop_, hop_, input_.begin());
 }
 
-void SpectralDenoiserV2::updateGains() noexcept {
+void SpectralDenoiserV2::adaptNoiseDrop(const Bins& power) noexcept {
+    if (bands_ < 4) return;
+    Bands ratios;
+    for (int band = 0; band < bands_; ++band) {
+        const int first = (band * bins_ + bands_ - 1) / bands_;
+        const int end = ((band + 1) * bins_ + bands_ - 1) / bands_;
+        double previous = 0;
+        double current = 0;
+        for (int k = first; k < end; ++k) {
+            previous += smoothed_[k];
+            current += power[k];
+        }
+        ratios[band] = static_cast<float>(current / previous);
+    }
+    std::sort(ratios.begin(), ratios.begin() + bands_);
+    const float quietBands = ratios[(bands_ - 1) / 4];
+    // All bands have dropped and only a few contain excess energy. Estimate
+    // the new noise level from the quieter bands so an onset can still open.
+    if (ratios[bands_ - 1] >= 0.25f || ratios[bands_ - 2] <= 1.65f * quietBands) return;
+
+    const float scale = std::max(0.0001f, quietBands);
+    for (int k = 0; k < bins_; ++k) {
+        smoothed_[k] = std::max(kPowerFloor, smoothed_[k] * scale);
+        noise_[k] = std::max(kPowerFloor, noise_[k] * scale);
+        localFloor_[k] *= scale;
+        for (auto& block : history_) {
+            if (block[k] != kNoMinimum) block[k] = std::max(kPowerFloor, block[k] * scale);
+        }
+    }
+}
+
+void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
     Bins power;
     for (int k = 0; k < bins_; ++k) power[k] = std::norm(spectrum_[k]);
     if (age_ == 0) {
@@ -531,10 +631,12 @@ void SpectralDenoiserV2::updateGains() noexcept {
             noise_[k] = smoothed_[k];
         }
     }
+    if (completeLevelDrop && age_ >= startupHops_) adaptNoiseDrop(power);
 
     std::array<double, kMaxBins> prefix;
     double sum = 0;
     const bool seeding = age_ < kSeedHops;
+    const bool holdBroadbandFloor = broadbandRiseHops_ != 0.0f && !abruptBroadbandRise_;
     const float smooth = seeding ? 1.0f / (age_ + 1) : smoothStep_;
     for (int k = 0; k < bins_; ++k) {
         smoothed_[k] += smooth * (std::max(power[k], kPowerFloor) - smoothed_[k]);
@@ -602,7 +704,7 @@ void SpectralDenoiserV2::updateGains() noexcept {
             // broadband changes while guarding tonal foreground peaks.
             float envelope = minimum;
             for (const auto& block : history_) envelope = std::min(envelope, block[k]);
-            const float rise = fastRise_ + tone[k] * (slowRise_ - fastRise_);
+            const float rise = holdBroadbandFloor ? 1.0f : fastRise_ + tone[k] * (slowRise_ - fastRise_);
             noise_[k] = std::clamp(noise_[k] * rise, kPowerFloor, envelope * 2.2f);
         }
 
@@ -626,8 +728,8 @@ void SpectralDenoiserV2::updateGains() noexcept {
             }
         }
         localRiseHops_.fill(0);
-    } else if (!seeding) {
-        adaptNoiseBands(tone);
+    } else if (!seeding && !holdBroadbandFloor) {
+        adaptNoiseBands(tone, static_cast<float>(sum));
     }
     suppressStationarySubBass(stationary);
     suppressStationaryHarmonics(stationary);
@@ -642,6 +744,19 @@ void SpectralDenoiserV2::updateGains() noexcept {
     // A completely cold instance has no way to distinguish the first breath
     // from background. Bring in the full floor only after its first syllable.
     const float startup = confidence(static_cast<float>(age_), startupHoldHops_, startupHops_);
+    float fricative = 0.0f;
+    if (age_ < fricativeFadeHops_ && hop_ * binHz_ >= 10000.0f) {
+        const auto meanPower = [&](float lowHz, float highHz) {
+            const int first = static_cast<int>(lowHz / binHz_);
+            const int last = std::min(hop_, static_cast<int>(highHz / binHz_));
+            return (prefix[last] - prefix[first - 1]) / (last - first + 1);
+        };
+        const double mid = meanPower(2200.0f, 6000.0f);
+        const double outside = std::max(meanPower(300.0f, 1200.0f), meanPower(8200.0f, 12000.0f));
+        const float shape = confidence(static_cast<float>(mid / std::max(outside, static_cast<double>(kPowerFloor))),
+                                       1.35f, 2.1f);
+        fricative = 0.85f * shape * (1.0f - confidence(static_cast<float>(age_), startupHops_, fricativeFadeHops_));
+    }
     Bins target;
     for (int k = 0; k < bins_; ++k) {
         const int lo = std::max(0, k - 8);
@@ -653,7 +768,12 @@ void SpectralDenoiserV2::updateGains() noexcept {
         const float ratio = static_cast<float>(foreground / std::max(background, static_cast<double>(kPowerFloor)));
         const float detail = confidence(ratio, 0.95f, 2.25f) * 0.86f;
         const float localAttack = attack[k * bands_ / bins_];
-        const float protectedGain = std::max({detail, localAttack, tone[k] * 0.96f});
+        float protectedGain = std::max({detail, localAttack, tone[k] * 0.96f});
+        if (fricative > 0.0f) {
+            const float hz = k * binHz_;
+            const float band = confidence(hz, 1000.0f, 2200.0f) * (1.0f - confidence(hz, 6000.0f, 8500.0f));
+            protectedGain = std::max(protectedGain, fricative * band);
+        }
         target[k] = 1.0f - startup * (1.0f - floorGain_) * (1.0f - protectedGain);
     }
     for (int k = 0; k < bins_; ++k) {
@@ -668,7 +788,7 @@ void SpectralDenoiserV2::updateGains() noexcept {
         block_ = (block_ + 1) % kHistory;
         std::fill_n(history_[block_].begin(), bins_, kNoMinimum);
     }
-    if (age_ < std::max(startupHops_, kSeedHops)) ++age_;
+    if (age_ < std::max(fricativeFadeHops_, kSeedHops)) ++age_;
 }
 
 void SpectralDenoiserV2::fft(bool inverse) noexcept {

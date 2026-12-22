@@ -214,6 +214,22 @@ void checkFftSustainedBreath(const char* v2) {
                 "FFT-v2 mistook a sustained breath for a broadband noise step");
         require(level(breath, output, 3.75, 4.15, true) > -16,
                 "FFT-v2 lost the tail of a sustained breath");
+
+        // A louder breath with the same onset should still pass. A level
+        // jump of the same size with a sharp edge is covered by checkFft.
+        for (float factor : {2.0f, std::sqrt(8.0f)}) {
+            auto loudMix = whiteNoise(mix.size(), 0.002f, seed);
+            Audio loudBreath(breath);
+            for (int i = start; i < start + duration * kRate; ++i) {
+                loudBreath[i] *= factor;
+                loudMix[i] += loudBreath[i];
+            }
+            const auto loudOutput = process(v2, loudMix, 513);
+            require(level(loudBreath, loudOutput, 3.28, 4.1, true) > -7,
+                    "FFT-v2 learned a loud breath as a sharp noise step");
+            require(level(loudMix, loudOutput, 4.55, 5.0) < -16,
+                    "FFT-v2 reopened steady noise after a loud breath");
+        }
     }
 }
 
@@ -223,22 +239,69 @@ void checkFftUnvoicedStart(const char* v2) {
     shapeNoise(source, 2000, true);
     shapeNoise(source, 6500);
     setRms(source, 0.002f);
-    for (const double resume : {0.0, 3.0}) {
+    for (const auto& [resume, duration] : {std::pair{0.0, 0.5}, std::pair{3.0, 0.5}, std::pair{0.0, 1.05}}) {
         auto mix = noise;
         Audio fricative(noise.size());
         const int begin = static_cast<int>(resume * kRate);
         if (begin > 0) std::fill_n(mix.begin() + begin - kRate / 2, kRate / 2, 0.0f);
-        for (int i = begin; i < begin + kRate / 2; ++i) {
+        for (int i = begin; i < begin + static_cast<int>(kRate * duration); ++i) {
             const double time = static_cast<double>(i - begin) / kRate;
-            fricative[i] = source[i] * std::min({1.0, (time + 0.002) / 0.008, (0.5 - time) / 0.015});
+            fricative[i] = source[i] * std::min({1.0, (time + 0.002) / 0.008, (duration - time) / 0.015});
             mix[i] += fricative[i];
         }
         const auto output = process(v2, mix, 137);
         require(level(fricative, output, resume + 0.25, resume + 0.45, true) > -6,
                 "FFT-v2 learned the first fricative as background");
-        require(level(noise, output, resume + 1.1, resume + 1.5) < -14,
+        if (duration > 1.0) {
+            require(level(fricative, output, 0.7, 1.0, true) > -9,
+                    "FFT-v2 lost a long first fricative while bringing in the noise floor");
+        }
+        require(level(noise, output, resume + duration + 0.4, resume + duration + 0.9) < -14,
                 "FFT-v2 did not return to background suppression after the first fricative");
     }
+}
+
+void checkFftNoiseDrop(const char* v2) {
+    for (unsigned seed : {25u, 119u, 225u, 877u}) {
+        Audio noise = whiteNoise(5 * kRate, 0.002f, seed);
+        auto source = whiteNoise(noise.size(), 0.002f, seed + 821);
+        shapeNoise(source, 2000, true);
+        shapeNoise(source, 7800);
+        setRms(source, 0.002f);
+        for (int i = 0; i < 3 * kRate; ++i) noise[i] *= 8;
+        auto mix = noise;
+        Audio fricative(noise.size());
+        for (int i = 3 * kRate; i < 3 * kRate + 8640; ++i) {
+            const double time = static_cast<double>(i - 3 * kRate) / kRate;
+            fricative[i] = source[i] * std::min({1.0, (time + 0.002) / 0.008, (0.18 - time) / 0.012});
+            mix[i] += fricative[i];
+        }
+        const auto output = process(v2, mix, 137);
+        require(level(fricative, output, 3.03, 3.08, true) > -8,
+                "FFT-v2 kept suppressing a fricative after the noise floor dropped");
+        require(level(noise, process(v2, noise, 137), 3.04, 3.2) < -15,
+                "FFT-v2 reopened background after a noise drop with no foreground");
+    }
+}
+
+void checkFftSubBassVoice(const char* v2) {
+    Audio mix = whiteNoise(6 * kRate, 0.0003f, 307);
+    Audio rumble(mix.size());
+    Audio fundamental(mix.size());
+    double phase = 0;
+    for (std::size_t i = kRate; i < mix.size(); ++i) {
+        const double time = static_cast<double>(i) / kRate;
+        rumble[i] = static_cast<float>(0.03 * std::cos(2 * kPi * 30 * time));
+        mix[i] += rumble[i];
+        if (time < 4 || time >= 5.5) continue;
+        phase += 2 * kPi * (84 + 4 * std::sin(2 * kPi * 3.2 * time)) / kRate;
+        fundamental[i] = static_cast<float>(0.0018 * std::sin(phase));
+        for (int h = 1; h <= 6; ++h) mix[i] += static_cast<float>(0.0018 * std::sin(h * phase) / h);
+    }
+    const auto output = process(v2, mix, 137);
+    require(level(rumble, output, 2.5, 3.8, true) < -12, "FFT-v2 retained stationary sub-bass");
+    require(level(fundamental, output, 4.12, 5.4, true) > -7,
+            "FFT-v2 removed the fundamental of a low voice over stationary sub-bass");
 }
 
 void checkFftImpulseRecovery(const char* v2) {
@@ -278,18 +341,30 @@ void checkFftStationaryPeaks(const char* v2) {
     }
 
     for (double frequency : {120.0, 170.0, 240.0}) {
-        auto mix = noise;
+        auto mix = whiteNoise(7 * kRate, 0.0007f, 307);
         Audio fan(mix.size());
+        Audio voice(mix.size());
+        double voicePhase = 0;
         for (std::size_t i = kRate; i < fan.size(); ++i) {
-            const double phase = 2 * kPi * frequency * i / kRate;
+            const double time = static_cast<double>(i) / kRate;
+            const double phase = 2 * kPi * frequency * time;
             for (int harmonic = 1; harmonic <= 4; ++harmonic) {
                 fan[i] += static_cast<float>(0.02 / harmonic * std::sin(harmonic * phase));
             }
-            mix[i] += fan[i];
+            if (time >= 4.0 && time < 6.0) {
+                voicePhase += 2 * kPi * (113 + 13 * std::sin(2 * kPi * 3.1 * time)) / kRate;
+                for (int harmonic = 1; harmonic <= 6; ++harmonic) {
+                    voice[i] += static_cast<float>(0.013 / harmonic * std::sin(harmonic * voicePhase));
+                }
+            }
+            mix[i] += fan[i] + voice[i];
         }
         const auto output = process(v2, mix, 513);
         require(level(fan, output, 1.0, 1.3, true) > -5, "FFT-v2 suppressed the attack of a harmonic sound");
-        require(level(fan, output, 4.5, 5.5, true) < -15, "FFT-v2 retained stationary fan harmonics");
+        require(level(fan, output, 3.2, 3.8, true) < -15, "FFT-v2 retained stationary fan harmonics");
+        require(level(voice, output, 4.1, 5.9, true) > -6, "FFT-v2 suppressed a moving voice over fan harmonics");
+        require(level(fan, output, 6.65, 6.95, true) < -15,
+                "FFT-v2 did not resume fan suppression promptly after speech");
     }
 
     Audio mix = whiteNoise(9 * kRate, 0.0013f, 403);
@@ -432,6 +507,8 @@ int main(int argc, char** argv) {
         checkFftResume(argv[2]);
         checkFftSustainedBreath(argv[2]);
         checkFftUnvoicedStart(argv[2]);
+        checkFftNoiseDrop(argv[2]);
+        checkFftSubBassVoice(argv[2]);
         checkFftImpulseRecovery(argv[2]);
         checkFftStationaryPeaks(argv[2]);
         checkFftHarmonicHum(argv[2]);
