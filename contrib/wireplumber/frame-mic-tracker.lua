@@ -227,6 +227,11 @@ local function apply_all ()
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
   local mode = noise_mode ()
+  -- A failed LADSPA load or a restarting service can leave the selected node absent.
+  -- Keep SteamOS noise suppression available until XiphRNN is registered again.
+  if mode == 5 and not filters_om:lookup { Constraint { "node.name", "=", NS_FILTERS[5].source } } then
+    mode = 2
+  end
   local fallback = has_fallback ()
   local enable = {}
   -- Disable the previous route before enabling the new one.

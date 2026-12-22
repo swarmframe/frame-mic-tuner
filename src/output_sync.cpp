@@ -100,6 +100,13 @@ void OutputSync::noteWrite(uint64_t ticket) {
     panelWrite_ = true;
 }
 
+bool OutputSync::noticeApplied(const MicState& state) const {
+    return notice_.shown && state.writesDone >= waitTicket_ && state.lastSkippedWrite < waitTicket_ &&
+           state.writeError == MicError::None &&
+           (state.noiseMode() != NoiseMode::XiphRnn || state.xiphRnnRoute == XiphRnnRoute::Active ||
+            state.xiphRnnRoute == XiphRnnRoute::Idle);
+}
+
 void OutputSync::apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged) {
     MicCommand command = MicCommand::applySettings(profile.echo, profile.autoGain, profile.noiseMode(), true,
                                                     profile.nsVad, profile.nsGrace, profile.steadyDb, onlyIfChanged);

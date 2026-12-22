@@ -1550,6 +1550,34 @@ int runSelfTest() {
     parseLinks(idleLinks, idle);
     expect("pw-link: 誰も録っていない → 未使用", idle.linksKnown && !idle.inUse && idle.users.empty());
 
+    {
+        const std::string nodes = R"json(
+            {"id":1,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_input.platform-sound.HiFi__Mic__source"}}},
+            {"id":2,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_loopback_stream.alsa_input.platform-sound.HiFi__Mic__source"}}},
+            {"id":3,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source"}}},
+            {"id":4,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"recorder","media.class":"Stream/Input/Audio"}}})json";
+        const std::string filter = R"json(,
+            {"id":5,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_xiphrnn_capture","media.class":"Stream/Input/Audio","node.virtual":true}}},
+            {"id":6,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_xiphrnn_source"}}})json";
+        const auto link = [](int from, int to, const char* state = "active") {
+            return ",{\"type\":\"PipeWire:Interface:Link\",\"info\":{\"output-node-id\":" + std::to_string(from) +
+                   ",\"input-node-id\":" + std::to_string(to) + ",\"state\":\"" + state + "\"}}";
+        };
+        const std::string graph = "[" + nodes + filter;
+        expect("XiphRNN: a saved selection requires both filter nodes",
+               parseXiphRnnRoute("[" + nodes + link(1, 2) + link(3, 4) + "]") == XiphRnnRoute::Unavailable);
+        expect("XiphRNN: an idle loopback can arm the filter without a recorder",
+               parseXiphRnnRoute(graph + link(1, 2) + "]") == XiphRnnRoute::Idle);
+        expect("XiphRNN: the active SteamOS loopback recording passes through the filter",
+               parseXiphRnnRoute(graph + link(1, 5) + link(6, 2) + link(3, 4) + "]") == XiphRnnRoute::Active);
+        expect("XiphRNN: direct recording works when both filter links are active",
+               parseXiphRnnRoute(graph + link(1, 5) + link(6, 4) + "]") == XiphRnnRoute::Active);
+        expect("XiphRNN: a raw or parallel loopback feed is unfiltered",
+               parseXiphRnnRoute(graph + link(1, 5) + link(6, 2) + link(1, 2) + link(3, 4) + "]") == XiphRnnRoute::Unfiltered);
+        expect("XiphRNN: a paused filter input does not confirm the recording path",
+               parseXiphRnnRoute(graph + link(1, 5, "paused") + link(6, 4) + "]") == XiphRnnRoute::Unfiltered);
+    }
+
     // pw-dump ns_capture の出力（ノードの id と、判定の厳しさ・余韻）
     // param 名に「)"」が入るので、区切り付きの生の文字列にする
     const std::string dump = R"json([{"id": 53, "type": "PipeWire:Interface:Node", "info": {
@@ -2343,7 +2371,7 @@ int runOverlay(const Options& options) {
         model.voice = voiceView;
         model.update = updater.status();
         model.activeOutputKey = outputSync.activeKey();
-        model.switchNotice = outputSync.notice().shown;
+        model.switchNotice = outputSync.noticeApplied(state);
         model.switchKey = outputSync.notice().key;
         model.apps = apps.entries();
         model.menuBusy = apps.busy("");
@@ -2466,6 +2494,11 @@ int runOverlay(const Options& options) {
         }
         std::fprintf(stderr, "[操作] ノイズ除去: %s（%s）\n", noiseModeName(mode),
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
+        if (mode == NoiseMode::XiphRnn && viewingLive()) {
+            outputSync.dismissNotice();
+            writeViewed(MicCommand::noiseMode(mode));
+            return;  // OutputSync saves the live mode after the worker confirms it.
+        }
         changeViewedProfile([&](OutputProfile& profile) {
             if (viewingLive()) writeViewed(MicCommand::noiseMode(mode, profile.steadyDb));
             profile.setNoiseMode(mode);

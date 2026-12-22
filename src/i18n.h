@@ -83,6 +83,7 @@ struct UiText {
     const char* nsModeFftV2;
     const char* nsModeXiphRnn;
     const char* xiphExperimental;
+    const char* xiphRouteFailed;
     const char* steadyDb;          ///< 消す強さ（バーの見出し）
     const char* steadyDbHint;      ///< 消す強さの説明（バーの見出しの下の 1 行。上げすぎたときのこと）
     const char* steadyNote;        ///< 息・ささやき声は残し、一定の音だけ下げる旨（バーの下）

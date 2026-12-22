@@ -877,6 +877,7 @@ std::string errorText(MicError error, const UiText& text) {
         case MicError::WriteNsParams: return text.errWriteNsParams;
         case MicError::WriteEcho: return text.errWriteEcho;
         case MicError::WriteNs: return text.errWriteNs;
+        case MicError::WriteXiphRnn: return text.xiphRouteFailed;
         case MicError::WriteSteady: return text.errWriteSteady;
         case MicError::WriteGain: return text.errWriteGain;
         case MicError::WriteSteadyDb: return text.errWriteSteadyDb;
@@ -1708,8 +1709,9 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     // 一定の雑音を消すは、設定がまだ無い（入れたあと Frame を再起動していない）間は押せない
     const bool steadyDisabled = state.steadyMissing;
     const bool advancedDisabled = !state.hasNoiseSelector;
-    const bool pluginStopped = viewingActive_ && state.loaded && (isFft(mode) || mode == NoiseMode::XiphRnn) &&
-                               !state.steadyParams.nodeKnown;
+    const bool pluginStopped = viewingActive_ && state.loaded &&
+        ((isFft(mode) && !state.steadyParams.nodeKnown) ||
+         (mode == NoiseMode::XiphRnn && state.xiphRnnRoute == XiphRnnRoute::Unavailable));
     {
         const double headTop = 330;
         const double headH = 24;
@@ -1723,6 +1725,10 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
             noteColor = kTextSoft;
         } else if (pluginStopped) {
             note = t.steadyStopped;
+            noteColor = kDangerText;
+        } else if (viewingActive_ && mode == NoiseMode::XiphRnn &&
+                   (state.xiphRnnRoute == XiphRnnRoute::Unfiltered || state.xiphRnnRoute == XiphRnnRoute::Unknown)) {
+            note = t.xiphRouteFailed;
             noteColor = kDangerText;
         } else if (mode == NoiseMode::Valve) {
             note = t.nsHint;
@@ -1872,7 +1878,7 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
             }
             if (stage.kind == ChainStage::Kind::NoiseSuppression) nsOn = true;
             if (stage.kind == ChainStage::Kind::SteadyNoise) {
-                steadyOn = true;
+                steadyOn = stage.name != "frame_mic_xiphrnn" || state.xiphRnnRoute == XiphRnnRoute::Active;
                 if (stage.name == "frame_mic_fft_v2") chainNoiseMode = NoiseMode::FftV2;
                 else if (stage.name == "frame_mic_xiphrnn") chainNoiseMode = NoiseMode::XiphRnn;
                 else chainNoiseMode = NoiseMode::FftLegacy;

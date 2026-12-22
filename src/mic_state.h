@@ -107,6 +107,7 @@ enum class MicError {
     WriteNsParams,   ///< ノイズ除去の強さを変えられない（pw-cli）
     WriteEcho,       ///< プリセットのうち、エコー除去の切り替えに失敗（wpctl）
     WriteNs,         ///< プリセットのうち、ノイズ除去の切り替えに失敗（wpctl）
+    WriteXiphRnn,    ///< The XiphRNN filter or recording route could not be activated.
     WriteSteady,     ///< 一定の雑音を消すの切り替えに失敗（wpctl）
     WriteGain,       ///< 自動音量調整の切り替えに失敗（wpctl）
     WriteSteadyDb,   ///< 一定の雑音を消す強さを変えられない（pw-cli）
@@ -115,6 +116,9 @@ enum class MicError {
     WriteOutput,     ///< 音の出口を切り替えられない（wpctl set-default）
     WriteInput,      ///< 使うマイクを切り替えられない（wpctl set-default）
 };
+
+enum class XiphRnnRoute { Unknown, Unavailable, Idle, Active, Unfiltered };
+XiphRnnRoute parseXiphRnnRoute(const std::string& dump);
 
 /** ノイズ除去の段の今の値（pw-dump ns_capture から読む）。 */
 struct NsParams {
@@ -152,6 +156,7 @@ struct MicState {
     bool steadyLeftOn = false;
     bool hasNoiseSelector = false;   ///< The running tracker supports all five modes
     int noiseSelection = 0;
+    XiphRnnRoute xiphRnnRoute = XiphRnnRoute::Unknown;
     NoiseMode noiseMode() const {
         return noiseSelection > 0 ? static_cast<NoiseMode>(noiseSelection) : noiseModeOf(ns, steadyKnown && steady);
     }

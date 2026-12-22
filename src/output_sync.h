@@ -58,6 +58,7 @@ public:
 
     /** @return 知らせ */
     const Notice& notice() const { return notice_; }
+    bool noticeApplied(const MicState& state) const;
 
     /** @return 今の出口のキー（まだ決まっていなければ空） */
     const std::string& activeKey() const { return activeKey_; }

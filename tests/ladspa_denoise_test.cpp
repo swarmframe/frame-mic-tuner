@@ -27,7 +27,7 @@ struct Result {
 };
 
 Result process(const char* plugin, const Audio& input, int chunk, float strength = 20.0f,
-               int rate = kRate, bool inPlace = false) {
+               int rate = kRate, bool inPlace = false, const Audio* beforeActivation = nullptr) {
     void* library = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
     require(library != nullptr, dlerror());
     const auto descriptor = reinterpret_cast<const LADSPA_Descriptor* (*)(unsigned long)>(dlsym(library, "ladspa_descriptor"));
@@ -40,6 +40,13 @@ Result process(const char* plugin, const Audio& input, int chunk, float strength
     if (filter.PortCount == 4) filter.connect_port(instance, 2, &strength);
     filter.connect_port(instance, filter.PortCount - 1, &delay);
     filter.activate(instance);
+    if (beforeActivation != nullptr) {
+        Audio previous = *beforeActivation;
+        filter.connect_port(instance, 0, previous.data());
+        filter.connect_port(instance, 1, previous.data());
+        filter.run(instance, previous.size());
+        filter.activate(instance);
+    }
 
     Audio source = input;
     Audio output(inPlace ? 0 : input.size());
@@ -74,7 +81,7 @@ Audio whiteNoise(std::size_t samples, float rms, unsigned seed) {
     return noise;
 }
 
-void checkStreaming(const char* plugin, int rate, int expectedDelay) {
+void checkStreaming(const char* plugin, int rate, int expectedDelay, int tolerance = 0) {
     Audio input(rate / 4);
     const int peak = rate / 10;
     input[peak] = 0.5f;
@@ -85,7 +92,19 @@ void checkStreaming(const char* plugin, int rate, int expectedDelay) {
     require(std::all_of(a.audio.begin(), a.audio.end(), [](float x) { return std::isfinite(x); }), "non-finite output");
     const auto max = std::max_element(a.audio.begin(), a.audio.end(),
                                       [](float x, float y) { return std::abs(x) < std::abs(y); });
-    require(a.delay == expectedDelay && max - a.audio.begin() == peak + expectedDelay, "incorrect impulse latency");
+    require(std::abs(a.delay - expectedDelay) <= tolerance &&
+            std::abs(max - a.audio.begin() - peak - a.delay) <= tolerance, "incorrect impulse latency");
+}
+
+void checkXiphActivation(const char* plugin) {
+    Audio signal = whiteNoise(kRate / 4, 0.02f, 91);
+    std::fill_n(signal.begin(), kRate / 20, 0.0f);
+    const Audio previous = whiteNoise(kRate / 8 + 17, 0.07f, 29);
+    const auto fresh = process(plugin, signal, 137);
+    const auto restarted = process(plugin, signal, 137, 20, kRate, false, &previous);
+    require(fresh.audio == restarted.audio, "XiphRNN kept previous samples or inference state after activation");
+    require(std::all_of(fresh.audio.begin(), fresh.audio.begin() + kRate / 20, [](float x) { return x == 0.0f; }),
+            "XiphRNN warmup leaked into the recording");
 }
 
 void checkFft(const char* legacy, const char* v2) {
@@ -229,9 +248,9 @@ int main(int argc, char** argv) {
         checkStreaming(argv[2], kRate, 1024);
         checkStreaming(argv[2], 16000, 256);
         checkStreaming(argv[3], kRate, 1440);
-        Audio raw(4096, 0.5f);
-        const auto unsupported = process(argv[3], raw, 127, 20, 44100);
-        require(unsupported.delay == 0 && unsupported.audio == raw, "XiphRNN did not bypass an unsupported rate");
+        checkStreaming(argv[3], 44100, 1353, 2);
+        checkStreaming(argv[3], 96000, 2927, 2);
+        checkXiphActivation(argv[3]);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
