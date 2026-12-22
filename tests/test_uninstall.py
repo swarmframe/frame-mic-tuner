@@ -247,20 +247,47 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual(self.dropin.read_text(), "custom.frame-mic-tracker\n")
 
     def test_failed_audio_reload_preserves_recovery_and_retries(self):
+        self.pulse_active = True
+
         def fails_first(*args, **kwargs):
+            result = self.fake_systemctl(*args, **kwargs)
             if args == ("restart", removal.PIPEWIRE):
-                raise shared.OperationError("service failed")
-            return self.fake_systemctl(*args, **kwargs)
+                raise shared.OperationError("PipeWire restart failed")
+            if args == ("start", removal.PIPEWIRE):
+                raise shared.OperationError("PipeWire recovery start failed")
+            return result
 
         with patch.object(shared, "systemctl", fails_first):
-            with self.assertRaisesRegex(shared.OperationError, "service failed"):
+            with self.assertRaisesRegex(shared.OperationError, "PipeWire restart failed"):
                 self.run_uninstall()
         for path in (self.script, self.installed, self.state_path):
             self.assertTrue(path.is_file())
-        self.assertIn(("start", shared.WIREPLUMBER), self.system_calls)
+        self.assertLess(self.system_calls.index(("start", removal.PIPEWIRE)),
+                        self.system_calls.index(("start", shared.WIREPLUMBER)))
+        self.assertIn(("restart", removal.PIPEWIRE_PULSE), self.system_calls)
         self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
         self.run_uninstall()
         self.assertFalse(self.installed.exists())
+
+    def test_wireplumber_start_failure_still_restarts_running_pulse_bridge(self):
+        self.pulse_active = True
+
+        def fail_wireplumber(*args, **kwargs):
+            result = self.fake_systemctl(*args, **kwargs)
+            if args == ("start", shared.WIREPLUMBER):
+                raise shared.OperationError("WirePlumber start failed")
+            return result
+
+        with patch.object(shared, "systemctl", fail_wireplumber):
+            with self.assertRaisesRegex(shared.OperationError, "WirePlumber start failed"):
+                self.run_uninstall()
+
+        self.assertLess(self.system_calls.index(("start", shared.WIREPLUMBER)),
+                        self.system_calls.index(("restart", removal.PIPEWIRE_PULSE)))
+        self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
+        self.assertTrue(self.installed.is_file())
+        self.run_uninstall()
+        self.assertFalse(self.state_path.exists())
 
     def test_failed_final_verification_preserves_installed_uninstall_entry_for_retry(self):
         entry = self.fake_release(self.home / "package", "new version")
@@ -797,12 +824,32 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(removal.native_audio(objects))
         mic_props["media.class"] = "Audio/Source/Virtual"
         self.assertTrue(removal.native_audio(objects))
-        persistent = objects[2]["metadata"]
-        persistent.append({"subject": 0, "key": "frame-mic.echo-cancel", "value": True})
-        self.assertFalse(removal.native_audio(objects))
-        persistent.clear()
+        for metadata in objects[1:3]:
+            with self.subTest(metadata=metadata["props"]["metadata.name"]):
+                metadata["metadata"].append({"subject": 0, "key": shared.NOISE_MODE_KEY, "value": 5})
+                self.assertFalse(removal.native_audio(objects))
+                metadata["metadata"].clear()
         objects.append({"info": {"props": {"node.name": "frame_mic_denoise_source"}}})
         self.assertFalse(removal.native_audio(objects))
+
+    def test_uninstall_removes_plugins_and_unit_without_persistent_settings_metadata(self):
+        objects = [obj for obj in self.native_audio_graph()
+                   if obj.get("props", {}).get("metadata.name") != "persistent-sm-settings"]
+        self.assertIsNone(shared.metadata(objects, "persistent-sm-settings"))
+        plugins = [self.write(self.home / ".local/lib" / shared.APP / name, "plugin")
+                   for name in shared.DENOISE_PLUGINS]
+        unit = self.write(self.paths["config"] / "systemd/user" / shared.FILTER, "filter unit")
+        settings = self.write(self.paths["wp_state"] / "sm-settings",
+                              f"[sm-settings]\n{shared.NOISE_MODE_KEY}=5\n")
+
+        with patch.object(shared, "wait_for_graph", self.check_graph), \
+                patch.object(shared, "graph", return_value=objects):
+            self.run_uninstall()
+
+        self.assertEqual(settings.read_text(), "[sm-settings]\n")
+        for path in (*plugins, unit, self.installed, self.state_path):
+            self.assertFalse(shared.present(path), str(path))
+        self.assertNotIn(("restart", removal.PIPEWIRE_PULSE), self.system_calls)
 
     def test_uninstall_retains_mute_recovery_until_native_devices_are_ready(self):
         state = shared.make_state(False)

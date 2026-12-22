@@ -333,10 +333,11 @@ def clean_wp_state(roots, state, mute_root):
 
 def native_audio(objects):
     settings = shared.metadata(objects, "sm-settings")
-    persistent = shared.metadata(objects, "persistent-sm-settings")
+    # WirePlumber can omit this metadata object when no preferences are saved.
+    persistent = shared.metadata(objects, "persistent-sm-settings") or {}
     filters_gone = not any(str(shared.node_props(obj).get("node.name", "")).startswith(("frame_mic_", shared.APP + "-"))
                            for obj in objects)
-    return (live_audio_defaults(objects) and settings is not None and persistent is not None and filters_gone
+    return (live_audio_defaults(objects) and settings is not None and filters_gone
             and not SETTINGS.intersection(settings) and not SETTINGS.intersection(persistent))
 
 
@@ -560,17 +561,31 @@ def uninstall(home, state_path, current, script):
             if "pulse_active" not in state:
                 state["pulse_active"] = shared.systemctl("is-active", "--quiet", PIPEWIRE_PULSE, check=False).returncode == 0
                 shared.write_state(state_path, state)
+            recovery_steps = [("start", shared.WIREPLUMBER)]
+            if state["pulse_active"]:
+                recovery_steps.append(("restart", PIPEWIRE_PULSE))
             try:
                 if state["pulse_active"]:
                     stop_unit(PIPEWIRE_PULSE)
                 stop_unit(shared.WIREPLUMBER)
                 state["saved_mutes_restored"] = clean_wp_state(state_roots, state, mute_root)
-                shared.systemctl("restart", PIPEWIRE, timeout=55)
+                try:
+                    shared.systemctl("restart", PIPEWIRE, timeout=55)
+                except (shared.OperationError, KeyboardInterrupt):
+                    recovery_steps.insert(0, ("start", PIPEWIRE))
+                    raise
             finally:
-                # Restore the running parts of the native stack even if state cleanup fails.
-                shared.systemctl("start", shared.WIREPLUMBER, timeout=55)
-                if state["pulse_active"]:
-                    shared.systemctl("restart", PIPEWIRE_PULSE, timeout=55)
+                # Attempt every service and preserve any error that triggered recovery.
+                recovery_error = None
+                for action, unit in recovery_steps:
+                    try:
+                        shared.systemctl(action, unit, timeout=55)
+                    except (shared.OperationError, KeyboardInterrupt) as error:
+                        shared.log(f"Could not {action} {unit} during audio recovery ({error or 'interrupted'}).")
+                        if recovery_error is None:
+                            recovery_error = error
+            if recovery_error is not None:
+                raise recovery_error
             shared.wait_for_graph(native_audio, "native SteamOS audio with the Frame Mic Tuner filters removed")
             shared.log("Verified SteamOS audio policy and removal of the Frame Mic Tuner filter settings.")
             shared.log("Preserved system default input and output preferences.")
