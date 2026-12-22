@@ -879,6 +879,7 @@ std::string errorText(MicError error, const UiText& text) {
         case MicError::WriteNs: return text.errWriteNs;
         case MicError::WriteXiphRnn:
         case MicError::WriteXiphRnnUnavailable: return text.xiphRouteFailed;
+        case MicError::WriteFftV2Unavailable: return text.steadyStopped;
         case MicError::WriteSteady: return text.errWriteSteady;
         case MicError::WriteGain: return text.errWriteGain;
         case MicError::WriteSteadyDb: return text.errWriteSteadyDb;
@@ -1712,7 +1713,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     const bool advancedDisabled = !state.hasNoiseSelector;
     const bool pluginStopped = viewingActive_ && state.loaded &&
         ((isFft(mode) && !state.steadyParams.nodeKnown) ||
-         (mode == NoiseMode::XiphRnn && state.xiphRnnRoute == XiphRnnRoute::Unavailable));
+         (checksNoiseRoute(mode) && state.noiseRoute == NoiseRoute::Unavailable));
     {
         const double headTop = 330;
         const double headH = 24;
@@ -1728,8 +1729,12 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
             note = t.steadyStopped;
             noteColor = kDangerText;
         } else if (viewingActive_ && mode == NoiseMode::XiphRnn &&
-                   (state.xiphRnnRoute == XiphRnnRoute::Unfiltered || state.xiphRnnRoute == XiphRnnRoute::Unknown)) {
+                   (state.noiseRoute == NoiseRoute::Unfiltered || state.noiseRoute == NoiseRoute::Unknown)) {
             note = t.xiphRouteFailed;
+            noteColor = kDangerText;
+        } else if (viewingActive_ && mode == NoiseMode::FftV2 &&
+                   (state.noiseRoute == NoiseRoute::Unfiltered || state.noiseRoute == NoiseRoute::Unknown)) {
+            note = t.steadyStopped;
             noteColor = kDangerText;
         } else if (mode == NoiseMode::Valve) {
             note = t.nsHint;
@@ -1879,7 +1884,8 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
             }
             if (stage.kind == ChainStage::Kind::NoiseSuppression) nsOn = true;
             if (stage.kind == ChainStage::Kind::SteadyNoise) {
-                steadyOn = stage.name != "frame_mic_xiphrnn" || state.xiphRnnRoute == XiphRnnRoute::Active;
+                steadyOn = (stage.name != "frame_mic_xiphrnn" && stage.name != "frame_mic_fft_v2") ||
+                           state.noiseRoute == NoiseRoute::Active;
                 if (stage.name == "frame_mic_fft_v2") chainNoiseMode = NoiseMode::FftV2;
                 else if (stage.name == "frame_mic_xiphrnn") chainNoiseMode = NoiseMode::XiphRnn;
                 else chainNoiseMode = NoiseMode::FftLegacy;
@@ -2078,7 +2084,7 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
         std::string label;
         if (clip.externalMic) {
             label = format1(t.clipExternalFormat, shortDeviceName(clip.micName));
-        } else if (!clip.echoKnown) {
+        } else if (!clip.echoKnown || !clip.noiseKnown) {
             label = t.unknownSetting;
         } else {
             const NoiseMode mode = clip.noiseMode;

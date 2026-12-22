@@ -814,8 +814,13 @@ int runPrint(const Options& options) {
     }
     if (options.setSteady) {
         const MicState now = readMicState(false);
-        const bool ok = (options.steady || now.noiseMode() == NoiseMode::FftLegacy)
-            ? writeNoiseMode(options.steady ? NoiseMode::FftLegacy : NoiseMode::Off, now) == MicError::None : now.nsKnown;
+        bool ok = now.nsKnown;
+        if (!options.steady && !now.hasNoiseSelector) {
+            // Clear the saved legacy flag even when the running tracker cannot use the filter yet.
+            ok = writeSetting(kSteadyNoiseKey, false);
+        } else if (options.steady || now.noiseMode() == NoiseMode::FftLegacy) {
+            ok = writeNoiseMode(options.steady ? NoiseMode::FftLegacy : NoiseMode::Off, now) == MicError::None;
+        }
         if (!ok) {
             writeError = MicError::WriteSteady;
             std::fprintf(stderr, "[一定の雑音] 切り替えられませんでした（設定 %s が無いときは、Frame の再起動が要ります）\n",
@@ -1024,6 +1029,7 @@ VoiceView fakeVoiceView(const Options& options) {
         clip->echo = echoes[i];
         clip->gain = gains[i];
         clip->noiseMode = noiseModeOf(nss[i], i == 1);
+        clip->noiseKnown = true;
         clip->outputKnown = true;
         clip->outputSpeaker = speakers[i];
         clip->outputName = speakers[i] ? "Built-in Audio" : "AB13X USB Audio";
@@ -1569,31 +1575,50 @@ int runSelfTest() {
             {"id":8,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"eq_source","node.link-group":"eq"}}},
             {"id":9,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_input.usb-mic"}}})json";
         expect("XiphRNN: a saved selection requires both filter nodes",
-               parseXiphRnnRoute("[" + nodes + link(1, 2) + link(3, 4) + "]") == XiphRnnRoute::Unavailable);
+               parseNoiseRoute(NoiseMode::XiphRnn, "[" + nodes + link(1, 2) + link(3, 4) + "]") == NoiseRoute::Unavailable);
         expect("XiphRNN: an idle loopback can arm the filter without a recorder",
-               parseXiphRnnRoute(graph + link(1, 2) + "]") == XiphRnnRoute::Idle);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 2) + "]") == NoiseRoute::Idle);
         expect("XiphRNN: the active SteamOS loopback recording passes through the filter",
-               parseXiphRnnRoute(graph + link(1, 5) + link(6, 2) + link(3, 4) + "]") == XiphRnnRoute::Active);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5) + link(6, 2) + link(3, 4) + "]") == NoiseRoute::Active);
         expect("XiphRNN: direct recording works when both filter links are active",
-               parseXiphRnnRoute(graph + link(1, 5) + link(6, 4) + "]") == XiphRnnRoute::Active);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5) + link(6, 4) + "]") == NoiseRoute::Active);
         expect("XiphRNN: a raw or parallel loopback feed is unfiltered",
-               parseXiphRnnRoute(graph + link(1, 5) + link(6, 2) + link(1, 2) + link(3, 4) + "]") == XiphRnnRoute::Unfiltered);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5) + link(6, 2) + link(1, 2) + link(3, 4) + "]") == NoiseRoute::Unfiltered);
         expect("XiphRNN: a paused filter input does not confirm the recording path",
-               parseXiphRnnRoute(graph + link(1, 5, "paused") + link(6, 4) + "]") == XiphRnnRoute::Unfiltered);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 4) + "]") == NoiseRoute::Unfiltered);
         expect("XiphRNN: a paused recorder link is reconnecting rather than idle",
-               parseXiphRnnRoute(graph + link(1, 2) + link(3, 4, "paused") + "]") == XiphRnnRoute::Unfiltered);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 2) + link(3, 4, "paused") + "]") == NoiseRoute::Unfiltered);
         const std::string unlinked = R"json(,{"id":10,"type":"PipeWire:Interface:Node","info":{"state":"suspended","props":
             {"node.name":"reconnecting","media.class":"Stream/Input/Audio","target.object":"alsa_input.platform-sound.HiFi__Mic__source"}}})json";
         expect("XiphRNN: a Frame recorder with no link is still waiting for its input",
-               parseXiphRnnRoute(graph + unlinked + "]") == XiphRnnRoute::Unfiltered);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + unlinked + "]") == NoiseRoute::Unfiltered);
         expect("XiphRNN: confirm the Frame microphone through upstream filters",
-               parseXiphRnnRoute(graph + otherSources + link(1, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
-                   XiphRnnRoute::Active);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + link(1, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
+                   NoiseRoute::Active);
         expect("XiphRNN: a non-Frame source routed through the filter is unverified",
-               parseXiphRnnRoute(graph + otherSources + link(9, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
-                   XiphRnnRoute::Unfiltered);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + link(9, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
+                   NoiseRoute::Unfiltered);
         expect("XiphRNN: an unrelated external recording leaves the Frame route idle",
-               parseXiphRnnRoute(graph + otherSources + link(9, 4) + "]") == XiphRnnRoute::Idle);
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + link(9, 4) + "]") == NoiseRoute::Idle);
+        const std::string fftFilter = R"json(,
+            {"id":11,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_fft_v2_capture"}}},
+            {"id":12,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_fft_v2_source"}}})json";
+        expect("FFT-v2: require its own filter nodes before switching",
+               parseNoiseRoute(NoiseMode::FftV2, graph + "]") == NoiseRoute::Unavailable);
+        expect("FFT-v2: verify the linked filter instead of just the setting",
+               parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + link(1, 11) + link(12, 2) + link(3, 4) + "]") ==
+                   NoiseRoute::Active &&
+               parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + link(1, 2) + link(3, 4) + "]") ==
+                   NoiseRoute::Unfiltered);
+        const std::string builtinRnn = R"json(,
+            {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_capture"}}},
+            {"id":14,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_source"}}})json";
+        expect("Voice Check: identify the recorder's active filter even when another filter is available",
+               parseRecordingNoiseMode(graph + builtinRnn + link(1, 13) + link(14, 2) + link(3, 4) + "]", 4) ==
+                   NoiseMode::Valve);
+        expect("Voice Check: distinguish a raw route from an unverified route",
+               parseRecordingNoiseMode(graph + link(1, 2) + link(3, 4) + "]", 4) == NoiseMode::Off &&
+               !parseRecordingNoiseMode(graph + link(1, 5, "paused") + link(6, 4) + "]", 4));
     }
 
     // pw-dump ns_capture の出力（ノードの id と、判定の厳しさ・余韻）
@@ -2512,9 +2537,11 @@ int runOverlay(const Options& options) {
         }
         std::fprintf(stderr, "[操作] ノイズ除去: %s（%s）\n", noiseModeName(mode),
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
-        if (mode == NoiseMode::XiphRnn && viewingLive()) {
+        if (checksNoiseRoute(mode) && viewingLive()) {
             outputSync.dismissNotice();
-            writeViewed(MicCommand::noiseMode(mode));
+            const auto profile = config.outputs.find(panel.viewedOutputKey());
+            const double strength = profile == config.outputs.end() ? kSteadyDbDefault : profile->second.steadyDb;
+            writeViewed(MicCommand::noiseMode(mode, strength));
             return;  // OutputSync saves the live mode after the worker confirms it.
         }
         changeViewedProfile([&](OutputProfile& profile) {

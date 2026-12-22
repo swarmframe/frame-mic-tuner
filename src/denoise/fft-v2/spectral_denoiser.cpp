@@ -77,6 +77,7 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     transientSamples_ = std::clamp(static_cast<int>(sampleRate / 500), 1, frame_ / 8);
     pitchDecimation_ = static_cast<int>((sampleRate + 3999) / 4000);
     const double pitchRate = static_cast<double>(sampleRate) / pitchDecimation_;
+    pitchRate_ = static_cast<float>(pitchRate);
     pitchMinLag_ = std::max(1, static_cast<int>(std::round(pitchRate / 350)));
     pitchMaxLag_ = std::min(kPitchSamples / 8, static_cast<int>(std::round(pitchRate / 65)));
     bassMinLag_ = std::max(1, static_cast<int>(std::round(pitchRate / 320)));
@@ -169,6 +170,8 @@ void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     pitchCheckCountdown_ = 0;
     subBassPersistence_ = 0;
     subBassLevel_ = 0;
+    stationaryPitchHz_ = 0;
+    stationaryPitchBlocks_ = 0;
 }
 
 void SpectralDenoiserV2::setStrengthDb(float db) noexcept {
@@ -316,6 +319,42 @@ void SpectralDenoiserV2::suppressStationarySubBass(Bins& stationary) noexcept {
     for (int k = 0; k <= last; ++k) stationary[k] = std::max(stationary[k], line);
 }
 
+void SpectralDenoiserV2::suppressStationaryHarmonics(Bins& stationary) noexcept {
+    // Adjacent harmonics can overlap in a short FFT and make individual peaks
+    // fluctuate. A stable period across several FFT blocks confirms the stack.
+    constexpr int holdBlocks = 12;
+    if (blockAge_ == 0) {
+        const auto correlations = pitchCorrelations(pitchSignal_, pitchPosition_, pitchMinLag_ - 1, pitchMaxLag_ + 1);
+        float hz = 0;
+        for (int lag = pitchMinLag_; lag <= pitchMaxLag_; ++lag) {
+            const float center = correlations[lag];
+            const float left = correlations[lag - 1];
+            const float right = correlations[lag + 1];
+            if (center < 0.96f || center <= left || center <= right) continue;
+            const float offset = (right - left) / (2.0f * (2.0f * center - left - right));
+            hz = pitchRate_ / (lag + offset);
+            break;
+        }
+        if (hz == 0.0f || std::abs(hz - stationaryPitchHz_) > 0.5f) {
+            stationaryPitchHz_ = hz;
+            stationaryPitchBlocks_ = 0;
+        } else {
+            stationaryPitchBlocks_ = std::min(holdBlocks, stationaryPitchBlocks_ + 1);
+        }
+    }
+    if (stationaryPitchBlocks_ < holdBlocks) return;
+    const float strongest = *std::max_element(smoothed_.begin(), smoothed_.begin() + bins_);
+    for (int harmonic = 1; harmonic <= 6; ++harmonic) {
+        const int bin = static_cast<int>(stationaryPitchHz_ * harmonic / binHz_ + 0.5f);
+        if (bin >= bins_) break;
+        const float peak = std::max({smoothed_[std::max(0, bin - 1)], smoothed_[bin], smoothed_[std::min(bins_ - 1, bin + 1)]});
+        if (peak < 0.008f * strongest) continue;
+        const int first = std::max(0, bin - kLineRadius);
+        const int last = std::min(bins_ - 1, bin + kLineRadius);
+        std::fill(stationary.begin() + first, stationary.begin() + last + 1, 1.0f);
+    }
+}
+
 void SpectralDenoiserV2::removeMainsHum() noexcept {
     float energy = 0;
     for (int i = 0; i < hop_; ++i) energy += ready_[i] * ready_[i];
@@ -376,28 +415,6 @@ void SpectralDenoiserV2::removeMainsHum() noexcept {
             ready_[i] -= residue[family][i] * aligned * std::min(1.0f - floorGain_, start + i * increment);
         }
     }
-}
-
-bool SpectralDenoiserV2::hasRelatedPeak(int bin) const noexcept {
-    if (bin == 0) return false;
-    const float peak = smoothed_[bin];
-    const float left = smoothed_[bin - 1];
-    const float right = smoothed_[std::min(bins_ - 1, bin + 1)];
-    const float curvature = std::max(2.0f * peak - left - right, kPowerFloor);
-    const float position = static_cast<float>(bin) + std::clamp((right - left) / (2.0f * curvature), -0.5f, 0.5f);
-    const auto hasPeakNear = [&](float expected) {
-        const int center = static_cast<int>(expected + 0.5f);
-        for (int k = std::max(1, center - 1); k <= std::min(bins_ - 2, center + 1); ++k) {
-            const float power = smoothed_[k];
-            if (std::abs(k - bin) > kLineRadius && power >= 0.035f * peak &&
-                power > smoothed_[k - 1] && power >= smoothed_[k + 1]) return true;
-        }
-        return false;
-    };
-    for (int harmonic = 2; harmonic <= 4; ++harmonic) {
-        if (hasPeakNear(position * harmonic) || hasPeakNear(position / harmonic)) return true;
-    }
-    return false;
 }
 
 float SpectralDenoiserV2::updateBandAttacks(const Bands& power, const Bands& weights, Bands& attack) noexcept {
@@ -477,6 +494,8 @@ void SpectralDenoiserV2::processFrame() noexcept {
         bootstrapHops_ = 0;
         broadbandRiseHops_ = 0.0f;
         pitchHold_ = bassHold_ = 0;
+        stationaryPitchHz_ = 0;
+        stationaryPitchBlocks_ = 0;
         localRiseHops_.fill(0);
         if (silent_ < silenceHops_ && ++silent_ == silenceHops_) resetNoiseEstimator();
     } else {
@@ -545,18 +564,23 @@ void SpectralDenoiserV2::updateGains() noexcept {
         const int left = std::max(0, k - 1);
         const int right = std::min(bins_ - 1, k + 1);
         tone[k] = std::max({tonal[left], tonal[k], tonal[right]});
-        // A nearly constant, isolated peak is a candidate for suppression.
-        // Compare the lobe shape as well as its level so moving pitches and
-        // voiced harmonic stacks keep their foreground protection.
+        // Fan harmonics can remain stationary just like isolated peaks.
+        // Changes in the lobe shape or level interrupt the evidence.
         const float level = smoothed_[k];
         const bool stablePeak = tonal[k] > 0.7f &&
             level >= 0.97f * std::max(smoothed_[left], smoothed_[right]) &&
             power[k] >= 0.78f * std::max(power[left], power[right]) &&
             power[k] >= 0.76f * level && power[k] <= 1.32f * level &&
             std::abs((power[right] - power[left]) / power[k] -
-                     (smoothed_[right] - smoothed_[left]) / level) < 0.17f &&
-            !hasRelatedPeak(k);
+                     (smoothed_[right] - smoothed_[left]) / level) < 0.17f;
         float& persistence = linePersistence_[k];
+        if (stablePeak) {
+            const float shape = (power[right] - power[left]) / power[k];
+            // Compare against the start of the run as well as the moving average.
+            // A slow pitch modulation can otherwise accumulate stationary evidence.
+            if (persistence > 0.0f && std::abs(shape - lineShape_[k]) > 0.09f) persistence = 0.0f;
+            if (persistence == 0.0f) lineShape_[k] = shape;
+        }
         persistence = std::clamp(persistence + (stablePeak ? lineStep_ : -6.0f * lineStep_), 0.0f, 1.0f);
         const float line = confidence(persistence, 0.75f, 1.0f);
         if (line > 0) {
@@ -606,6 +630,7 @@ void SpectralDenoiserV2::updateGains() noexcept {
         adaptNoiseBands(tone);
     }
     suppressStationarySubBass(stationary);
+    suppressStationaryHarmonics(stationary);
 
     std::array<double, kMaxBins> backgroundPrefix;
     double backgroundSum = 0;

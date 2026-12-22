@@ -5,6 +5,7 @@
 #include "outputs.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,7 @@ enum class MicError {
     WriteNs,         ///< プリセットのうち、ノイズ除去の切り替えに失敗（wpctl）
     WriteXiphRnn,    ///< The XiphRNN filter or recording route could not be activated.
     WriteXiphRnnUnavailable, ///< The XiphRNN filter is not ready for a switch yet.
+    WriteFftV2Unavailable,   ///< The FFT-v2 filter is not ready for a switch yet.
     WriteSteady,     ///< 一定の雑音を消すの切り替えに失敗（wpctl）
     WriteGain,       ///< 自動音量調整の切り替えに失敗（wpctl）
     WriteSteadyDb,   ///< 一定の雑音を消す強さを変えられない（pw-cli）
@@ -118,8 +120,14 @@ enum class MicError {
     WriteInput,      ///< 使うマイクを切り替えられない（wpctl set-default）
 };
 
-enum class XiphRnnRoute { Unknown, Unavailable, Idle, Active, Unfiltered };
-XiphRnnRoute parseXiphRnnRoute(const std::string& dump);
+enum class NoiseRoute { Unknown, Unavailable, Idle, Active, Unfiltered };
+NoiseRoute parseNoiseRoute(NoiseMode mode, const std::string& dump);
+std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32_t recorderId);
+std::optional<NoiseMode> readRecordingNoiseMode(uint32_t recorderId);
+
+inline bool checksNoiseRoute(NoiseMode mode) {
+    return mode == NoiseMode::FftV2 || mode == NoiseMode::XiphRnn;
+}
 
 /** ノイズ除去の段の今の値（pw-dump ns_capture から読む）。 */
 struct NsParams {
@@ -157,8 +165,8 @@ struct MicState {
     bool steadyLeftOn = false;
     bool hasNoiseSelector = false;   ///< The running tracker supports all five modes
     int noiseSelection = 0;
-    XiphRnnRoute xiphRnnRoute = XiphRnnRoute::Unknown;
-    std::string xiphRnnPendingOutput;  ///< Saved XiphRNN profile whose noise-mode write is unresolved.
+    NoiseRoute noiseRoute = NoiseRoute::Unknown;
+    std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.
     NoiseMode noiseMode() const {
         return noiseSelection > 0 ? static_cast<NoiseMode>(noiseSelection) : noiseModeOf(ns, steadyKnown && steady);
     }

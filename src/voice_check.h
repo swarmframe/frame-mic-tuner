@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -153,6 +154,8 @@ private:
     bool recordFailed_ = false;
     double recordProgressAt_ = 0.0;
     double recordDeadline_ = 0.0;
+    bool recordNoiseChecked_ = false;
+    std::optional<NoiseMode> recordStartMode_;
     float levelPeak_ = 0.0f;    ///< 前回の写しから今までのピーク（0〜1）
     VoiceClip pending_;          ///< 録っている 1 件の設定と時刻
 
@@ -178,6 +181,7 @@ private:
      * @param stream 壊すストリーム（nullptr にする）
      */
     void destroyStream(pw_stream*& stream);
+    std::optional<NoiseMode> recordingNoiseMode();
 
     /**
      * 録音のストリームのイベント（process・状態の変化。PipeWire のスレッドで呼ばれる）。

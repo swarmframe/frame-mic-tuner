@@ -30,18 +30,22 @@
 local BUILTIN_SOURCE = "alsa_input.platform-sound.HiFi__Mic__source"
 local BUILTIN_SOURCE_LOOPBACK = "alsa_loopback_device." .. BUILTIN_SOURCE
 local BUILTIN_CAPTURE_LOOPBACK = "alsa_loopback_stream." .. BUILTIN_SOURCE
-local XIPH_CAPTURE = "frame_mic_xiphrnn_capture"
 -- 「一定の雑音を消す」のノードと smart filter の名前（contrib/denoise/frame-mic-denoise.conf）
 local NS_FILTERS = {
   [3] = { source = "frame_mic_denoise_source", name = "frame-mic-tuner-denoise" },
-  [4] = { source = "frame_mic_fft_v2_source", name = "frame-mic-tuner-fft-v2" },
-  [5] = { source = "frame_mic_xiphrnn_source", name = "frame-mic-tuner-xiphrnn" },
+  [4] = { source = "frame_mic_fft_v2_source", capture = "frame_mic_fft_v2_capture", name = "frame-mic-tuner-fft-v2" },
+  [5] = { source = "frame_mic_xiphrnn_source", capture = "frame_mic_xiphrnn_capture", name = "frame-mic-tuner-xiphrnn" },
 }
 local ns_modes = {}
 local own_filters = {}
+local watched_ns_nodes = {}
 for mode, filter in pairs (NS_FILTERS) do
   ns_modes[filter.source] = mode
   own_filters[filter.name] = true
+  if filter.capture then
+    watched_ns_nodes[filter.capture] = true
+    watched_ns_nodes[filter.source] = true
+  end
 end
 
 local function noise_mode ()
@@ -62,10 +66,10 @@ local state = {
   source = "",  -- 既定のマイク（default.audio.source の名前）
 }
 local tracker_ready = false
-local xiph_pair = nil
-local xiph_fallback = false
-local xiph_timer = false
-local xiph_failed_checks = 0
+local noise_pair = nil
+local noise_fallback = false
+local noise_timer = false
+local noise_failed_checks = 0
 
 -- フィルターのノード（Valve の設定で steamos.mic_filter = true が付いているもの）
 local filters_om = ObjectManager {
@@ -238,15 +242,15 @@ local function frame_route_source (name)
   return name and (name == BUILTIN_SOURCE or capture_for_source (name))
 end
 
-local function xiph_nodes_ready ()
-  local capture = audio_nodes:lookup { Constraint { "node.name", "=", XIPH_CAPTURE } }
-  local source = filters_om:lookup { Constraint { "node.name", "=", NS_FILTERS[5].source } }
+local function noise_nodes_ready (filter)
+  local capture = audio_nodes:lookup { Constraint { "node.name", "=", filter.capture } }
+  local source = filters_om:lookup { Constraint { "node.name", "=", filter.source } }
   if capture and source and capture:get_state () ~= "error" and source:get_state () ~= "error" then
     return capture.properties ["object.id"] .. ":" .. source.properties ["object.id"]
   end
 end
 
-local function xiph_recordings_connected ()
+local function recordings_use_noise_filter (filter_source)
   local nodes, by_name, inputs = {}, {}, {}
   for node in audio_nodes:iterate () do
     local props = node.properties
@@ -269,23 +273,23 @@ local function xiph_recordings_connected ()
     end
   end
 
-  local through_xiph
+  local through_filter
   local function connected (incoming, filtered, depth)
     local active = false
     for _, link in ipairs (incoming or {}) do
       if link.active then
-        if not link.source or not through_xiph (link.source, filtered, depth) then return false end
+        if not link.source or not through_filter (link.source, filtered, depth) then return false end
         active = true
       end
     end
     return active
   end
-  through_xiph = function (source, filtered, depth)
+  through_filter = function (source, filtered, depth)
     if source.name == BUILTIN_SOURCE then return filtered end
     if depth == 0 then return false end
     local capture = by_name[capture_for_source (source.name)]
     return capture and capture.group == source.group
-        and connected (inputs[capture.id], filtered or source.name == NS_FILTERS[5].source, depth - 1)
+        and connected (inputs[capture.id], filtered or source.name == filter_source, depth - 1)
   end
 
   local connected_frame, waiting_default = false, false
@@ -318,24 +322,26 @@ local function apply_all ()
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
   local mode = noise_mode ()
-  local check_xiph = mode == 5 and state.stream_count > 0 and builtin_source ()
-  local pair = check_xiph and xiph_nodes_ready () or nil
-  if pair ~= xiph_pair then
-    xiph_pair, xiph_fallback, xiph_failed_checks = pair, false, 0
+  local filter = NS_FILTERS[mode]
+  local check_noise = filter and filter.capture and state.stream_count > 0 and builtin_source ()
+  local pair = check_noise and noise_nodes_ready (filter) or nil
+  if pair ~= noise_pair then
+    noise_pair, noise_fallback, noise_failed_checks = pair, false, 0
   end
-  if check_xiph then
-    if not pair or xiph_fallback then
+  if check_noise then
+    if not pair or noise_fallback then
       mode = 2
-    elseif not xiph_timer then
-      xiph_timer = true
+    elseif not noise_timer then
+      noise_timer = true
       Core.timeout_add (250, function ()
-        if xiph_pair then
-          xiph_failed_checks = xiph_recordings_connected () and 0 or xiph_failed_checks + 1
-          if xiph_failed_checks < 4 then return true end
+        if noise_pair then
+          local active = NS_FILTERS[noise_mode ()]
+          noise_failed_checks = active and recordings_use_noise_filter (active.source) and 0 or noise_failed_checks + 1
+          if noise_failed_checks < 4 then return true end
           -- Keep the fallback for this recording session. Its own links must not trigger a new switch.
-          xiph_fallback = true
+          noise_fallback = true
         end
-        xiph_timer = false
+        noise_timer = false
         apply_all ()
         return false
       end)
@@ -375,17 +381,17 @@ local function apply_all ()
   end
 end
 
-local function watch_xiph_node (_, node)
+local function watch_noise_node (_, node)
   local name = node.properties ["node.name"]
-  if name ~= XIPH_CAPTURE and name ~= NS_FILTERS[5].source then return end
+  if not watched_ns_nodes[name] then return end
   node:connect ("state-changed", function (_, old, new)
     if old == "error" or new == "error" then apply_all () end
   end)
   apply_all ()
 end
-audio_nodes:connect ("object-added", watch_xiph_node)
+audio_nodes:connect ("object-added", watch_noise_node)
 audio_nodes:connect ("object-removed", function (_, node)
-  if node.properties ["node.name"] == XIPH_CAPTURE then apply_all () end
+  if watched_ns_nodes[node.properties ["node.name"]] then apply_all () end
 end)
 
 filters_om:connect ("object-added", function ()

@@ -102,9 +102,9 @@ void OutputSync::noteWrite(uint64_t ticket) {
 
 bool OutputSync::noticeApplied(const MicState& state) const {
     return notice_.shown && state.writesDone >= waitTicket_ && state.lastSkippedWrite < waitTicket_ &&
-           state.writeError == MicError::None && state.xiphRnnPendingOutput != notice_.key &&
-           (state.noiseMode() != NoiseMode::XiphRnn || state.xiphRnnRoute == XiphRnnRoute::Active ||
-            state.xiphRnnRoute == XiphRnnRoute::Idle);
+           state.writeError == MicError::None && state.pendingNoiseOutput != notice_.key &&
+           (!checksNoiseRoute(state.noiseMode()) || state.noiseRoute == NoiseRoute::Active ||
+            state.noiseRoute == NoiseRoute::Idle);
 }
 
 void OutputSync::apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged) {
@@ -162,7 +162,7 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
             auto old = config.outputs.find(activeKey_);
             if (old != config.outputs.end()) {
                 OutputProfile live = liveProfile(state, old->second);
-                if (state.xiphRnnPendingOutput == activeKey_) live.setNoiseMode(old->second.noiseMode());
+                if (state.pendingNoiseOutput == activeKey_) live.setNoiseMode(old->second.noiseMode());
                 if (!state.nsApplied) {
                     live.nsVad = old->second.nsVad;
                     live.nsGrace = old->second.nsGrace;
@@ -197,7 +197,7 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
     OutputProfile& profile = ensureProfile(config, key, state.devices, changed);
     if (liveKnown && settled) {
         OutputProfile live = liveProfile(state, profile);
-        if (state.xiphRnnPendingOutput == key) live.setNoiseMode(profile.noiseMode());
+        if (state.pendingNoiseOutput == key) live.setNoiseMode(profile.noiseMode());
         if (!state.nsApplied) {
             live.nsVad = profile.nsVad;
             live.nsGrace = profile.nsGrace;

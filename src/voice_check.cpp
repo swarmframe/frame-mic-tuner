@@ -259,7 +259,6 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     // 自動音量調整なしの方は frame-mic-tuner-denoise.service のプロセスにある（そのプロセスが動いていなければ Valve のまま）
     pending_.gain = !(settings.gainKnown && !settings.gain && settings.echoKnown && settings.echo && settings.ownEchoKnown);
     pending_.noiseMode = settings.noiseMode();
-    pending_.noiseKnown = settings.noiseSelection > 0 || settings.nsKnown;
     pending_.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
     pending_.nsVad = settings.nsParams.vad;
     pending_.nsGrace = settings.nsParams.grace;
@@ -279,6 +278,8 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     recordCount_ = 0;
     recordSkip_ = static_cast<size_t>(kWarmupSec * kVoiceRate);
     recordFailed_ = false;
+    recordNoiseChecked_ = false;
+    recordStartMode_.reset();
     recordProgressAt_ = nowSeconds();
     recordDeadline_ = recordProgressAt_ + kWarmupSec + kVoiceMaxSec + kNoProgressSec;
     levelPeak_ = 0.0f;
@@ -318,11 +319,29 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     return true;
 }
 
+std::optional<NoiseMode> VoiceCheck::recordingNoiseMode() {
+    pw_thread_loop_lock(loop_);
+    const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
+    pw_thread_loop_unlock(loop_);
+    return nodeId == PW_ID_ANY ? std::nullopt : readRecordingNoiseMode(nodeId);
+}
+
 void VoiceCheck::stopRecording() {
     if (recordStream_ == nullptr) return;
+    pw_thread_loop_lock(loop_);
+    const size_t count = recordCount_;
+    pw_thread_loop_unlock(loop_);
+    if (count >= static_cast<size_t>(kMinClipSec * kVoiceRate) && !pending_.externalMic) {
+        const auto endMode = recordingNoiseMode();
+        if (endMode && (!recordNoiseChecked_ || endMode == recordStartMode_)) {
+            pending_.steadyDbKnown = pending_.steadyDbKnown && *endMode == pending_.noiseMode;
+            pending_.noiseMode = *endMode;
+            pending_.noiseKnown = true;
+        }
+    }
     destroyStream(recordStream_);
     auto clip = std::make_shared<VoiceClip>(pending_);
-    clip->samples.assign(recordBuffer_.begin(), recordBuffer_.begin() + static_cast<long>(recordCount_));
+    clip->samples.assign(recordBuffer_.begin(), recordBuffer_.begin() + static_cast<long>(count));
     recordBuffer_.clear();
     recordBuffer_.shrink_to_fit();
     if (clip->seconds() < kMinClipSec) {
@@ -394,6 +413,7 @@ bool VoiceCheck::update() {
     if (loop_ == nullptr) return false;
     bool full = false;
     bool recordFailed = false;
+    bool checkRecordingNoise = false;
     bool playDone = false;
     bool playFailed = false;
     pw_thread_loop_lock(loop_);
@@ -402,6 +422,7 @@ bool VoiceCheck::update() {
         full = recordCount_ == recordBuffer_.size();
         recordFailed = !full && (recordFailed_ || now >= recordDeadline_ ||
                                  now - recordProgressAt_ >= kNoProgressSec);
+        checkRecordingNoise = recordCount_ > 0 && !recordNoiseChecked_ && !pending_.externalMic;
     }
     if (playStream_ != nullptr) {
         playDone = playDrained_;
@@ -410,6 +431,11 @@ bool VoiceCheck::update() {
         playFailed = !playDone && (playFailed_ || stalled || now >= playDeadline_);
     }
     pw_thread_loop_unlock(loop_);
+
+    if (checkRecordingNoise && !full && !recordFailed) {
+        recordNoiseChecked_ = true;
+        recordStartMode_ = recordingNoiseMode();
+    }
 
     bool changed = false;
     if (full || recordFailed) {

@@ -141,9 +141,11 @@ void checkFft(const char* legacy, const char* v2) {
     Audio breathMix(input.size());
     std::mt19937 rng(225);
     std::normal_distribution<float> normal;
+    double phase = 0;
     for (size_t i = 0; i < input.size(); ++i) {
         const double time = static_cast<double>(i) / kRate;
-        for (int h = 1; h <= 4; ++h) tone[i] += static_cast<float>(0.015 / h * std::sin(2 * kPi * time * 181 * h));
+        phase += 2 * kPi * (181 + 7 * std::sin(2 * kPi * 3.1 * time)) / kRate;
+        for (int h = 1; h <= 4; ++h) tone[i] += static_cast<float>(0.015 / h * std::sin(h * phase));
         ambience[i] = 0.002f * normal(rng);
         stepped[i] = time < 3.0 ? ambience[i] : ambience[i] * std::sqrt(10.0f);
         input[i] = tone[i] + ambience[i];
@@ -273,6 +275,21 @@ void checkFftStationaryPeaks(const char* v2) {
         const auto output = process(v2, mix, 513);
         require(level(tone, output, 1.0, 1.3, true) > -5, "FFT-v2 suppressed a new tonal attack");
         require(level(tone, output, 4.5, 5.5, true) < -16, "FFT-v2 retained an isolated stationary peak");
+    }
+
+    for (double frequency : {120.0, 170.0, 240.0}) {
+        auto mix = noise;
+        Audio fan(mix.size());
+        for (std::size_t i = kRate; i < fan.size(); ++i) {
+            const double phase = 2 * kPi * frequency * i / kRate;
+            for (int harmonic = 1; harmonic <= 4; ++harmonic) {
+                fan[i] += static_cast<float>(0.02 / harmonic * std::sin(harmonic * phase));
+            }
+            mix[i] += fan[i];
+        }
+        const auto output = process(v2, mix, 513);
+        require(level(fan, output, 1.0, 1.3, true) > -5, "FFT-v2 suppressed the attack of a harmonic sound");
+        require(level(fan, output, 4.5, 5.5, true) < -15, "FFT-v2 retained stationary fan harmonics");
     }
 
     Audio mix = whiteNoise(9 * kRate, 0.0013f, 403);

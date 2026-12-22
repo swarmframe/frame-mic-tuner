@@ -39,13 +39,13 @@ private:
     void fft(bool inverse) noexcept;
     void resetNoiseEstimator() noexcept;
     void updateGains() noexcept;
-    bool hasRelatedPeak(int bin) const noexcept;
     void trackPitchSample(float sample) noexcept;
     bool hasVoicedPitch() const noexcept;
     bool hasBassPitch() const noexcept;
     void adaptNoiseBands(const Bins& tone) noexcept;
     float noiseFloorAt(int bin) const noexcept;
     void suppressStationarySubBass(Bins& stationary) noexcept;
+    void suppressStationaryHarmonics(Bins& stationary) noexcept;
     void removeMainsHum() noexcept;
     void resetMainsHum() noexcept;
     float updateBandAttacks(const Bands& power, const Bands& weights, Bands& attack) noexcept;
@@ -60,6 +60,7 @@ private:
     int silenceHops_;
     int noiseStepHops_;
     float binHz_;
+    float pitchRate_;
     int localStepHops_;
     int transientSamples_;
     int pitchDecimation_;
@@ -98,6 +99,7 @@ private:
     Bins localFloor_;
     Bins gain_;
     Bins linePersistence_;
+    Bins lineShape_;
     Bands bandLevel_;
     Bands bandBaseline_;
     std::array<int, kMaxBands + 1> noiseBandEdges_;
@@ -113,6 +115,8 @@ private:
     float bassDc_ = 0;
     float subBassLevel_ = 0;
     float subBassPersistence_ = 0;
+    float stationaryPitchHz_ = 0;
+    int stationaryPitchBlocks_ = 0;
     int pitchCount_ = 0;
     int pitchPosition_ = 0;
     int bassPosition_ = 0;

@@ -194,7 +194,7 @@ void outputSelfTests(const Expect& expect) {
         state.noiseSelection = static_cast<int>(NoiseMode::Valve);
         sync.update(state, config, "2026-10-10");
 
-        state.xiphRnnPendingOutput = kBuiltinSpeakerKey;
+        state.pendingNoiseOutput = kBuiltinSpeakerKey;
         state.writesDone = worker.ticket + 1;  // A subsequent mute write succeeded.
         sync.update(state, config, "2026-10-10");
         expect("An unrelated successful write cannot replace a pending XiphRNN profile",
