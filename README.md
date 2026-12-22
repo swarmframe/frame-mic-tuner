@@ -90,13 +90,15 @@ What gets installed:
 
 ### Uninstall
 
+Uninstall performs a full cleanup by default and requires no `--purge` flag. A successful uninstall removes app-owned files and state created during installation, updates, and use, including leftovers from older versions. Reinstalling starts with fresh app settings.
+
 Run `./uninstall.py` from the extracted release or source directory. You can also run `~/.local/bin/frame-mic-tuner-uninstall` after installation, or use `./install.sh --uninstall` with an up-to-date package. All three run the same full removal. Run as the installing user without sudo.
 
-The script stops the panel, filters and updater, removes autostart and installed files, and deletes app configuration, logs and private caches. It restarts PipeWire and WirePlumber and also restarts the PulseAudio compatibility service if it was running. SteamOS's current default input and output preferences stay in place. The four app filter switches are removed, and the original voice filter sensitivity and hold time are restored when they were captured at install. Active games and streams may briefly lose audio.
+The script stops the panel, filters and updater, then removes services, autostart, launchers, installed files, app configuration, runtime files, update logs and private caches. It restarts PipeWire and WirePlumber and also restarts the PulseAudio compatibility service if it was running. SteamOS's current default input and output preferences stay in place. App-owned entries in WirePlumber state are removed, the native microphone policy is restored, and the original voice filter sensitivity and hold time are restored when they were captured at install. Active games and streams may briefly lose audio.
 
 Uninstall restores the previous mute state for microphones changed through the app. A connected microphone can be restored directly. For a disconnected microphone, the script can restore an exact WirePlumber route or source entry that still contains the app's last mute value. If there is no safe match, it prints the device name and finishes without changing its current state. Verification must pass before the installed uninstaller, its recovery record and the files listed in the extracted package manifest are removed.
 
-The application list, icons and update files use `~/.cache/frame-mic-tuner/` by default and are removed together. The shared system journal and any system crash dumps use system retention rules. The older shared `frame-apps` cache, source checkout, user-built or downloaded archives and files the user explicitly exported are kept.
+The application list, icons and update files use `~/.cache/frame-mic-tuner/` by default and are removed together. The shared system journal and any system crash dumps use system retention rules. The older shared `frame-apps` cache, other apps' data, source checkouts, manual builds, downloaded archives and explicitly exported files are kept.
 
 ## Usage
 
