@@ -202,9 +202,11 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
     info.channels = 1;
     info.position[0] = SPA_AUDIO_CHANNEL_MONO;
     const spa_pod* params[1] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info)};
-    const auto flags = static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
+    auto flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS;
+    if (capture) flags |= PW_STREAM_FLAG_INACTIVE;
     const int result =
-        pw_stream_connect(stream, capture ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1);
+        pw_stream_connect(stream, capture ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
+                          static_cast<pw_stream_flags>(flags), params, 1);
     if (result < 0) {
         std::fprintf(stderr, "[声] pw_stream_connect に失敗: %s\n", std::strerror(-result));
         pw_stream_destroy(stream);
@@ -221,7 +223,9 @@ void VoiceCheck::destroyStream(pw_stream*& stream) {
     pw_thread_loop_unlock(loop_);
 }
 
-bool VoiceCheck::startRecording(const MicState& settings) {
+bool VoiceCheck::startRecording(const MicState& settings, const std::function<bool()>& canRecord) {
+    const auto hidden = [&] { return canRecord && !canRecord(); };
+    if (hidden()) return false;
     if (recordStream_ != nullptr) return true;
     stopPlayback();  // スピーカーから出した音を録らないように
     if (!ensureLoop()) {
@@ -259,9 +263,32 @@ bool VoiceCheck::startRecording(const MicState& settings) {
     recordFailed_ = false;
     levelPeak_ = 0.0f;
 
+    // Connect inactive. Recheck visibility around activation with the loop locked
+    // so a cancelled start cannot reach the recording callback.
     pw_thread_loop_lock(loop_);
-    recordStream_ = connectStream("frame-mic-tuner-record", true);
+    bool cancelled = hidden();
+    int activationResult = 0;
+    if (!cancelled) {
+        recordStream_ = connectStream("frame-mic-tuner-record", true);
+        cancelled = hidden();
+        if (recordStream_ != nullptr && !cancelled) {
+            activationResult = pw_stream_set_active(recordStream_, true);
+            cancelled = hidden();
+        }
+        if (recordStream_ != nullptr && (cancelled || activationResult < 0)) {
+            pw_stream_destroy(recordStream_);
+            recordStream_ = nullptr;
+        }
+    }
     pw_thread_loop_unlock(loop_);
+    if (cancelled) {
+        recordBuffer_.clear();
+        shutdown();
+        return false;
+    }
+    if (activationResult < 0) {
+        std::fprintf(stderr, "[声] 録音の有効化に失敗: %s\n", std::strerror(-activationResult));
+    }
     if (recordStream_ == nullptr) {
         error_ = VoiceError::Record;
         return false;

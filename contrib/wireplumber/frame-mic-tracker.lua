@@ -196,8 +196,9 @@ local function apply_node (metadata, node)
         and (extra == nil or extra ())
   end
   put_own_filters (metadata, node)
-  metadata:set (node_id, "filter.smart.disabled", "Spa:String:JSON",
-      enabled and "false" or "true")
+  local disabled = enabled and "false" or "true"
+  metadata:set (node_id, "filter.smart.disabled", "Spa:String:JSON", disabled)
+  return node_id, disabled
 end
 
 -- すべてのフィルターを今の状態に合わせる
@@ -207,18 +208,26 @@ local function apply_all ()
     return
   end
   read_defaults ()
-  local applied = false
+  local expected = not tracker_ready and {} or nil
+  local has_capture_filter = false
   for node in filters_om:iterate () do
-    apply_node (metadata, node)
-    local name = node.properties ["node.name"]
-    if name == "echo_cancel_source" or name == "dsp_source" then
-      applied = true
+    local node_id, disabled = apply_node (metadata, node)
+    if expected then
+      expected [node_id] = disabled
+      local name = node.properties ["node.name"]
+      has_capture_filter = has_capture_filter or name == "echo_cancel_source" or name == "dsp_source"
     end
   end
-  if applied and not tracker_ready then
-    -- 起動確認は、設定の読み込みだけでなく filters メタデータへの書き込みも確認する。
-    Core.update_properties { ["frame-mic.tracker-ready"] = "true" }
-    tracker_ready = true
+  if has_capture_filter then
+    -- PipeWire と同期してから、書いた値をノードごとに読み返す。
+    Core.sync (function (error)
+      if error or tracker_ready then return end
+      for node_id, disabled in pairs (expected) do
+        if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
+      end
+      Core.update_properties { ["frame-mic.tracker-ready"] = "true" }
+      tracker_ready = true
+    end)
   end
 end
 

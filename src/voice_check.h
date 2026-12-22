@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <ctime>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -87,7 +88,7 @@ public:
      * @param settings 録り始めたときの設定と音の出口・マイク（履歴に「AB13X・エコー除去オフ」などと出す）
      * @return 始められたら true
      */
-    bool startRecording(const MicState& settings);
+    bool startRecording(const MicState& settings, const std::function<bool()>& canRecord = {});
 
     /**
      * 録音を止めて、録った音を履歴のいちばん上に入れる（6 件目ならいちばん古いものを消す）。

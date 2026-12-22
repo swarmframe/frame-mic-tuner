@@ -151,12 +151,18 @@ def graph():
     return objects
 
 
-def metadata(objects, name):
+def metadata_entries(objects, name):
     for obj in objects:
         if obj.get("props", {}).get("metadata.name") == name:
-            return {entry["key"]: entry.get("value") for entry in (obj.get("metadata") or [])
-                    if entry.get("subject") == 0}
+            return obj.get("metadata") or []
     return None
+
+
+def metadata(objects, name):
+    entries = metadata_entries(objects, name)
+    if entries is None:
+        return None
+    return {entry["key"]: entry.get("value") for entry in entries if entry.get("subject") == 0}
 
 
 def node_name(value):
@@ -299,10 +305,14 @@ def wp_dropin(config):
     return config / "wireplumber/wireplumber.conf.d/90-frame-mic.conf"
 
 
+def tracker_filter_nodes(objects):
+    return [obj for obj in objects if (props := node_props(obj))
+            and props.get("steamos.mic_filter") in (True, "true")
+            and props.get("filter.smart") in (True, "true")]
+
+
 def tracker_graph_compatible(objects):
-    filters = {props.get("node.name") for obj in objects if (props := node_props(obj))
-               and props.get("steamos.mic_filter") in (True, "true")
-               and props.get("filter.smart") in (True, "true")}
+    filters = {node_props(obj).get("node.name") for obj in tracker_filter_nodes(objects)}
     has_fallback_source = "echo_cancel_fallback_source" in filters
     has_fallback_sink = "echo_cancel_fallback_sink" in filters
     standard_filters = {"eq_source", "echo_cancel_source", "echo_cancel_sink", "ns_source"}
@@ -343,9 +353,10 @@ def configure_tracker(source, paths):
         if not guard.is_file() or guard.read_text(encoding="utf-8") != guard_text:
             atomic_write(guard, guard_text, mode=0o644)
             systemctl("daemon-reload")
-        hooks = systemctl("show", "--property=ExecStartPost,ExecStopPost", WIREPLUMBER).stdout
+        phases = ("ExecStartPre", "ExecStartPost", "ExecStopPost")
+        hooks = systemctl("show", f"--property={','.join(phases)}", WIREPLUMBER).stdout
         if not all(any(line.startswith(f"{phase}=") and "frame-mic-guard" in line
-                       for line in hooks.splitlines()) for phase in ("ExecStartPost", "ExecStopPost")):
+                       for line in hooks.splitlines()) for phase in phases):
             raise UninstallError("WirePlumber did not load the startup guard")
 
         script = paths["data"] / "wireplumber/scripts/frame-mic-tracker.lua"
@@ -368,17 +379,33 @@ def configure_tracker(source, paths):
         log("Restart the headset to apply the guarded microphone configuration.")
 
 
+def tracker_start_ready(objects, pid):
+    settings = metadata(objects, "sm-settings")
+    if (settings is None or not SETTINGS <= settings.keys()
+            or not tracker_ready(objects, pid) or not tracker_graph_compatible(objects)):
+        return False
+
+    defaults = default_metadata(objects)
+    audio_nodes = {props.get("node.name") for obj in objects if (props := node_props(obj))
+                   and (props.get("media.class") or "").startswith("Audio/")
+                   and props.get("node.name")}
+    if any(node_name(defaults.get(key)) not in audio_nodes for key in ("default.audio.source", "default.audio.sink")):
+        return False
+
+    # The Lua marker confirms the expected values. Verify that pw-dump can see
+    # the boolean entries for the current node IDs, including newly added nodes.
+    observed = {entry.get("subject") for entry in metadata_entries(objects, "filters")
+                if entry.get("key") == "filter.smart.disabled"
+                and (isinstance(entry.get("value"), bool) or entry.get("value") in ("true", "false"))}
+    return all(obj.get("id") in observed for obj in tracker_filter_nodes(objects))
+
+
 def check_tracker_start(fragment):
     if not present(fragment):
         return
     pid = os.environ.get("MAINPID")
-
-    def ready(objects):
-        settings = metadata(objects, "sm-settings")
-        return (settings is not None and SETTINGS <= settings.keys()
-                and tracker_ready(objects, pid) and tracker_graph_compatible(objects))
-
-    wait_for_graph(ready, "the Frame Mic Tuner tracker at WirePlumber startup", timeout=8)
+    wait_for_graph(lambda objects: tracker_start_ready(objects, pid),
+                   "the Frame Mic Tuner tracker at WirePlumber startup", timeout=8)
 
 
 def unit_status(unit):
@@ -659,7 +686,7 @@ def collected_paths(home, roots):
                 files.update(directory.glob(f"*.requires/{unit}"))
                 files.add(directory / unit)
                 trees.add(directory / (unit + ".d"))
-        trees.update({config / APP, data / APP, cache / APP})
+        trees.update({config / APP, data / APP, cache / APP, runtime / f"{APP}-wireplumber"})
         filter_configs.add(data / APP / "frame-mic-denoise.conf")
         update_scripts.update({data / APP / "frame-update.sh", cache / APP / "update/frame-update.sh"})
     return files, trees, filter_configs, update_scripts

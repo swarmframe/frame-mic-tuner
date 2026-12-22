@@ -1,4 +1,8 @@
 import json
+import os
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,7 +18,7 @@ class UninstallTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name).resolve()
-        self.paths = removal.locations({}, self.home)
+        self.paths = removal.locations({"XDG_RUNTIME_DIR": str(self.home / "run")}, self.home)
         self.state_path = self.home / ".local/state/frame-mic-tuner/restore.json"
         self.script = self.home / "uninstall.py"
         self.installed = self.home / ".local/bin/frame-mic-tuner-uninstall"
@@ -46,8 +50,9 @@ class UninstallTests(unittest.TestCase):
         collect = removal.collected_paths
 
         def isolated_paths(home, roots):
-            files, *other = collect(home, roots)
-            return {path for path in files if self.home in path.parents}, *other
+            files, trees, *other = collect(home, roots)
+            return ({path for path in files if self.home in path.parents},
+                    {path for path in trees if self.home in path.parents}, *other)
 
         mock = patch.object(removal, "collected_paths", isolated_paths)
         mock.start()
@@ -69,6 +74,7 @@ class UninstallTests(unittest.TestCase):
     def test_legacy_cleanup_preserves_unrelated_audio_and_shared_cache(self):
         guard = self.write(self.paths["config"] / removal.TRACKER_GUARD, "application startup guard\n")
         unrelated_guard = self.write(guard.with_name("50-other-settings.conf"), "unrelated settings\n")
+        marker = self.write(self.paths["runtime"] / f"{removal.APP}-wireplumber" / "last-start", "")
         settings = self.write(self.paths["wp_state"] / "sm-settings",
                               "[sm-settings]\nframe-mic.echo-cancel=true\nbluetooth.autoswitch=true\n")
         streams = self.write(self.paths["wp_state"] / "stream-props",
@@ -81,6 +87,7 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(streams.read_text(), "[stream-props]\nAudio/Sink:application.name:game={}\n")
         self.assertTrue(self.shared.is_file())
         self.assertFalse(guard.exists())
+        self.assertFalse(marker.parent.exists())
         self.assertTrue(unrelated_guard.is_file())
         for path in (self.script, self.installed, self.binary, self.config, self.dropin, self.denoise, self.cache,
                      self.catalog, self.icon, self.state_path):
@@ -110,14 +117,85 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(removal.tracker_graph_compatible(legacy[1:]))
         self.assertFalse(removal.tracker_graph_compatible(legacy[:-1]))
 
-    def test_override_is_enabled_only_after_both_startup_guard_hooks_are_loaded(self):
+    def test_tracker_start_requires_observed_filter_values_and_live_defaults(self):
+        def node(node_id, name, media_class, **props):
+            return {"id": node_id, "info": {"props": {"node.name": name, "media.class": media_class, **props}}}
+
+        def metadata(name, **values):
+            return {"props": {"metadata.name": name},
+                    "metadata": [{"subject": 0, "key": key, "value": value} for key, value in values.items()]}
+
+        mic = node(10, removal.FRAME_MIC, "Audio/Source")
+        speaker = node(11, "speaker", "Audio/Sink")
+        filtered = [node(12, "dsp_source", "Audio/Source",
+                         **{"steamos.mic_filter": True, "filter.smart": True})]
+        defaults = metadata("default", **{"default.audio.source": {"name": removal.FRAME_MIC},
+                                          "default.audio.sink": {"name": "speaker"}})
+        filters = metadata("filters")
+        settings = metadata("sm-settings", **dict.fromkeys(removal.SETTINGS, True))
+        client = {"type": "PipeWire:Interface:Client",
+                  "info": {"props": {removal.TRACKER_READY: True, "application.process.id": 123}}}
+        graph = [mic, speaker, *filtered, defaults, filters, settings, client]
+
+        self.assertFalse(removal.tracker_start_ready(graph, "123"))
+        observed = {"subject": 12, "key": "filter.smart.disabled", "value": True}
+        filters["metadata"] = [{**observed, "subject": 999}]
+        self.assertFalse(removal.tracker_start_ready(graph, "123"))
+        filters["metadata"] = [{**observed, "value": "unexpected"}]
+        self.assertFalse(removal.tracker_start_ready(graph, "123"))
+        filters["metadata"] = [observed]
+        self.assertFalse(removal.tracker_start_ready(graph, "999"))
+        self.assertFalse(removal.tracker_start_ready([obj for obj in graph if obj is not speaker], "123"))
+        self.assertTrue(removal.tracker_start_ready(graph, "123"))
+
+    def test_runtime_crash_keeps_override_but_failed_startup_restores_native_tracker(self):
+        guard = Path(removal.__file__).parent / "contrib/wireplumber" / Path(removal.TRACKER_GUARD).name
+        runtime = self.home / "wireplumber-runtime"
+        runtime.mkdir()
+        helper = self.write(self.home / "startup-check.py", "import os\nraise SystemExit(int(os.environ['CHECK_RESULT']))\n")
+        commands = {key: shlex.split(value.split(":", 1)[1]) for line in guard.read_text().splitlines()
+                    if line.startswith("Exec") for key, value in (line.split("=", 1),)}
+        tools = {f"/usr/bin/{name}": shutil.which(name) for name in ("bash", "rm", "touch", "grep")}
+        tools["/usr/bin/python3"] = sys.executable
+
+        def hook(phase, invocation, service_result="success", check_result=0):
+            argv = [item.replace("@FRAGMENT@", str(self.dropin))
+                    .replace("%t/frame-mic-tuner-wireplumber", str(runtime))
+                    .replace("%h/.local/bin/frame-mic-tuner-uninstall", str(helper))
+                    for item in commands[phase]]
+            argv[0] = tools[argv[0]]
+            for original, local in tools.items():
+                argv[2] = argv[2].replace(original, shlex.quote(local))
+            env = {**os.environ, "INVOCATION_ID": invocation, "SERVICE_RESULT": service_result,
+                   "CHECK_RESULT": str(check_result)}
+            return subprocess.run(argv, env=env, capture_output=True, text=True).returncode
+
+        self.assertEqual(hook("ExecStartPre", "first"), 0)
+        self.assertEqual(hook("ExecStartPost", "first"), 0)
+        self.assertEqual(hook("ExecStopPost", "first", "oom-kill"), 0)
+        self.assertTrue(self.dropin.exists())
+
+        self.assertEqual(hook("ExecStartPre", "second"), 0)
+        self.assertEqual(hook("ExecStartPost", "second", check_result=1), 1)
+        self.assertEqual(hook("ExecStopPost", "older", "signal"), 0)
+        self.assertTrue(self.dropin.exists())
+        self.assertEqual(hook("ExecStopPost", "second", "exit-code"), 0)
+        self.assertFalse(self.dropin.exists())
+
+        self.write(self.dropin, "another application's policy\n")
+        self.assertEqual(hook("ExecStartPre", "third"), 0)
+        self.assertEqual(hook("ExecStartPost", "third", check_result=1), 0)
+        self.assertFalse((runtime / "third").exists())
+
+    def test_override_is_enabled_only_after_all_startup_guard_hooks_are_loaded(self):
         source = Path(removal.__file__).parent / "contrib/wireplumber"
         native_tracker = self.write(self.home / "valve.lua", "Valve tracker\n")
-        guard_hooks = ("ExecStartPost={ argv[]=frame-mic-guard }\n"
-                       "ExecStopPost={ argv[]=frame-mic-guard }\n")
+        post_hooks = ("ExecStartPost={ argv[]=frame-mic-guard }\n"
+                      "ExecStopPost={ argv[]=frame-mic-guard }\n")
+        guard_hooks = "ExecStartPre={ argv[]=frame-mic-guard }\n" + post_hooks
 
         with patch.object(removal, "VALVE_TRACKER", native_tracker):
-            with patch.object(removal, "systemctl", return_value=SimpleNamespace(stdout="ExecStartPost={}\n")):
+            with patch.object(removal, "systemctl", return_value=SimpleNamespace(stdout=post_hooks)):
                 removal.configure_tracker(source, self.paths)
             self.assertFalse(self.dropin.exists())
 

@@ -2551,6 +2551,7 @@ int runOverlay(const Options& options) {
                      endpoint->name.c_str(), endpoint->nodeName.c_str(), endpoint->nodeId);
         worker.request(MicCommand::setDefault(output, *endpoint));
     };
+    const auto panelIsVisible = [&] { return vr.panelVisible(); };
     /**
      * パネルのボタンの操作を実行する（押したとき・一覧の中は離したとき）。
      * @param hit 押されたボタン
@@ -2643,7 +2644,7 @@ int runOverlay(const Options& options) {
                     voice.stopRecording();
                 } else if (vr.panelVisible()) {
                     std::fprintf(stderr, "[操作] 録音\n");
-                    voice.startRecording(state);
+                    voice.startRecording(state, panelIsVisible);
                 }
                 break;
             case PanelAction::Play: {
@@ -2730,6 +2731,14 @@ int runOverlay(const Options& options) {
         vr.logOverlayState("作り直した後");
         dirty = true;
     };
+    const auto closePanel = [&] {
+        if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
+        voice.shutdown();
+        finishAnyDrag();
+        panel.pointerLeave();
+        panel.resetView();
+        dirty = true;
+    };
     while (!gStopRequested && !userQuit) {
         if (gShowRequested) {
             gShowRequested = 0;
@@ -2753,16 +2762,9 @@ int runOverlay(const Options& options) {
             break;
         }
 
-        const bool visible = events.isPanelVisible(vr.panelVisible());
+        bool visible = events.isPanelVisible(vr.panelVisible());
         // 同じ回で開き直した場合も、閉じた時点で録音・再生とポインター操作を終わらせる。
-        if (events.panelWasHidden || (!visible && wasVisible)) {
-            if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
-            voice.shutdown();
-            finishAnyDrag();
-            panel.pointerLeave();
-            panel.resetView();
-            dirty = true;
-        }
+        if (events.panelWasHidden || (!visible && wasVisible)) closePanel();
 
         // 新しい版の確認・更新の状態を進める（見えていない間も。GitHub に行くのはスクリプトのキャッシュが切れたときだけ）
         updater.tick(config.updateCheck);
@@ -2791,7 +2793,7 @@ int runOverlay(const Options& options) {
         if (visible && panel.view() == PanelView::Apps) apps.refreshIfStale(5);
         if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden) && vr.panelVisible()) {
             std::fprintf(stderr, "[声] 確認用: パネルが開いたので録音を始めます\n");
-            voice.startRecording(state);
+            voice.startRecording(state, panelIsVisible);
         }
         dirty |= voice.update();
 
@@ -2852,11 +2854,17 @@ int runOverlay(const Options& options) {
             lastVoiceFrame = nowSeconds();
             drawnUpdateRevision = updater.revision();
             panel.render(config, makeModel());
-            vr.submitPanel(panel.toRgba().data());
-            dirty = false;
-            if (firstSubmit) {
-                firstSubmit = false;
-                vr.logOverlayState("初めてパネルを描いた後");
+            if (vr.panelVisible()) {
+                vr.submitPanel(panel.toRgba().data());
+                dirty = false;
+                if (firstSubmit) {
+                    firstSubmit = false;
+                    vr.logOverlayState("初めてパネルを描いた後");
+                }
+            } else {
+                closePanel();
+                visible = false;
+                worker.setActive(false);
             }
         }
         wasVisible = visible;
