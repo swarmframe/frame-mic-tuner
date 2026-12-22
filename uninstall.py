@@ -25,6 +25,11 @@ FILTER = f"{APP}-denoise.service"
 UPDATE = f"{APP}-update.service"
 UNITS = (PANEL, FILTER, UPDATE)
 WIREPLUMBER = "wireplumber.service"
+TRACKER_GUARD = f"systemd/user/{WIREPLUMBER}.d/90-frame-mic-guard.conf"
+TRACKER_FEATURE = "custom.frame-mic-tracker"
+TRACKER_READY = "frame-mic.tracker-ready"
+FRAME_MIC = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source"
+VALVE_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
 PIPEWIRE = "pipewire.service"
 PIPEWIRE_PULSE = "pipewire-pulse.service"
 SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
@@ -215,7 +220,7 @@ def prepare_install(path, paths, source):
     if state is None:
         dropin = wp_dropin(paths["config"])
         legacy = present(dropin)
-        if legacy and "custom.frame-mic-tracker" not in dropin.read_text(encoding="utf-8"):
+        if legacy and TRACKER_FEATURE not in dropin.read_text(encoding="utf-8"):
             raise UninstallError(f"Existing WirePlumber fragment belongs to another configuration: {dropin}")
         # Upgrading an old release must never claim the already modified settings are original.
         objects = None if legacy else wait_for_graph(lambda graph: metadata(graph, "default") is not None,
@@ -292,6 +297,88 @@ def change_mute(path, muted):
 
 def wp_dropin(config):
     return config / "wireplumber/wireplumber.conf.d/90-frame-mic.conf"
+
+
+def tracker_graph_compatible(objects):
+    filters = {props.get("node.name") for obj in objects if (props := node_props(obj))
+               and props.get("steamos.mic_filter") in (True, "true")
+               and props.get("filter.smart") in (True, "true")}
+    has_fallback_source = "echo_cancel_fallback_source" in filters
+    has_fallback_sink = "echo_cancel_fallback_sink" in filters
+    standard_filters = {"eq_source", "echo_cancel_source", "echo_cancel_sink", "ns_source"}
+    legacy_dsp = not has_fallback_source and "dsp_source" in filters
+    return (metadata(objects, "filters") is not None
+            and metadata(objects, "default") is not None
+            and microphone(objects, FRAME_MIC) is not None
+            and has_fallback_source == has_fallback_sink
+            and (standard_filters <= filters or legacy_dsp))
+
+
+def tracker_ready(objects, pid=None):
+    for obj in objects:
+        if obj.get("type") != "PipeWire:Interface:Client":
+            continue
+        props = node_props(obj)
+        owner = str(props.get("application.process.id"))
+        if props.get(TRACKER_READY) in (True, "true") and (pid is None or owner == pid):
+            return True
+    return False
+
+
+def configure_tracker(source, paths):
+    fragment = wp_dropin(paths["config"])
+    guard = paths["config"] / TRACKER_GUARD
+    previous = fragment.read_text(encoding="utf-8") if present(fragment) else None
+    if previous is not None and TRACKER_FEATURE not in previous:
+        raise UninstallError(f"Existing WirePlumber fragment belongs to another configuration: {fragment}")
+
+    try:
+        if not VALVE_TRACKER.is_file():
+            raise UninstallError("Valve's microphone tracker was not found")
+        wait_for_graph(tracker_graph_compatible, "the Steam Frame microphone filter layout", timeout=5)
+        # Replace only the app-owned fragment. Escape the absolute path for systemd, including specifiers.
+        escaped = json.dumps(str(fragment), ensure_ascii=False)[1:-1].replace("%", "%%")
+        guard_text = (source / guard.name).read_text(encoding="utf-8").replace("@FRAGMENT@", escaped)
+        guard.parent.mkdir(parents=True, exist_ok=True)
+        if not guard.is_file() or guard.read_text(encoding="utf-8") != guard_text:
+            atomic_write(guard, guard_text, mode=0o644)
+            systemctl("daemon-reload")
+        hooks = systemctl("show", "--property=ExecStartPost,ExecStopPost", WIREPLUMBER).stdout
+        if not all(any(line.startswith(f"{phase}=") and "frame-mic-guard" in line
+                       for line in hooks.splitlines()) for phase in ("ExecStartPost", "ExecStopPost")):
+            raise UninstallError("WirePlumber did not load the startup guard")
+
+        script = paths["data"] / "wireplumber/scripts/frame-mic-tracker.lua"
+        script_text = (source / script.name).read_text(encoding="utf-8")
+        policy = (source / fragment.name).read_text(encoding="utf-8").replace(
+            '"@SCRIPT_PATH@"', json.dumps(str(script), ensure_ascii=False))
+    except (UninstallError, OSError, ValueError) as error:
+        remove(fragment)
+        log(f"Using the SteamOS microphone tracker at the next start: {error}")
+        return
+
+    script_changed = not script.is_file() or script.read_text(encoding="utf-8") != script_text
+    if script_changed:
+        script.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(script, script_text, mode=0o644)
+    if policy != previous:
+        fragment.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(fragment, policy, mode=0o644)
+    if script_changed or policy != previous:
+        log("Restart the headset to apply the guarded microphone configuration.")
+
+
+def check_tracker_start(fragment):
+    if not present(fragment):
+        return
+    pid = os.environ.get("MAINPID")
+
+    def ready(objects):
+        settings = metadata(objects, "sm-settings")
+        return (settings is not None and SETTINGS <= settings.keys()
+                and tracker_ready(objects, pid) and tracker_graph_compatible(objects))
+
+    wait_for_graph(ready, "the Frame Mic Tuner tracker at WirePlumber startup", timeout=8)
 
 
 def unit_status(unit):
@@ -554,11 +641,16 @@ def collected_paths(home, roots):
         units = config / "systemd/user"
         tracker = data / "wireplumber/scripts/frame-mic-tracker.lua"
         fragment = wp_dropin(config)
-        files.update({desktop, desktop.with_suffix(".desktop.tmp"), wp_dropin(config),
+        guard = config / TRACKER_GUARD
+        files.update({desktop, desktop.with_suffix(".desktop.tmp"), fragment, guard,
                       tracker, tracker.with_name(tracker.name + f".{APP}.tmp"),
                       fragment.with_name(fragment.name + f".{APP}.tmp"),
+                      tracker.with_name(f".{tracker.name}.{APP}.tmp"),
+                      fragment.with_name(f".{fragment.name}.{APP}.tmp"),
+                      guard.with_name(f".{guard.name}.{APP}.tmp"),
                       units / PANEL, units / FILTER, runtime / f"{APP}.lock",
-                      units / f"steamvr.service.wants/{PANEL}", units / f"pipewire.service.wants/{FILTER}"})
+                      units / f"steamvr.service.wants/{PANEL}", units / f"pipewire.service.wants/{FILTER}",
+                      units / f"{WIREPLUMBER}.wants/{FILTER}"})
         for size in (48, 128, 256):
             files.add(data / f"icons/hicolor/{size}x{size}/apps/{APP}.png")
         for directory in (units, runtime / "systemd/user"):
@@ -686,11 +778,18 @@ def uninstall(home, state_path, current, script):
             state["uninstalling"] = True
             write_state(state_path, state)
 
+        guard_removed = False
         for dirs in roots:
             dropin = wp_dropin(dirs["config"])
-            if present(dropin) and "custom.frame-mic-tracker" not in dropin.read_text(encoding="utf-8"):
+            if present(dropin) and TRACKER_FEATURE not in dropin.read_text(encoding="utf-8"):
                 raise UninstallError(f"WirePlumber fragment appears to belong to another application: {dropin}")
             remove(dropin)
+            guard = dirs["config"] / TRACKER_GUARD
+            if present(guard):
+                remove(guard)
+                guard_removed = True
+        if guard_removed:
+            systemctl("daemon-reload")
 
         # Withdraw the launcher once the app is stopped so Steam cannot restart it during audio recovery.
         remove(home / ".local/bin" / APP)
@@ -758,6 +857,9 @@ def main():
     modes.add_argument("--install", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--set-mute", choices=("0", "1"), help=argparse.SUPPRESS)
     modes.add_argument("--record-config", type=Path, help=argparse.SUPPRESS)
+    modes.add_argument("--configure-tracker", type=Path, help=argparse.SUPPRESS)
+    modes.add_argument("--tracker-started", type=Path, help=argparse.SUPPRESS)
+    modes.add_argument("--tracker-active", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("install_args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if sys.platform != "linux" or os.getuid() == 0:
@@ -765,6 +867,22 @@ def main():
     home = Path.home().resolve()
     current = locations(os.environ, home)
     state_path = home / ".local/state" / APP / "restore.json"
+
+    if args.configure_tracker:
+        configure_tracker(args.configure_tracker, current)
+        return 0
+    if args.tracker_started:
+        try:
+            check_tracker_start(args.tracker_started)
+            return 0
+        except (UninstallError, ValueError) as error:
+            log(f"Tracker startup check failed: {error}")
+            return 1
+    if args.tracker_active:
+        try:
+            return 0 if tracker_ready(graph()) else 1
+        except (UninstallError, ValueError):
+            return 1
 
     if args.install:
         with operation_lock(home):

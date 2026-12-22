@@ -33,11 +33,13 @@ alsa_input.platform-sound.HiFi__Mic__source（2ch、デジタルマイク 2 個�
 |---|---|
 | `frame-mic-tracker.lua` | `~/.local/share/wireplumber/scripts/frame-mic-tracker.lua` |
 | `90-frame-mic.conf` | `~/.config/wireplumber/wireplumber.conf.d/90-frame-mic.conf`（`@SCRIPT_PATH@` を上のスクリプトの絶対パスに置き換える） |
+| `90-frame-mic-guard.conf` | `~/.config/systemd/user/wireplumber.service.d/90-frame-mic-guard.conf`（起動確認と自動復旧） |
 | `contrib/denoise/frame-mic-denoise.conf` | `~/.local/share/frame-mic-tuner/frame-mic-denoise.conf`（`@PLUGIN_PATH@` をプラグインの絶対パスに置き換える。別の PipeWire のプロセスの設定） |
-| `contrib/denoise/frame-mic-tuner-denoise.service` | `~/.config/systemd/user/frame-mic-tuner-denoise.service`（`pipewire -c` で上の設定を動かす。`WantedBy=pipewire.service`・`BindsTo=pipewire.service`。install.sh が enable して起動する） |
+| `contrib/denoise/frame-mic-tuner-denoise.service` | `~/.config/systemd/user/frame-mic-tuner-denoise.service`（`pipewire -c` で上の設定を動かす。PipeWire と WirePlumber の起動後、tracker の起動が確認できたときに動く） |
 | （ビルドしたもの）`frame-mic-denoise.so` | `~/.local/lib/frame-mic-tuner/frame-mic-denoise.so`（LADSPA プラグイン。リリースの tar.gz にも入る） |
 
 - `90-frame-mic.conf`: Valve の tracker（`steamos.microphone-tracker`）を `disabled` にして、自作の `frame-mic-tracker.lua` を読み込む。設定 `frame-mic.echo-cancel`（既定 true）・`frame-mic.noise-suppression`（既定 false）・`frame-mic.steady-noise`（既定 false。0.4.0 から）・`frame-mic.auto-gain`（既定 true。下の「エコー除去の自動音量調整」）を定義する
+- インストール時に内蔵マイクと Valve のフィルターの構成を確認してから、上書きを有効にする。WirePlumber の起動時に tracker の設定と動作を確認できなければ、上書きを外して SteamOS の tracker で起動し直す
 - `frame-mic.steady-noise`: `frame_mic_denoise_source` を、`frame-mic.noise-suppression` と同じ決まり（録音のストリームがいて、既定のマイクが内蔵のとき）で入れる。入れたあと再起動するまでは、WirePlumber は前の `90-frame-mic.conf` のままなので、`wpctl settings frame-mic.steady-noise` は「not found」。アプリはこのときだけは「切り替えの仕組みが入っていない」の失敗にせず、「一定の雑音を消す」を灰色にして「Frame を再起動すると使えます」と出す
 - 並び（一定の雑音を消すを、アプリ寄りの最後に置く）: WirePlumber は smart filter を `/usr/share/wireplumber/scripts/lib/filter-utils.lua` の `insertFilterSorted` で並べる。リストの先頭がアプリ寄りで、新しく来たフィルターは、すでにあるフィルターの `filter.smart.after` に自分の名前が書いてあるときだけ、そのフィルターより前（アプリ寄り）に入る。そうでなければマイク寄りに入る。新しいフィルター自身の `filter.smart.before` / `after` では動かせない（Valve の EQ とノイズ除去の前後も、もともと読み込みの順番しだい）。そこで tracker は、Valve のマイク側のフィルター（`Audio/Source` の `eq_source`・`echo_cancel_source`・`ns_source` など）の `filter.smart.after` に、`filters` メタデータで `frame-mic-tuner-denoise`（`filter.smart.name`）を足す。`eq_source` にはさらに自動音量調整なしのエコー除去の `frame-mic-tuner-ec-source` も足して、EQ よりアプリ寄りに入れる（`put_own_filters`。値が同じなら書かない。書くたびに WirePlumber がつなぎ直すため）。Valve の設定ファイルには触らない
 - 一定の雑音を消すのノードにも `steamos.mic_filter = true` を付けてある。Valve のフィルターと同じく、アプリ（Steam のマイクの一覧など）からは見えず、tracker が受け持つ
@@ -284,7 +286,7 @@ Valve のエコー除去（`libpipewire-module-echo-cancel` の `aec-webrtc`）�
 - 並び: 上の「切り替えの仕組み」のとおり、`eq_source` の `filter.smart.after` に `frame-mic-tuner-ec-source` を足して、EQ のアプリ寄りに入れる。自分の `filter.smart.after = [ filter-chain-ns frame-mic-tuner-denoise ]` で、ノイズ除去・一定の雑音を消すよりマイク寄りに来る（Valve の並びと同じ: マイク → EQ → エコー除去 → ノイズ除去 → 一定の雑音を消す）
 - アプリ: パネルの「細かく調整」のエコー除去の右に「自動音量」のオン・オフ。エコー除去の中のものなので、エコー除去がオフの間は灰色で、覚えている値にかかわらずオフと出す（自動音量調整もかかっていないため。エコー除去をオンに戻すと覚えている値に戻る）。出口ごとに覚え（`auto_gain`、無ければ true）、プリセットはどちらもオン（SteamOS と同じ）。「かんたん」のスピーカーのプリセットは、自動音量調整がオンのときだけ一致する（イヤホンはエコー除去がオフなので見ない）。まとめて書くとき（`ApplySettings`）は、要らない方のエコー除去が一瞬でも入らないように、自動音量調整をエコー除去より先に書く
 - 入れたあと再起動するまでは、`frame-mic.auto-gain` が無い（「not found」）。パネルは「自動音量」を灰色にして、一番下の行に「自動音量の切り替えは Frame を再起動すると使えます」と出す。オフなのにノードが無い（サービスが止まっている、またはエコー除去のモジュールだけ nofail で読み込めなかった）ときは、赤で「自動音量オフのエコー除去が動いていません（frame-mic-tuner-denoise.service）」。ノードがあるかは `pw-dump frame_mic_ec_source` で見る（一定の雑音を消すのノードでは代わりにならない。自動音量オフ・エコー除去オンのときだけ読む）。0.4.0 から更新して再起動する前に「声以外を消す」「オフ」を選ぶと、0.4.0 でオンにしたまま残っている `frame-mic.steady-noise` もオフに書く（再起動のあとにノイズ除去が 2 つ入らないように。`steadyLeftOn`）
-- install.sh は、走っている WirePlumber が `frame-mic.auto-gain` を知っている（この版の tracker が動いている）ときだけサービスを起動する。前の tracker は `frame_mic_ec_*` を知らないので、再起動前に動かすと何が起きるか決まらないため（0.4.0 の門は `frame-mic.steady-noise` だったので、0.4.0 から上げた人は、再起動するまで一定の雑音を消すも使えない）。再起動のあとは `pipewire.service` といっしょに起動する
+- install.sh は、走っている WirePlumber がこの版の tracker の起動を知らせたときにサービスを起動する。初回インストールや旧版からの更新直後は、再起動時に tracker の起動を確認してからフィルターを動かす
 - 測った値（2026-11-28、SteamOS 20261118、被って、数を 1〜10 声に出して数えるのを 1 回ずつ。話す大きさはそろえた）: マイクの生の音（`alsa_input...HiFi__Mic__source` の FL。上の「段ごとの音」のとおり `pw-link` で直につなぐ）と、アプリに届く音（既定のマイクを `pw-record`）の差。声の帯域（150 Hz〜4 kHz）で、Valve のエコー除去（自動音量調整あり）が −2.6〜−2.9 dB、自動音量調整なしが −8.9〜−9.1 dB、エコー除去オフ（ドングルと同じつながり）が −8.5〜−9.0 dB。自動音量調整が約 6 dB 上げていて、なしの方はエコー除去オフと 0.6 dB 以内でそろう。150 Hz より下だけは、なしの方がエコー除去オフより 4.5 dB 低い（WebRTC のハイパスフィルターと思われる）。どれも割れは無し（ピークは −18 / −25 / −22 dBFS）。話し始めの 1 秒とその後で、差はほぼ変わらない（−3.4 / −2.9 dB）。自動音量調整は話す大きさで上げる量が変わるので、0.3.4 のときの +15〜20 dB（話す大きさをそろえていない）とは比べられない
 
 ## 声のチェック

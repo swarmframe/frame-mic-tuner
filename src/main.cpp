@@ -1411,6 +1411,24 @@ int runSelfTest() {
            judgeOverlay(true, 0x9999, 0) == OverlayHealth::Missing);
     expect("オーバーレイ: 見つからず、ハンドルも無い → 消えている", judgeOverlay(false, 0, 0) == OverlayHealth::Missing);
 
+    VrEvents inputs;
+    inputs.addPointer({PointerInput::Type::Down});
+    inputs.setPanelVisible(false);
+    inputs.addPointer({PointerInput::Type::Down});
+    expect("オーバーレイ: 非表示になった回のクリックを捨てる",
+           inputs.panelWasHidden && inputs.pointer.empty() && !inputs.isPanelVisible(true));
+    inputs.setPanelVisible(true);
+    inputs.addPointer({PointerInput::Type::Down, 1.0, 2.0});
+    expect("オーバーレイ: 同じ回で開き直しても、閉じたことを通知して新しいクリックだけを残す",
+           inputs.panelWasHidden && inputs.isPanelVisible(true) && inputs.pointer.size() == 1 &&
+               inputs.pointer.front().x == 1.0);
+    inputs.setPanelVisible(true);
+    expect("オーバーレイ: 表示の通知が重なっても、新しいクリックを残す", inputs.pointer.size() == 1);
+    expect("オーバーレイ: 表示イベントがあっても実際に見えていなければ入力を処理しない",
+           !inputs.isPanelVisible(false));
+    expect("オーバーレイ: 表示イベントがなければ実際の表示状態を使う",
+           VrEvents{}.isPanelVisible(true) && !VrEvents{}.isPanelVisible(false));
+
     // wpctl settings の出力
     bool value = false;
     expect("wpctl: 「Value: true (Saved: true)」→ true",
@@ -2623,7 +2641,7 @@ int runOverlay(const Options& options) {
                 if (voice.recording()) {
                     std::fprintf(stderr, "[操作] 録音を止める\n");
                     voice.stopRecording();
-                } else {
+                } else if (vr.panelVisible()) {
                     std::fprintf(stderr, "[操作] 録音\n");
                     voice.startRecording(state);
                 }
@@ -2634,7 +2652,7 @@ int runOverlay(const Options& options) {
                 if (voice.playingId() == id) {
                     std::fprintf(stderr, "[操作] 再生を止める\n");
                     voice.stopPlayback();
-                } else {
+                } else if (vr.panelVisible()) {
                     std::fprintf(stderr, "[操作] %d 件目を再生\n", hit.index + 1);
                     voice.play(id);
                 }
@@ -2735,6 +2753,17 @@ int runOverlay(const Options& options) {
             break;
         }
 
+        const bool visible = events.isPanelVisible(vr.panelVisible());
+        // 同じ回で開き直した場合も、閉じた時点で録音・再生とポインター操作を終わらせる。
+        if (events.panelWasHidden || (!visible && wasVisible)) {
+            if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
+            voice.shutdown();
+            finishAnyDrag();
+            panel.pointerLeave();
+            panel.resetView();
+            dirty = true;
+        }
+
         // 新しい版の確認・更新の状態を進める（見えていない間も。GitHub に行くのはスクリプトのキャッシュが切れたときだけ）
         updater.tick(config.updateCheck);
         if (updater.revision() != drawnUpdateRevision) dirty = true;
@@ -2757,26 +2786,17 @@ int runOverlay(const Options& options) {
         }
 
         // パネルが見えている間だけ、ワーカーが 1 秒ごとに読み直す（見えていない間は既定の出力・入力を 2 秒おきに見るだけ）
-        const bool visible = vr.panelVisible();
         worker.setActive(visible);
         // アプリと更新の画面を見ている間は、ほかのアプリが入っているか・動いているかを 5 秒おきに見直す
         if (visible && panel.view() == PanelView::Apps) apps.refreshIfStale(5);
-        // パネルが閉じたら、録音はすぐ止める（見えないところで録らない）。再生も止めて、PipeWire のストリームを片付ける
-        if (!visible && wasVisible) {
-            if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
-            voice.shutdown();
-            // バーをドラッグしたまま閉じたときも、最後の値を送って保存する
-            finishAnyDrag();
-            // 次に開いたときは、マイクの設定の画面・今の出口の表示から（重ねた画面も閉じる）
-            panel.resetView();
-        }
-        if (options.debugRecordOnOpen && visible && !wasVisible) {
+        if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden) && vr.panelVisible()) {
             std::fprintf(stderr, "[声] 確認用: パネルが開いたので録音を始めます\n");
             voice.startRecording(state);
         }
         dirty |= voice.update();
 
         for (const PointerInput& input : events.pointer) {
+            if (!visible || userQuit) break;
             switch (input.type) {
                 case PointerInput::Type::Move: dirty |= panel.pointerMove(input.x, input.y); break;
                 case PointerInput::Type::Down: {

@@ -38,7 +38,7 @@ class UninstallTests(unittest.TestCase):
                 ("disable_unit", lambda unit: self.system_calls.append(("disable", unit))),
                 ("stop_processes", lambda *_: None), ("app_processes", lambda *_: iter(())),
                 ("verify_units", lambda: self.system_calls.append(("verify",))),
-                ("refresh_desktop", lambda *_: None), ("wait_for_graph", lambda *_: []),
+                ("refresh_desktop", lambda *_: None), ("wait_for_graph", lambda *_, **__: []),
                 ("log", lambda *_: None)):
             mock = patch.object(removal, name, fake)
             mock.start()
@@ -67,6 +67,8 @@ class UninstallTests(unittest.TestCase):
         removal.uninstall(self.home, self.state_path, self.paths, self.script)
 
     def test_legacy_cleanup_preserves_unrelated_audio_and_shared_cache(self):
+        guard = self.write(self.paths["config"] / removal.TRACKER_GUARD, "application startup guard\n")
+        unrelated_guard = self.write(guard.with_name("50-other-settings.conf"), "unrelated settings\n")
         settings = self.write(self.paths["wp_state"] / "sm-settings",
                               "[sm-settings]\nframe-mic.echo-cancel=true\nbluetooth.autoswitch=true\n")
         streams = self.write(self.paths["wp_state"] / "stream-props",
@@ -78,12 +80,54 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(settings.read_text(), "[sm-settings]\nbluetooth.autoswitch=true\n")
         self.assertEqual(streams.read_text(), "[stream-props]\nAudio/Sink:application.name:game={}\n")
         self.assertTrue(self.shared.is_file())
+        self.assertFalse(guard.exists())
+        self.assertTrue(unrelated_guard.is_file())
         for path in (self.script, self.installed, self.binary, self.config, self.dropin, self.denoise, self.cache,
                      self.catalog, self.icon, self.state_path):
             self.assertFalse(path.exists(), str(path))
         self.assertLess(self.system_calls.index(("stop", removal.UPDATE)),
                         self.system_calls.index(("restart", removal.PIPEWIRE)))
         self.assertIn(("verify",), self.system_calls)
+
+    def test_compatible_tracker_layouts_require_the_builtin_mic_and_filter_pair(self):
+        def node(name, **props):
+            return {"info": {"props": {"node.name": name, **props}}}
+
+        def microphone_filter(name):
+            return node(name, **{"steamos.mic_filter": "true", "filter.smart": True})
+
+        filters = [microphone_filter(name) for name in ("eq_source", "echo_cancel_source",
+                                                      "echo_cancel_sink", "ns_source")]
+        metadata = [{"props": {"metadata.name": name}} for name in ("default", "filters")]
+        builtin = node(removal.FRAME_MIC, **{"media.class": "Audio/Source"})
+        legacy = [builtin, *metadata, *filters]
+        fallback = microphone_filter("echo_cancel_fallback_source")
+        self.assertTrue(removal.tracker_graph_compatible(legacy))
+        self.assertTrue(removal.tracker_graph_compatible([*legacy, fallback,
+                                                        microphone_filter("echo_cancel_fallback_sink")]))
+        self.assertTrue(removal.tracker_graph_compatible([builtin, *metadata, microphone_filter("dsp_source")]))
+        self.assertFalse(removal.tracker_graph_compatible([*legacy, fallback]))
+        self.assertFalse(removal.tracker_graph_compatible(legacy[1:]))
+        self.assertFalse(removal.tracker_graph_compatible(legacy[:-1]))
+
+    def test_override_is_enabled_only_after_both_startup_guard_hooks_are_loaded(self):
+        source = Path(removal.__file__).parent / "contrib/wireplumber"
+        native_tracker = self.write(self.home / "valve.lua", "Valve tracker\n")
+        guard_hooks = ("ExecStartPost={ argv[]=frame-mic-guard }\n"
+                       "ExecStopPost={ argv[]=frame-mic-guard }\n")
+
+        with patch.object(removal, "VALVE_TRACKER", native_tracker):
+            with patch.object(removal, "systemctl", return_value=SimpleNamespace(stdout="ExecStartPost={}\n")):
+                removal.configure_tracker(source, self.paths)
+            self.assertFalse(self.dropin.exists())
+
+            with patch.object(removal, "systemctl", return_value=SimpleNamespace(stdout=guard_hooks)):
+                removal.configure_tracker(source, self.paths)
+            self.assertIn(removal.TRACKER_FEATURE, self.dropin.read_text(encoding="utf-8"))
+
+            with patch.object(removal, "wait_for_graph", side_effect=removal.UninstallError("Incompatible")):
+                removal.configure_tracker(source, self.paths)
+            self.assertFalse(self.dropin.exists())
 
     def test_failed_audio_reload_preserves_recovery_and_retries(self):
         def fails_first(*args, **kwargs):

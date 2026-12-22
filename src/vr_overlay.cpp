@@ -261,26 +261,27 @@ VrEvents VrOverlay::pollEvents() {
         if (event.eventType == vr::VREvent_Quit) result.quit = true;
     }
     if (dashboardHandle_ != 0) {
-        while (vr::VROverlay()->PollNextOverlayEvent(dashboardHandle_, &event, sizeof(event))) {
+        const auto addMouseInput = [&](PointerInput::Type type) {
             // マウス座標は左下が原点なので、上が原点になるよう反転する
-            const double x = event.data.mouse.x;
-            const double y = panelHeight_ - event.data.mouse.y;
+            result.addPointer({type, event.data.mouse.x, panelHeight_ - event.data.mouse.y});
+        };
+        while (vr::VROverlay()->PollNextOverlayEvent(dashboardHandle_, &event, sizeof(event))) {
             switch (event.eventType) {
-                case vr::VREvent_MouseMove: result.pointer.push_back({PointerInput::Type::Move, x, y}); break;
+                case vr::VREvent_MouseMove: addMouseInput(PointerInput::Type::Move); break;
                 case vr::VREvent_MouseButtonDown:
                     if (event.data.mouse.button == vr::VRMouseButton_Left) {
-                        result.pointer.push_back({PointerInput::Type::Down, x, y});
+                        addMouseInput(PointerInput::Type::Down);
                     }
                     break;
                 case vr::VREvent_MouseButtonUp:
                     if (event.data.mouse.button == vr::VRMouseButton_Left) {
-                        result.pointer.push_back({PointerInput::Type::Up, x, y});
+                        addMouseInput(PointerInput::Type::Up);
                     }
                     break;
-                case vr::VREvent_FocusLeave: result.pointer.push_back({PointerInput::Type::Leave, 0, 0}); break;
+                case vr::VREvent_FocusLeave: result.addPointer({PointerInput::Type::Leave, 0, 0}); break;
                 case vr::VREvent_ScrollSmooth:
                 case vr::VREvent_ScrollDiscrete:
-                    result.pointer.push_back({PointerInput::Type::Scroll, 0, event.data.scroll.ydelta});
+                    result.addPointer({PointerInput::Type::Scroll, 0, event.data.scroll.ydelta});
                     break;
                 // ダッシュボードのアイコンにホバーしたときの「閉じる」（VROverlayFlags_EnableControlBarClose）。
                 // SteamVR 自体の終了（VRSystem 側の VREvent_Quit）とは別のイベント
@@ -288,8 +289,14 @@ VrEvents VrOverlay::pollEvents() {
                     std::fprintf(stderr, "[VR] ダッシュボードの「閉じる」が押されました\n");
                     result.closeRequested = true;
                     break;
-                case vr::VREvent_OverlayShown: std::fprintf(stderr, "[VR] パネルが開きました\n"); break;
-                case vr::VREvent_OverlayHidden: std::fprintf(stderr, "[VR] パネルが閉じました\n"); break;
+                case vr::VREvent_OverlayShown:
+                    std::fprintf(stderr, "[VR] パネルが開きました\n");
+                    result.setPanelVisible(true);
+                    break;
+                case vr::VREvent_OverlayHidden:
+                    std::fprintf(stderr, "[VR] パネルが閉じました\n");
+                    result.setPanelVisible(false);
+                    break;
                 default: break;
             }
         }

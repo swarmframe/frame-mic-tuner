@@ -24,8 +24,6 @@ icons="$data_home/icons/hicolor"
 unit_dir="$config_home/systemd/user"
 unit="frame-mic-tuner.service"
 app_config="$config_home/frame-mic-tuner"
-wp_script="$data_home/wireplumber/scripts/frame-mic-tracker.lua"
-wp_conf="$config_home/wireplumber/wireplumber.conf.d/90-frame-mic.conf"
 update_script="$data_home/frame-mic-tuner/frame-update.sh"
 # The steady-noise remover: a LADSPA plugin run by its own PipeWire process (a client, not the PipeWire daemon)
 denoise_plugin="$HOME/.local/lib/frame-mic-tuner/frame-mic-denoise.so"
@@ -126,37 +124,13 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "$icons/index.theme
     gtk-update-icon-cache -q "$icons" || true
 fi
 
-# The WirePlumber script that lets the app switch the filters. Only the user's own folders are used
-# (Valve's files in /etc stay as they are). A file is left alone when it already has the same content;
-# the "SPDX-License-Identifier" first line is ignored in that comparison.
-wp_changed=0
+# The WirePlumber script and startup guard are installed in the user's own folders.
 mkdir -p "$app_config"
 tmp="$app_config/install.tmp"
 rm -f -- "$tmp"
 trap 'rm -f "$tmp"' EXIT
 
-# Print a file without its SPDX first line.
-strip_spdx() {
-    sed '1{/SPDX-License-Identifier/d}' "$1"
-}
-
-# Install $1 (already rendered) as $2 unless $2 has the same content.
-install_if_changed() {
-    local source="$1" target="$2"
-    if [[ -f "$target" ]] && cmp -s <(strip_spdx "$source") <(strip_spdx "$target"); then
-        echo "WirePlumber: $target is already up to date."
-        return
-    fi
-    install -Dm644 "$source" "$target.frame-mic-tuner.tmp"
-    mv -fT -- "$target.frame-mic-tuner.tmp" "$target"
-    echo "WirePlumber: installed $target"
-    wp_changed=1
-}
-
-cp contrib/wireplumber/frame-mic-tracker.lua "$tmp"
-install_if_changed "$tmp" "$wp_script"
-sed "s|@SCRIPT_PATH@|$wp_script|" contrib/wireplumber/90-frame-mic.conf > "$tmp"
-install_if_changed "$tmp" "$wp_conf"
+"$here/uninstall.py" --configure-tracker "$here/contrib/wireplumber"
 
 # The mic filters' own PipeWire process: the steady-noise remover and an echo canceller without auto gain.
 # It runs all the time and its filters are only put into the mic's path when the settings ask for them
@@ -198,10 +172,10 @@ if [[ ! -f "$unit_dir/$denoise_unit" ]] || ! cmp -s "$tmp" "$unit_dir/$denoise_u
     denoise_changed=1
 fi
 systemctl --user enable "$denoise_unit" >/dev/null 2>&1 || true
-# Start it now only if the running WirePlumber already has this version's script (it defines frame-mic.auto-gain).
+# Start it now only if the running WirePlumber has reported that the custom tracker is ready.
 # Before the headset restart, the old script or SteamOS's own tracker decides about the filters, and it could put
 # these filters into the mic without being asked. After the restart the service starts with PipeWire.
-if wpctl settings frame-mic.auto-gain 2>/dev/null | grep -q '^Value:'; then
+if "$here/uninstall.py" --tracker-active; then
     if [[ $denoise_changed -eq 1 ]] && systemctl --user is-active --quiet "$denoise_unit"; then
         systemctl --user restart "$denoise_unit" || true
     else
@@ -210,7 +184,7 @@ if wpctl settings frame-mic.auto-gain 2>/dev/null | grep -q '^Value:'; then
     denoise_state="$(systemctl --user is-active "$denoise_unit" 2>/dev/null || true)"
 else
     systemctl --user stop "$denoise_unit" 2>/dev/null || true
-    denoise_state="starts after the headset restart"
+    denoise_state="waiting for a compatible WirePlumber startup"
 fi
 
 if [[ $autostart -eq 1 ]]; then
@@ -237,12 +211,4 @@ Open it from the SteamVR dashboard: + (launch a program) > Frame Mic Tuner, then
 EOF
 if pgrep -x frame-mic-tuner >/dev/null 2>&1; then
     echo "A running Frame Mic Tuner keeps the old version until you quit it (dashboard > Mic > Quit) or restart SteamVR."
-fi
-if [[ $wp_changed -eq 1 ]]; then
-    cat <<EOF
-
-The WirePlumber script was installed or changed. Restart the headset to turn it on.
-Don't restart PipeWire or WirePlumber while playing: SteamVR and Steam Link lose their sound
-(restarting SteamVR brings it back).
-EOF
 fi

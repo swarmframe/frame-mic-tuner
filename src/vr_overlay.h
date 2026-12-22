@@ -4,6 +4,7 @@
 #include "vk_texture.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,7 +49,25 @@ enum class OverlayRepair {
 struct VrEvents {
     bool quit = false;                  ///< SteamVR から終了を求められた（VREvent_Quit。SteamVR 自体が終わる）
     bool closeRequested = false;        ///< ダッシュボードのアイコンの「閉じる」が押された（VREvent_OverlayClosed）
-    std::vector<PointerInput> pointer;  ///< パネルへの操作（届いた順）
+    bool panelWasHidden = false;
+    std::optional<bool> panelVisibility;  ///< この回で最後に届いた表示・非表示
+    std::vector<PointerInput> pointer;  ///< 最後に開いてからの操作（届いた順）
+
+    void setPanelVisible(bool visible) {
+        if (panelVisibility == visible) return;
+        // 表示が切り替わる前のクリックを、別の表示状態に持ち越さない。
+        pointer.clear();
+        panelVisibility = visible;
+        panelWasHidden |= !visible;
+    }
+
+    void addPointer(PointerInput input) {
+        if (panelVisibility.value_or(true)) pointer.push_back(input);
+    }
+
+    bool isPanelVisible(bool currentlyVisible) const {
+        return currentlyVisible && panelVisibility.value_or(true);
+    }
 };
 
 /**

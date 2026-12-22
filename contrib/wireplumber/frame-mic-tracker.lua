@@ -43,6 +43,7 @@ local state = {
   stream_count = 0,
   source = "",  -- 既定のマイク（default.audio.source の名前）
 }
+local tracker_ready = false
 
 -- フィルターのノード（Valve の設定で steamos.mic_filter = true が付いているもの）
 local filters_om = ObjectManager {
@@ -132,11 +133,11 @@ local function put_own_filters (metadata, node)
   local node_id = node.properties ["object.id"]
   local names = {}
   local original = node.properties ["filter.smart.after"]
-  if original ~= nil then
+  if type (original) == "string" then
     local parsed = Json.Raw (original):parse ()
     if type (parsed) == "table" then
       for _, v in ipairs (parsed) do
-        if v ~= DENOISE_FILTER and v ~= OWN_EC_FILTER then
+        if type (v) == "string" and v ~= DENOISE_FILTER and v ~= OWN_EC_FILTER then
           table.insert (names, v)
         end
       end
@@ -158,7 +159,7 @@ end
 -- 既定の名前（{ "name": "..." }）。無ければ ""
 local function default_name (defaults, key)
   local value = defaults:find (0, key)
-  if value == nil then
+  if type (value) ~= "string" then
     return ""
   end
   local parsed = Json.Raw (value):parse ()
@@ -206,8 +207,18 @@ local function apply_all ()
     return
   end
   read_defaults ()
+  local applied = false
   for node in filters_om:iterate () do
     apply_node (metadata, node)
+    local name = node.properties ["node.name"]
+    if name == "echo_cancel_source" or name == "dsp_source" then
+      applied = true
+    end
+  end
+  if applied and not tracker_ready then
+    -- 起動確認は、設定の読み込みだけでなく filters メタデータへの書き込みも確認する。
+    Core.update_properties { ["frame-mic.tracker-ready"] = "true" }
+    tracker_ready = true
   end
 end
 
@@ -222,12 +233,10 @@ metadata_om:connect ("object-added", function ()
   apply_all ()
 end)
 
-filters_om:activate ()
-metadata_om:activate ()
-
-Settings.subscribe ("frame-mic.*", function ()
+local subscription = Settings.subscribe ("frame-mic.*", function ()
   apply_all ()
 end)
+assert (subscription and subscription ~= 0, "Frame Mic Tuner settings are unavailable")
 
 SimpleEventHook {
   name = "frame-mic-defaults-changed",
@@ -276,3 +285,6 @@ SimpleEventHook {
     end
   end
 }:register ()
+
+filters_om:activate ()
+metadata_om:activate ()
