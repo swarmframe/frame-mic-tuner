@@ -18,7 +18,7 @@ struct MicCommand {
         SetEcho,           ///< エコー除去（value = オン）
         SetGain,           ///< エコー除去の自動音量調整（value = オン）
         SetNs,             ///< ノイズ除去（value = オン）。--print の --set-ns だけが使う（パネルは SetNoiseMode）
-        SetNoiseMode,      ///< ノイズ除去の種類（ns・steady。オフにする方を先に書き、2 つが同時にオンにならないようにする）
+        SetNoiseMode,      ///< Select one noise suppression mode
         SetSteadyDb,       ///< 一定の雑音を消す強さ（steadyDb）
         SetAutostart,      ///< 自動起動（value = 有効）
         SetNsParams,       ///< ノイズ除去の強さ（vad・grace）
@@ -34,9 +34,8 @@ struct MicCommand {
     double vad = 0.0;            ///< SetNsParams・ApplySettings: 判定の厳しさ（%）
     double grace = 0.0;          ///< SetNsParams・ApplySettings: 余韻（ms）
     bool autoGain = true;        ///< ApplySettings: エコー除去の自動音量調整
-    bool ns = false;             ///< ApplySettings・SetNoiseMode: Valve のノイズ除去
-    bool steady = false;         ///< ApplySettings・SetNoiseMode: 一定の雑音を消す
-    double steadyDb = 0.0;       ///< SetSteadyDb・ApplySettings: 一定の雑音を消す強さ（dB）
+    NoiseMode mode = NoiseMode::Off;
+    double steadyDb = 0.0;       ///< SetSteadyDb・SetNoiseMode・ApplySettings: 一定の雑音を消す強さ（dB）
     bool withNsParams = false;   ///< ApplySettings: 強さ（ノイズ除去の判定の厳しさ・余韻と、一定の雑音を消す強さ）もかける
     bool onlyIfChanged = false;  ///< ApplySettings: 今の値と同じものは書かない（自動の切り替え）
     bool finalParams = false;   ///< SetNsParams・SetSteadyDb: 保存時は書く直前にノードを探し直す
@@ -64,7 +63,7 @@ struct MicCommand {
      * @param mode 種類
      * @return 書き込み
      */
-    static MicCommand noiseMode(NoiseMode mode);
+    static MicCommand noiseMode(NoiseMode mode, double steadyDb = kSteadyDbDefault);
 
     /**
      * 既定の出力・入力を切り替える書き込みを作る。

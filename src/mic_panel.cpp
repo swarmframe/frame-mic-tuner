@@ -11,6 +11,7 @@
 #include <cairo.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -813,7 +814,9 @@ std::string summaryText(bool echo, bool gain, NoiseMode mode, const UiText& t) {
     std::string text = echo ? t.sumEchoOn : t.sumEchoOff;
     if (echo && !gain) text += t.sumGainOff;
     if (mode == NoiseMode::Valve) text += t.sumNsOn;
-    if (mode == NoiseMode::Steady) text += t.sumSteadyOn;
+    if (mode == NoiseMode::FftLegacy) text += t.sumSteadyOn;
+    if (mode == NoiseMode::FftV2) text += std::string(t.labelSeparator) + t.nsModeFftV2;
+    if (mode == NoiseMode::XiphRnn) text += std::string(t.labelSeparator) + t.nsModeXiphRnn;
     return text;
 }
 
@@ -1489,7 +1492,7 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
         echo = state.echo;
         gain = !state.gainKnown || state.gain;  // 設定がまだ無い（Frame を再起動していない）間は Valve の = オン
         // 一定の雑音を消すの設定がまだ無い（Frame を再起動していない）ときは、Valve のノイズ除去だけで決める
-        mode = noiseModeOf(state.ns, state.steadyKnown && state.steady);
+        mode = state.noiseMode();
         const NsParams& p = state.nsParams;
         nsParamsKnown = p.nodeKnown && p.vadKnown && p.graceKnown;
         if (nsParamsKnown) {
@@ -1704,7 +1707,9 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     // ノイズ除去: 見出しの行（右に、使えない理由か今の種類の説明）と、3 つから選ぶ切り替え（横いっぱい）。
     // 一定の雑音を消すは、設定がまだ無い（入れたあと Frame を再起動していない）間は押せない
     const bool steadyDisabled = state.steadyMissing;
-    const bool steadyStopped = state.loaded && state.steadyKnown && !state.steadyParams.nodeKnown;
+    const bool advancedDisabled = !state.hasNoiseSelector;
+    const bool pluginStopped = viewingActive_ && state.loaded && (isFft(mode) || mode == NoiseMode::XiphRnn) &&
+                               !state.steadyParams.nodeKnown;
     {
         const double headTop = 330;
         const double headH = 24;
@@ -1713,10 +1718,10 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
             ui.text(kInnerX, frame_ui::centerBaseline(headTop, headH, titleSize), t.rowNs, titleSize, rgb(kText), true);
         std::string note;
         Color noteColor = kTextMuted;
-        if (steadyDisabled) {
+        if (steadyDisabled || (state.loaded && advancedDisabled)) {
             note = t.steadyNeedsReboot;
             noteColor = kTextSoft;
-        } else if (steadyStopped) {
+        } else if (pluginStopped) {
             note = t.steadyStopped;
             noteColor = kDangerText;
         } else if (mode == NoiseMode::Valve) {
@@ -1730,28 +1735,36 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         }
     }
     const Rect modeRect {kInnerX, 356, kInnerW, 56};
-    const int selected = !known ? -1 : (mode == NoiseMode::Off ? 0 : (mode == NoiseMode::Valve ? 1 : 2));
-    // 押せない「一定の雑音を消す」には、乗っている・押している見た目を付けない
+    const int selected = known ? static_cast<int>(mode) - 1 : -1;
+    const std::array<PanelAction, 5> actions = {PanelAction::NsOff, PanelAction::NsOn, PanelAction::SteadyOn,
+                                                PanelAction::FftV2On, PanelAction::XiphRnnOn};
+    const std::array<bool, 5> disabled = {false, false, steadyDisabled, advancedDisabled, advancedDisabled};
     frame_ui::Canvas modeUi = ui;
-    const Rect steadySlice {modeRect.x + modeRect.w * 2 / 3, modeRect.y, modeRect.w / 3, modeRect.h};
-    if (steadyDisabled && steadySlice.contains(ui.pointer.x, ui.pointer.y)) modeUi.pointer = {};
-    std::vector<Rect> modeHits =
-        frame_ui::drawSegmented(modeUi, modeRect, {t.off, t.nsModeValve, t.nsModeSteady}, selected);
-    if (steadyDisabled) {
-        // frame-ui の切り替えと同じ位置（枠 2px ＋ 余白 5px の内側、間 4px）の 3 つ目を、カードの色で薄くする
+    const double slice = modeRect.w / actions.size();
+    for (size_t i = 0; i < actions.size(); ++i) {
+        const Rect part {modeRect.x + slice * i, modeRect.y, slice, modeRect.h};
+        if (disabled[i] && part.contains(ui.pointer.x, ui.pointer.y)) modeUi.pointer = {};
+    }
+    const auto modeHits = frame_ui::drawSegmented(modeUi, modeRect,
+        {t.off, t.nsModeValve, t.nsModeSteady, t.nsModeFftV2, t.nsModeXiphRnn}, selected);
+    for (size_t i = 0; i < actions.size(); ++i) {
+        if (!disabled[i]) {
+            addButton({actions[i]}, modeHits[i]);
+            continue;
+        }
         const double inset = 2 + frame_ui::kSegInset;
-        const double optionW = (modeRect.w - inset * 2 - 4 * 2) / 3;
-        const Rect option {modeRect.x + inset + (optionW + 4) * 2, modeRect.y + inset, optionW, modeRect.h - inset * 2};
+        const double optionW = (modeRect.w - 2 * inset - 4 * (actions.size() - 1)) / actions.size();
+        const Rect option {modeRect.x + inset + (optionW + 4) * i, modeRect.y + inset, optionW, modeRect.h - 2 * inset};
         setColor(cr, kCard, 1.0 - frame_ui::kDisabledAlpha);
         frame_ui::roundedRect(cr, option, 24);
         cairo_fill(cr);
-        modeHits[2] = {};
     }
-    addButton({PanelAction::NsOff}, modeHits[0]);
-    addButton({PanelAction::NsOn}, modeHits[1]);
-    addButton({PanelAction::SteadyOn}, modeHits[2]);
 
-    if (mode == NoiseMode::Steady) {
+    if (mode == NoiseMode::XiphRnn) {
+        ui.text(kInnerX, 445, t.xiphExperimental, 16, rgb(kTextSoft));
+        return;
+    }
+    if (isFft(mode)) {
         // 一定の雑音を消す: 消す強さのバー 1 本と、何を残して何を下げるかの説明
         const double db = displayedSteadyDb();
         char text[32];
@@ -1849,6 +1862,7 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
     bool gainOn = false;
     bool nsOn = false;
     bool steadyOn = false;
+    NoiseMode chainNoiseMode = state.noiseMode();
     if (!external) {
         for (const ChainStage& stage : state.chain) {
             if (stage.kind == ChainStage::Kind::Eq) eqOn = true;
@@ -1857,19 +1871,25 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
                 gainOn = stage.name != kOwnEchoStagePrefix;
             }
             if (stage.kind == ChainStage::Kind::NoiseSuppression) nsOn = true;
-            if (stage.kind == ChainStage::Kind::SteadyNoise) steadyOn = true;
+            if (stage.kind == ChainStage::Kind::SteadyNoise) {
+                steadyOn = true;
+                if (stage.name == "frame_mic_fft_v2") chainNoiseMode = NoiseMode::FftV2;
+                else if (stage.name == "frame_mic_xiphrnn") chainNoiseMode = NoiseMode::XiphRnn;
+                else chainNoiseMode = NoiseMode::FftLegacy;
+            }
         }
     }
     constexpr int echoIndex = 2;
     std::vector<std::string> labels = {micLabel, t.stageEq, t.stageEcho};
     std::vector<bool> active = {ends, eqOn, echoOn};
-    const bool steadyChosen = state.steadyKnown && state.steady;
+    const bool steadyChosen = isFft(chainNoiseMode) || chainNoiseMode == NoiseMode::XiphRnn;
     if (nsOn || (!steadyOn && !steadyChosen)) {
         labels.push_back(t.stageNs);
         active.push_back(nsOn);
     }
     if (steadyOn || (!nsOn && steadyChosen)) {
-        labels.push_back(t.stageSteady);
+        labels.push_back(chainNoiseMode == NoiseMode::FftV2 ? t.nsModeFftV2 :
+                         chainNoiseMode == NoiseMode::XiphRnn ? t.nsModeXiphRnn : t.stageSteady);
         active.push_back(steadyOn);
     }
     labels.push_back(t.stageOut);
@@ -2051,14 +2071,14 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
         } else if (!clip.echoKnown) {
             label = t.unknownSetting;
         } else {
-            const NoiseMode mode = noiseModeOf(clip.nsKnown && clip.ns, clip.steadyKnown && clip.steady);
+            const NoiseMode mode = clip.noiseMode;
             label = summaryText(clip.echo, clip.gain, mode, t);
             if (mode == NoiseMode::Valve && clip.nsParamsKnown) {
                 char numbers[32];
                 std::snprintf(numbers, sizeof(numbers), " %.0f%%/%.0fms", clip.nsVad, clip.nsGrace);
                 label += numbers;
             }
-            if (mode == NoiseMode::Steady && clip.steadyDbKnown) {
+            if (isFft(mode) && clip.steadyDbKnown) {
                 char numbers[32];
                 std::snprintf(numbers, sizeof(numbers), " %.0fdB", clip.steadyDb);
                 label += numbers;

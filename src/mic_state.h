@@ -10,6 +10,7 @@
 
 /** WirePlumber の設定のキー（contrib/wireplumber/frame-mic-tracker.lua が見ている）。 */
 constexpr const char* kEchoCancelKey = "frame-mic.echo-cancel";
+constexpr const char* kNoiseModeKey = "frame-mic.noise-mode";
 constexpr const char* kNoiseSuppressionKey = "frame-mic.noise-suppression";
 /** 「一定の雑音を消す」（Frame Mic Tuner のノイズ除去）のオン・オフ。入れたあと Frame を再起動するまでは WirePlumber に無い。 */
 constexpr const char* kSteadyNoiseKey = "frame-mic.steady-noise";
@@ -149,6 +150,11 @@ struct MicState {
     bool steadyMissing = false; ///< ほかの設定は読めたのに frame-mic.steady-noise が無い（入れたあと Frame をまだ再起動していない）
     /// 0.4.0 から更新して再起動する前（steadyMissing の扱い）だが、WirePlumber には frame-mic.steady-noise が true で残っている
     bool steadyLeftOn = false;
+    bool hasNoiseSelector = false;   ///< The running tracker supports all five modes
+    int noiseSelection = 0;
+    NoiseMode noiseMode() const {
+        return noiseSelection > 0 ? static_cast<NoiseMode>(noiseSelection) : noiseModeOf(ns, steadyKnown && steady);
+    }
     bool gainKnown = false;     ///< 自動音量調整の値が読めたか
     bool gain = true;           ///< 自動音量調整（true = オン。読めないときもオンとして扱う。WirePlumber の既定と同じ）
     bool gainMissing = false;   ///< ほかの設定は読めたのに frame-mic.auto-gain が無い（入れたあと Frame をまだ再起動していない）
@@ -292,7 +298,7 @@ bool needNsWrite(const NsParams& now, double vad, double grace, bool onlyIfChang
  * @param text 出力
  * @return 読めた値（ノードが無ければ nodeKnown = false）
  */
-SteadyParams parseSteadyDump(const std::string& text);
+SteadyParams parseSteadyDump(const std::string& text, NoiseMode mode = NoiseMode::FftLegacy);
 
 /**
  * 「pw-dump <ノード名>」の出力（JSON）に、その名前のノードがあるか。
@@ -306,7 +312,9 @@ bool parseNodePresent(const std::string& text, const char* nodeName);
  * 一定の雑音を消す段の今の値を読む（pw-dump frame_mic_denoise_capture）。
  * @return 読めた値
  */
-SteadyParams readSteadyParams();
+const char* noisePluginNode(NoiseMode mode);
+SteadyParams readSteadyParams(NoiseMode mode = NoiseMode::FftLegacy);
+MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool onlyIfChanged = false);
 
 /**
  * 一定の雑音を消す段に、消す強さを書く（pw-cli set-param <id> Props '{ params = [ "denoise:Strength (dB)" N ] }'）。

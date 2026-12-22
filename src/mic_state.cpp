@@ -65,7 +65,7 @@ ChainStage stageOf(const std::string& prefix) {
     stage.name = prefix;
     if (prefix == "eq") {
         stage.kind = ChainStage::Kind::Eq;
-    } else if (startsWith(prefix, kSteadyStagePrefix)) {
+    } else if ((startsWith(prefix, kSteadyStagePrefix) || prefix == "frame_mic_fft_v2" || prefix == "frame_mic_xiphrnn")) {
         stage.kind = ChainStage::Kind::SteadyNoise;
     } else if (startsWith(prefix, "echo_cancel") || startsWith(prefix, kOwnEchoStagePrefix)) {
         // Valve のエコー除去と、自動音量調整なしの方（どちらか 1 つだけが入る）
@@ -139,12 +139,33 @@ bool parseSettingValue(const std::string& text, bool& value) {
     return false;
 }
 
+namespace {
+std::string settingEntry(const std::string& text, const std::string& key) {
+    // wpctl 0.5.8 uses Name, and newer versions use Id.
+    for (const char* prefix : {"- Id: ", "- Name: "}) {
+        const std::string marker = std::string(prefix) + key + "\n";
+        const size_t begin = text.find(marker);
+        if (begin == std::string::npos) continue;
+        const size_t end = text.find(std::string("\n") + prefix, begin + marker.size());
+        return text.substr(begin, end == std::string::npos ? end : end - begin);
+    }
+    return {};
+}
+
+bool parseNoiseSelection(const std::string& text, int& selection) {
+    const size_t pos = text.find("Value: ");
+    if (pos == std::string::npos || pos + 7 >= text.size()) return false;
+    const size_t start = pos + 7;
+    const char value = text[start];
+    if (value < '0' || value > '5' ||
+        (start + 1 < text.size() && !std::isspace(static_cast<unsigned char>(text[start + 1])))) return false;
+    selection = value - '0';
+    return true;
+}
+}  // namespace
+
 bool parseSettingFromList(const std::string& text, const std::string& key, bool& value) {
-    const std::string marker = "- Id: " + key + "\n";
-    const size_t begin = text.find(marker);
-    if (begin == std::string::npos) return false;
-    const size_t end = text.find("- Id: ", begin + marker.size());
-    return parseSettingValue(text.substr(begin, end == std::string::npos ? std::string::npos : end - begin), value);
+    return parseSettingValue(settingEntry(text, key), value);
 }
 
 void parseLinks(const std::string& text, MicState& state) {
@@ -247,6 +268,8 @@ Autostart parseAutostart(const std::string& text) {
 }
 
 void parseSettingsList(const std::string& text, MicState& state) {
+    state.noiseSelection = 0;
+    state.hasNoiseSelector = parseNoiseSelection(settingEntry(text, kNoiseModeKey), state.noiseSelection);
     state.echoKnown = parseSettingFromList(text, kEchoCancelKey, state.echo);
     state.nsKnown = parseSettingFromList(text, kNoiseSuppressionKey, state.ns);
     state.steadyKnown = parseSettingFromList(text, kSteadyNoiseKey, state.steady);
@@ -304,7 +327,7 @@ MicState readMicState(bool withAutostart) {
     state.muteKnown = readMute(state.muted);
 
     state.nsParams = readNsParams();
-    state.steadyParams = readSteadyParams();
+    state.steadyParams = readSteadyParams(state.noiseMode());
     // 自動音量調整なしのエコー除去は、使いたいとき（自動音量オフ・エコー除去オン）だけ確かめる
     if (state.gainKnown && !state.gain && state.echoKnown && state.echo) state.ownEchoKnown = readOwnEchoPresent();
 
@@ -340,7 +363,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
     const bool sameGain = a.gainKnown == b.gainKnown && a.gain == b.gain && a.gainMissing == b.gainMissing &&
                           a.ownEchoKnown == b.ownEchoKnown;
     return a.loaded == b.loaded && a.echoKnown == b.echoKnown && a.echo == b.echo && a.nsKnown == b.nsKnown &&
-           a.ns == b.ns && a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
+           a.ns == b.ns && a.hasNoiseSelector == b.hasNoiseSelector && a.noiseSelection == b.noiseSelection && a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
            a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError &&
            a.lastSkippedWrite == b.lastSkippedWrite;
@@ -423,10 +446,16 @@ NsParams parseNsDump(const std::string& text) {
     return params;
 }
 
-SteadyParams parseSteadyDump(const std::string& text) {
+const char* noisePluginNode(NoiseMode mode) {
+    if (mode == NoiseMode::FftV2) return "frame_mic_fft_v2_capture";
+    if (mode == NoiseMode::XiphRnn) return "frame_mic_xiphrnn_capture";
+    return kSteadyNodeName;
+}
+
+SteadyParams parseSteadyDump(const std::string& text, NoiseMode mode) {
     SteadyParams params;
     std::map<std::string, double> controls;
-    if (!parseFilterDump(text, kSteadyNodeName, params.nodeId, controls, &params.nodeSerial)) return params;
+    if (!parseFilterDump(text, noisePluginNode(mode), params.nodeId, controls, &params.nodeSerial)) return params;
     params.nodeKnown = true;
     const auto db = controls.find(kSteadyDbParam);
     if (db != controls.end()) {
@@ -464,15 +493,15 @@ bool readOwnEchoPresent() {
 
 }  // namespace
 
-SteadyParams readSteadyParams() {
-    const std::vector<std::string> argv = {"pw-dump", kSteadyNodeName};
+SteadyParams readSteadyParams(NoiseMode mode) {
+    const std::vector<std::string> argv = {"pw-dump", noisePluginNode(mode)};
     const CommandResult result = runCommand(argv);
     if (!result.ok()) {
         std::fprintf(stderr, "[一定の雑音] 値を読めません: %s\n", describeCommand(argv, result).c_str());
         return SteadyParams();
     }
     // サービスが動いていないときは空の配列（[]）が返るだけなので、ログは出さない（毎秒読むため）
-    return parseSteadyDump(result.out);
+    return parseSteadyDump(result.out, mode);
 }
 
 bool writeSteadyParams(int nodeId, double db) {
@@ -603,6 +632,42 @@ bool writeSetting(const char* key, bool value) {
     return true;
 }
 
+MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip) {
+    if (before.hasNoiseSelector) {
+        const int selection = static_cast<int>(mode);
+        if (skip && before.noiseMode() == mode) return MicError::None;
+        const std::vector<std::string> argv = {"wpctl", "settings", kNoiseModeKey, std::to_string(selection)};
+        const CommandResult result = runCommand(argv);
+        if (result.ok()) {
+            // Older wpctl versions save the previous value if set and save are combined.
+            const std::vector<std::string> saveArgv = {"wpctl", "settings", "--save", kNoiseModeKey};
+            const CommandResult save = runCommand(saveArgv);
+            const CommandResult readback = runCommand({"wpctl", "settings", kNoiseModeKey});
+            const size_t savedPos = readback.out.find("Saved: ");
+            int actual = 0;
+            if (save.ok() && readback.ok() && parseNoiseSelection(readback.out, actual) && actual == selection &&
+                savedPos != std::string::npos &&
+                readback.out.substr(savedPos + 7, 1) == std::to_string(selection)) return MicError::None;
+        }
+        std::fprintf(stderr, "[Noise filter] %s (expected mode %d)\n", describeCommand(argv, result).c_str(), selection);
+        return MicError::WriteNs;
+    }
+
+    // During an upgrade the old tracker can keep handling its three modes until
+    // WirePlumber reloads. Turn the old filter off before enabling another one.
+    if (mode == NoiseMode::FftV2 || mode == NoiseMode::XiphRnn) return MicError::WriteSteady;
+    const bool ns = mode == NoiseMode::Valve;
+    const bool steady = mode == NoiseMode::FftLegacy;
+    if (steady && before.steadyMissing) return MicError::WriteSteady;
+    const bool writeNs = !skip || !before.nsKnown || before.ns != ns;
+    const bool writeSteady = (!before.steadyMissing && (!skip || !before.steadyKnown || before.steady != steady)) ||
+                             (before.steadyLeftOn && !steady);
+    if (!steady && writeSteady && !writeSetting(kSteadyNoiseKey, false)) return MicError::WriteSteady;
+    if (writeNs && !writeSetting(kNoiseSuppressionKey, ns)) return MicError::WriteNs;
+    if (steady && writeSteady && !writeSetting(kSteadyNoiseKey, true)) return MicError::WriteSteady;
+    return MicError::None;
+}
+
 bool writeMute(bool muted) {
     const std::string helper = audioPreferencesHelper();
     const char* value = muted ? "1" : "0";
@@ -636,7 +701,11 @@ std::string describeChain(const MicState& state) {
             case ChainStage::Kind::Eq: text += " → EQ"; break;
             case ChainStage::Kind::EchoCancel: text += " → エコー除去"; break;
             case ChainStage::Kind::NoiseSuppression: text += " → ノイズ除去"; break;
-            case ChainStage::Kind::SteadyNoise: text += " → 一定の雑音を消す"; break;
+            case ChainStage::Kind::SteadyNoise:
+                text += " → ";
+                text += noiseModeName(stage.name == "frame_mic_fft_v2" ? NoiseMode::FftV2 :
+                                      stage.name == "frame_mic_xiphrnn" ? NoiseMode::XiphRnn : NoiseMode::FftLegacy);
+                break;
             case ChainStage::Kind::Other: text += " → " + stage.name; break;
         }
     }

@@ -348,7 +348,7 @@ class UninstallTests(unittest.TestCase):
     def test_release_cleanup_only_removes_packaged_files(self):
         release = self.home / "extracted"
         owned = ["install.sh", "install.py", "uninstall.py", shared.SHARED_MODULE, shared.APP,
-                 "contrib/icons/frame-mic-tuner-48.png"]
+                 "contrib/icons/frame-mic-tuner-48.png", *shared.DENOISE_PLUGINS, "third_party/rnnoise/COPYING"]
         for name in owned:
             self.write(release / name, "owned\n")
         self.write(release / shared.RELEASE_MANIFEST, "\n".join(owned) + "\n")
@@ -359,6 +359,8 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue((release / "uninstall.py").is_file())
         self.assertTrue((release / shared.SHARED_MODULE).is_file())
         self.assertFalse((release / "install.sh").exists())
+        for plugin in shared.DENOISE_PLUGINS:
+            self.assertFalse((release / plugin).exists())
         removal.finish_uninstall(release / "uninstall.py", self.installed, self.state_path, helpers)
         self.assertTrue(extra.is_file())
         self.assertFalse((release / shared.SHARED_MODULE).exists())
@@ -487,7 +489,8 @@ class UninstallTests(unittest.TestCase):
         for name in ("install.py", "uninstall.py", shared.SHARED_MODULE):
             shutil.copyfile(repo / name, path / name)
         self.write(path / shared.APP, version)
-        self.write(path / "frame-mic-denoise.so", version)
+        for plugin in shared.DENOISE_PLUGINS:
+            self.write(path / plugin, version)
         self.write(path / "vendor/frame-updater/frame-update.sh", version)
         return path / "install.py"
 
@@ -569,6 +572,11 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(self.install_package(new), 0)
         self.assertEqual(self.binary.read_text(), "new version")
         self.assertEqual((self.denoise.parent / "frame-update.sh").read_text(), "new version")
+        compat = (self.denoise.parent / shared.FILTER_COMPAT_CONFIG).read_text()
+        for plugin, (_, node) in shared.DENOISE_PLUGINS.items():
+            self.assertEqual((self.home / ".local/lib" / shared.APP / plugin).read_text(), "new version")
+            self.assertIn(node, self.denoise.read_text())
+            self.assertEqual(node in compat, plugin == "frame-mic-denoise.so")
         self.assertEqual(len(list(current.parent.glob("release-*"))), 2)
 
     def test_enable_failure_restores_units_and_partially_written_enablement_links(self):

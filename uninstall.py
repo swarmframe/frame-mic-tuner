@@ -21,7 +21,8 @@ import install_shared as shared
 UNITS = (shared.PANEL, shared.FILTER, shared.UPDATE)
 PIPEWIRE = "pipewire.service"
 PIPEWIRE_PULSE = "pipewire-pulse.service"
-SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
+LEGACY_SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
+SETTINGS = LEGACY_SETTINGS | {shared.NOISE_MODE_KEY}
 STREAM_STATE_FILES = ("stream-properties", "stream-props", "stream-target")
 
 
@@ -145,7 +146,7 @@ def change_mute(path, muted):
 
 def tracker_start_ready(objects, pid):
     settings = shared.metadata(objects, "sm-settings")
-    if (settings is None or not SETTINGS <= settings.keys()
+    if (settings is None or not LEGACY_SETTINGS <= settings.keys()
             or not shared.tracker_ready(objects, pid) or not shared.tracker_graph_compatible(objects)):
         return False
 
@@ -429,7 +430,7 @@ def collected_paths(home, roots):
                 files.add(directory / unit)
                 trees.add(directory / (unit + ".d"))
         trees.update({config / shared.APP, data / shared.APP, cache / shared.APP, runtime / f"{shared.APP}-wireplumber"})
-        filter_configs.add(data / shared.APP / "frame-mic-denoise.conf")
+        filter_configs.update(data / shared.APP / name for name in (shared.FILTER_CONFIG, shared.FILTER_COMPAT_CONFIG))
         update_scripts.update({data / shared.APP / "frame-update.sh", cache / shared.APP / "update/frame-update.sh"})
     return files, trees, filter_configs, update_scripts
 
@@ -571,7 +572,7 @@ def uninstall(home, state_path, current, script):
                 if state["pulse_active"]:
                     shared.systemctl("restart", PIPEWIRE_PULSE, timeout=55)
             shared.wait_for_graph(native_audio, "native SteamOS audio with the Frame Mic Tuner filters removed")
-            shared.log("Verified SteamOS audio policy and removal of the four Frame Mic Tuner filter settings.")
+            shared.log("Verified SteamOS audio policy and removal of the Frame Mic Tuner filter settings.")
             shared.log("Preserved system default input and output preferences.")
             state["audio_reloaded"] = True
             shared.write_state(state_path, state)
@@ -616,6 +617,7 @@ def main():
     modes.add_argument("--record-config", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-started", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-active", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--run-filters", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     home, current, state_path = shared.user_paths()
 
@@ -631,6 +633,13 @@ def main():
             return 0 if shared.tracker_ready(shared.graph()) else 1
         except (shared.OperationError, ValueError):
             return 1
+
+    if args.run_filters:
+        settings = shared.metadata(shared.graph(), "sm-settings") or {}
+        config = args.run_filters if shared.NOISE_MODE_KEY in settings else args.run_filters.with_name(shared.FILTER_COMPAT_CONFIG)
+        plugins = home / ".local/lib" / shared.APP
+        os.environ["LADSPA_PATH"] = str(plugins)
+        os.execv("/usr/bin/pipewire", ["pipewire", "-c", str(config)])
 
     if args.set_mute is not None:
         with shared.operation_lock(home):

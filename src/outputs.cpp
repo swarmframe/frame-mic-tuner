@@ -369,19 +369,25 @@ bool writeDefaultNode(int nodeId, const std::string& nodeName, bool sink) {
 }
 
 NoiseMode noiseModeOf(bool ns, bool steady) {
-    if (steady) return NoiseMode::Steady;
+    if (steady) return NoiseMode::FftLegacy;
     return ns ? NoiseMode::Valve : NoiseMode::Off;
 }
 
-bool OutputProfile::sameSettings(const OutputProfile& other) const {
-    return echo == other.echo && autoGain == other.autoGain && ns == other.ns && std::fabs(nsVad - other.nsVad) < 0.5 &&
-           std::fabs(nsGrace - other.nsGrace) < 0.5 && steady == other.steady &&
-           std::fabs(steadyDb - other.steadyDb) < 0.5;
+const char* noiseModeName(NoiseMode mode) {
+    switch (mode) {
+        case NoiseMode::Off: return "off";
+        case NoiseMode::Valve: return "steamos-rnn";
+        case NoiseMode::FftLegacy: return "fft-legacy";
+        case NoiseMode::FftV2: return "fft-v2";
+        case NoiseMode::XiphRnn: return "xiphrnn";
+    }
+    return "off";
 }
 
-void OutputProfile::setNoiseMode(NoiseMode mode) {
-    ns = mode == NoiseMode::Valve;
-    steady = mode == NoiseMode::Steady;
+bool OutputProfile::sameSettings(const OutputProfile& other) const {
+    return echo == other.echo && autoGain == other.autoGain && mode == other.mode &&
+           std::fabs(nsVad - other.nsVad) < 0.5 && std::fabs(nsGrace - other.nsGrace) < 0.5 &&
+           std::fabs(steadyDb - other.steadyDb) < 0.5;
 }
 
 OutputProfile firstProfile(const std::string& key, const std::string& name) {
@@ -392,10 +398,8 @@ OutputProfile firstProfile(const std::string& key, const std::string& name) {
     // （ノイズ除去オフ = Valve のノイズ除去も、一定の雑音を消すも使わない）。自動音量調整はどちらもオン（SteamOS と同じ）
     profile.echo = profile.kind == OutputKind::Speaker;
     profile.autoGain = true;
-    profile.ns = false;
     profile.nsVad = kNsVadDefault;
     profile.nsGrace = kNsGraceDefault;
-    profile.steady = false;
     profile.steadyDb = kSteadyDbDefault;
     profile.keepAwake = keepAwakeDefault(key);
     return profile;

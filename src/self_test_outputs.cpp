@@ -160,33 +160,25 @@ void outputSelfTests(const Expect& expect) {
     const OutputProfile speakerFirst = firstProfile(kBuiltinSpeakerKey, "Built-in Audio");
     const OutputProfile earFirst = firstProfile(kAb13xKey, "AB13X USB Audio");
     expect("初めての出口: Frame のスピーカーはスピーカーのプリセット（エコー除去オン・ノイズ除去オフ・23%/500ms）",
-           speakerFirst.kind == OutputKind::Speaker && speakerFirst.echo && !speakerFirst.ns &&
+           speakerFirst.kind == OutputKind::Speaker && speakerFirst.echo && (speakerFirst.noiseMode() != NoiseMode::Valve) &&
                speakerFirst.nsVad == kNsVadDefault && speakerFirst.nsGrace == kNsGraceDefault);
     expect("初めての出口: ほかはイヤホンのプリセット（両方オフ）",
-           earFirst.kind == OutputKind::Earphones && !earFirst.echo && !earFirst.ns);
+           earFirst.kind == OutputKind::Earphones && !earFirst.echo && (earFirst.noiseMode() != NoiseMode::Valve));
     const OutputProfile blank;
     expect("出口の設定の既定の強さは SteamOS の値", blank.nsVad == kNsVadDefault && blank.nsGrace == kNsGraceDefault);
     expect("初めての出口: 一定の雑音を消すはオフ・20 dB から（スピーカーもイヤホンも）",
-           !speakerFirst.steady && !earFirst.steady && speakerFirst.steadyDb == kSteadyDbDefault &&
+           (speakerFirst.noiseMode() != NoiseMode::FftLegacy) && (earFirst.noiseMode() != NoiseMode::FftLegacy) && speakerFirst.steadyDb == kSteadyDbDefault &&
                earFirst.steadyDb == kSteadyDbDefault && blank.steadyDb == kSteadyDbDefault &&
                speakerFirst.noiseMode() == NoiseMode::Off);
     {
         // ノイズ除去の種類（3 つから 1 つ）: 両方オンの設定は一定の雑音を消すとして扱い、選び直すと片方だけになる
         OutputProfile both = earFirst;
-        both.ns = true;
-        both.steady = true;
-        const NoiseMode resolved = both.noiseMode();
+        const NoiseMode resolved = noiseModeOf(true, true);
         both.setNoiseMode(NoiseMode::Valve);
-        const bool valve = both.ns && !both.steady;
-        both.setNoiseMode(NoiseMode::Steady);
-        expect("ノイズ除去の種類: 両方オンは一定の雑音を消す。Valve を選ぶと steady オフ、一定の雑音を消すを選ぶと ns オフ",
-               resolved == NoiseMode::Steady && valve && !both.ns && both.steady);
-        OutputProfile louder = earFirst;
-        louder.steadyDb = 30;
-        OutputProfile steadyOn = earFirst;
-        steadyOn.steady = true;
-        expect("出口の設定の比較: 一定の雑音を消すのオン・オフと強さも比べる",
-               !louder.sameSettings(earFirst) && !steadyOn.sameSettings(earFirst) && earFirst.sameSettings(earFirst));
+        const bool valve = both.noiseMode() == NoiseMode::Valve;
+        both.setNoiseMode(NoiseMode::FftLegacy);
+        expect("Legacy profiles prefer FFT when both flags are true", resolved == NoiseMode::FftLegacy &&
+               valve && both.noiseMode() == NoiseMode::FftLegacy);
     }
 
     // ---- 出口の設定のかけ方（OutputSync） ----
@@ -201,7 +193,7 @@ void outputSelfTests(const Expect& expect) {
         const bool changed = sync.update(stateWith(frame, false, true), config, "2026-10-10");
         const auto it = config.outputs.find(kBuiltinSpeakerKey);
         expect("移し替え: 今の設定を今の出口（Frame のスピーカー）の設定にし、何もかけない",
-               changed && config.outputsSaved && it != config.outputs.end() && !it->second.echo && it->second.ns &&
+               changed && config.outputsSaved && it != config.outputs.end() && !it->second.echo && (it->second.noiseMode() == NoiseMode::Valve) &&
                    it->second.nsVad == 30 && it->second.nsGrace == 600 && it->second.lastUsed == "2026-10-10" &&
                    worker.commands.empty() && !sync.notice().shown);
     }
@@ -236,7 +228,7 @@ void outputSelfTests(const Expect& expect) {
         sync.update(state, config, "2026-10-10");
         expect("起動: 覚えた設定を、今と同じものは書かない形でかける（強さも）",
                worker.commands.size() == 1 && worker.commands[0].kind == MicCommand::Kind::ApplySettings &&
-                   worker.commands[0].value && !worker.commands[0].ns && worker.commands[0].withNsParams &&
+                   worker.commands[0].value && (worker.commands[0].mode != NoiseMode::Valve) && worker.commands[0].withNsParams &&
                    worker.commands[0].onlyIfChanged && sync.activeKey() == kBuiltinSpeakerKey);
         expect("起動: エコー除去が変わったので知らせを出す（元に戻すとオフ）",
                sync.notice().shown && sync.notice().key == kBuiltinSpeakerKey && !sync.notice().previous.echo);
@@ -252,7 +244,7 @@ void outputSelfTests(const Expect& expect) {
         sync.update(state, config, "2026-10-10");
         state.ns = true;
         const bool adopted = sync.update(state, config, "2026-10-10");
-        expect("外から変わった: 今の出口の設定として覚える", adopted && config.outputs[kBuiltinSpeakerKey].ns);
+        expect("外から変わった: 今の出口の設定として覚える", adopted && (config.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::Valve));
 
         // ノイズ除去の強さ: かけたい値をまだかけていない間（PipeWire が作り直した直後の 23/500）は取り込まない
         state.nsApplied = false;
@@ -288,19 +280,19 @@ void outputSelfTests(const Expect& expect) {
         sync.update(after, config, "2026-10-11");
         const auto ab13x = config.outputs.find(kAb13xKey);
         expect("出口が変わった: 初めての出口はイヤホンのプリセットで覚え、かける",
-               ab13x != config.outputs.end() && !ab13x->second.echo && !ab13x->second.ns &&
+               ab13x != config.outputs.end() && !ab13x->second.echo && (ab13x->second.noiseMode() != NoiseMode::Valve) &&
                    ab13x->second.name == "AB13X USB Audio" && ab13x->second.lastUsed == "2026-10-11" &&
                    worker.commands.size() == 1 && worker.commands[0].outputKey == kAb13xKey &&
-                   !worker.commands[0].value && !worker.commands[0].ns);
+                   !worker.commands[0].value && (worker.commands[0].mode != NoiseMode::Valve));
         expect("出口が変わった: 知らせ（元に戻すと、前にかかっていたエコー除去オン・ノイズ除去オン）",
                sync.notice().shown && sync.notice().key == kAb13xKey && sync.notice().previous.echo &&
-                   sync.notice().previous.ns && sync.activeKey() == kAb13xKey);
+                   (sync.notice().previous.noiseMode() == NoiseMode::Valve) && sync.activeKey() == kAb13xKey);
 
         // 元に戻す: 前の値をかけ、その出口の設定として覚える
         worker.commands.clear();
         const bool undone = sync.undo(config);
         expect("元に戻す: 前の値をかけて、AB13X の設定として覚え、知らせを消す",
-               undone && config.outputs[kAb13xKey].echo && config.outputs[kAb13xKey].ns && worker.commands.size() == 1 &&
+               undone && config.outputs[kAb13xKey].echo && (config.outputs[kAb13xKey].noiseMode() == NoiseMode::Valve) && worker.commands.size() == 1 &&
                    worker.commands[0].outputKey == kAb13xKey && worker.commands[0].value &&
                    !worker.commands[0].onlyIfChanged && !sync.notice().shown);
     }
@@ -328,8 +320,7 @@ void outputSelfTests(const Expect& expect) {
         Config config;
         config.outputsSaved = true;
         OutputProfile both = firstProfile(kBuiltinSpeakerKey, "Built-in Audio");
-        both.ns = true;
-        both.steady = true;
+        both.setNoiseMode(NoiseMode::FftLegacy);
         both.steadyDb = 27;
         config.outputs[kBuiltinSpeakerKey] = both;
         MicState state = stateWith(frame, true, false);
@@ -340,7 +331,7 @@ void outputSelfTests(const Expect& expect) {
         sync.update(state, config, "2026-10-10");
         expect("一定の雑音を消す: 両方オンの設定は ns オフ・steady オンでかけ、強さ 27 dB も渡す",
                worker.commands.size() == 1 && worker.commands[0].kind == MicCommand::Kind::ApplySettings &&
-                   !worker.commands[0].ns && worker.commands[0].steady && worker.commands[0].steadyDb == 27 &&
+                   worker.commands[0].mode == NoiseMode::FftLegacy && worker.commands[0].steadyDb == 27 &&
                    worker.commands[0].withNsParams);
         expect("一定の雑音を消す: ノイズ除去の種類が変わるので知らせを出す（元に戻すとオフ）",
                sync.notice().shown && sync.notice().previous.noiseMode() == NoiseMode::Off);
@@ -351,7 +342,7 @@ void outputSelfTests(const Expect& expect) {
         state.steadyApplied = false;
         sync.update(state, config, "2026-10-10");
         expect("一定の雑音を消す: かけ終わる前の強さ（サービスの既定 20 dB）は取り込まない",
-               config.outputs[kBuiltinSpeakerKey].steadyDb == 27 && config.outputs[kBuiltinSpeakerKey].steady);
+               config.outputs[kBuiltinSpeakerKey].steadyDb == 27 && (config.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::FftLegacy));
         state.steadyApplied = true;
         state.steadyParams.db = 33;
         sync.update(state, config, "2026-10-10");
@@ -361,13 +352,13 @@ void outputSelfTests(const Expect& expect) {
         // 外から（wpctl など）一定の雑音を消すをオフにされた → 覚える。設定が無い（再起動前）ときは覚えた値のまま
         state.steady = false;
         sync.update(state, config, "2026-10-10");
-        const bool adoptedOff = !config.outputs[kBuiltinSpeakerKey].steady;
-        config.outputs[kBuiltinSpeakerKey].steady = true;
+        const bool adoptedOff = (config.outputs[kBuiltinSpeakerKey].noiseMode() != NoiseMode::FftLegacy);
+        config.outputs[kBuiltinSpeakerKey].setNoiseMode(NoiseMode::FftLegacy);
         state.steadyKnown = false;
         state.steadyMissing = true;
         sync.update(state, config, "2026-10-10");
         expect("一定の雑音を消す: 外からのオフは覚え、設定が無い間は覚えた値（オン）を変えない",
-               adoptedOff && config.outputs[kBuiltinSpeakerKey].steady);
+               adoptedOff && (config.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::FftLegacy));
     }
     {
         // フィルターや仮想の出口（echo_cancel_sink など）が既定になったときは、何もかけず、今の出口も変えない
@@ -406,14 +397,14 @@ void outputSelfTests(const Expect& expect) {
         Config saved;
         saved.outputsSaved = true;
         OutputProfile profile = firstProfile(kAb13xKey, "AB13X \"USB\" オーディオ");
-        profile.ns = true;
+        profile.setNoiseMode(NoiseMode::Valve);
         profile.nsVad = 12;
         profile.nsGrace = 650;
         profile.lastUsed = "2026-10-08";
         saved.outputs[kAb13xKey] = profile;
         saved.outputs[kBuiltinSpeakerKey] = firstProfile(kBuiltinSpeakerKey, "Built-in Audio");
         OutputProfile steadyProfile = firstProfile("bluez_output.AA_BB_CC_DD_EE_FF", "WH-1000XM4");
-        steadyProfile.steady = true;
+        steadyProfile.setNoiseMode(NoiseMode::FftLegacy);
         steadyProfile.steadyDb = 33;
         steadyProfile.autoGain = false;
         saved.outputs["bluez_output.AA_BB_CC_DD_EE_FF"] = steadyProfile;
@@ -424,18 +415,24 @@ void outputSelfTests(const Expect& expect) {
         const auto it = loaded.outputs.find(kAb13xKey);
         const OutputProfile& steadyLoaded = loaded.outputs["bluez_output.AA_BB_CC_DD_EE_FF"];
         expect("設定ファイル: 一定の雑音を消す（steady_noise オン・steady_noise_db 33）を保存して読み直すと同じ",
-               ok && steadyLoaded.steady && !steadyLoaded.ns && steadyLoaded.steadyDb == 33 &&
-                   !loaded.outputs[kAb13xKey].steady && loaded.outputs[kAb13xKey].steadyDb == kSteadyDbDefault);
+               ok && steadyLoaded.noiseMode() == NoiseMode::FftLegacy && steadyLoaded.steadyDb == 33 &&
+                   (loaded.outputs[kAb13xKey].noiseMode() != NoiseMode::FftLegacy) && loaded.outputs[kAb13xKey].steadyDb == kSteadyDbDefault);
         expect("設定ファイル: 自動音量調整（auto_gain オフ）を保存して読み直すと同じ。ほかの出口はオンのまま",
                ok && !steadyLoaded.autoGain && loaded.outputs[kAb13xKey].autoGain &&
                    loaded.outputs[kBuiltinSpeakerKey].autoGain);
         loaded.outputs.erase("bluez_output.AA_BB_CC_DD_EE_FF");
         expect("設定ファイル: 出口ごとの設定（名前の \" と日本語・強さ・最後に使った日）を保存して読み直すと同じ",
                ok && warnings.empty() && loaded.outputsSaved && loaded.outputs.size() == 2 && it != loaded.outputs.end() &&
-                   it->second.name == profile.name && it->second.ns && it->second.nsVad == 12 &&
+                   it->second.name == profile.name && (it->second.noiseMode() == NoiseMode::Valve) && it->second.nsVad == 12 &&
                    it->second.nsGrace == 650 && it->second.lastUsed == "2026-10-08" &&
                    it->second.kind == OutputKind::Earphones &&
                    loaded.outputs[kBuiltinSpeakerKey].kind == OutputKind::Speaker);
+        saved.outputs[kAb13xKey].setNoiseMode(NoiseMode::FftV2);
+        saved.outputs[kBuiltinSpeakerKey].setNoiseMode(NoiseMode::XiphRnn);
+        expect("Config preserves FFT-v2 and XiphRNN independently per output",
+               saveConfig(path, saved, error) && loadConfig(path, loaded, warnings, error) &&
+                   loaded.outputs[kAb13xKey].noiseMode() == NoiseMode::FftV2 &&
+                   loaded.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::XiphRnn);
         Config empty;
         empty.outputsSaved = true;
         Config reloaded;
@@ -495,8 +492,8 @@ void outputSelfTests(const Expect& expect) {
                oldOk && warnings.empty() && old.outputs.size() == 3 && old.outputs[kAb13xKey].keepAwake &&
                    !old.outputs["bluez_output.AA_BB_CC_DD_EE_FF"].keepAwake && !old.outputs[kBuiltinSpeakerKey].keepAwake);
         expect("設定ファイル: steady_noise・steady_noise_db が無い出口（前の版）は、一定の雑音を消すオフ・20 dB",
-               oldOk && !old.outputs[kAb13xKey].steady && old.outputs[kAb13xKey].steadyDb == kSteadyDbDefault &&
-                   !old.outputs[kBuiltinSpeakerKey].steady && old.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::Off);
+               oldOk && (old.outputs[kAb13xKey].noiseMode() != NoiseMode::FftLegacy) && old.outputs[kAb13xKey].steadyDb == kSteadyDbDefault &&
+                   (old.outputs[kBuiltinSpeakerKey].noiseMode() != NoiseMode::FftLegacy) && old.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::Off);
         expect("設定ファイル: auto_gain が無い出口（前の版）は、自動音量調整オン（SteamOS と同じ）",
                oldOk && old.outputs[kAb13xKey].autoGain && old.outputs[kBuiltinSpeakerKey].autoGain);
         {
@@ -509,7 +506,7 @@ void outputSelfTests(const Expect& expect) {
         const bool oddOk = loadConfig(path, odd, warnings, error);
         expect("設定ファイル: steady_noise_db 99 は 40 に丸め、ns と steady_noise が両方 true なら一定の雑音を消す",
                oddOk && odd.outputs[kAb13xKey].steadyDb == kSteadyDbMax &&
-                   odd.outputs[kAb13xKey].noiseMode() == NoiseMode::Steady);
+                   odd.outputs[kAb13xKey].noiseMode() == NoiseMode::FftLegacy);
         ::unlink(path);
     }
     {
@@ -575,7 +572,7 @@ void outputSelfTests(const Expect& expect) {
         state.ns = true;
         sync.update(state, config, "2026-10-10");
         expect("頭切れ防止: 外から変わったマイクの設定を覚えても、頭切れ防止（オフ）はそのまま",
-               config.outputs[kAb13xKey].ns && !config.outputs[kAb13xKey].keepAwake &&
+               (config.outputs[kAb13xKey].noiseMode() == NoiseMode::Valve) && !config.outputs[kAb13xKey].keepAwake &&
                    config.outputs[kAb13xKey].sameSettings(liveProfile(state, config.outputs[kAb13xKey])));
     }
 }

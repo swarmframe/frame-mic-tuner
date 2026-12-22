@@ -1,7 +1,7 @@
 // ノイズ除去の確かめ（ctest の denoise）。
 // 一定の雑音（色の付いたホワイトノイズ）に、息のような短い雑音のかたまりと、声のような音（倍音のある音）を重ねて通し、
 // 「すき間の雑音は大きく下がる」「かたまりと声はほとんど削られない」「強さ 0 は素通し」を確かめる。
-#include "denoise/spectral_denoiser.h"
+#include "denoise/fft-legacy/spectral_denoiser.h"
 
 #include <algorithm>
 #include <cmath>

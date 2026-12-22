@@ -19,7 +19,7 @@
 -- エコー除去の予備が無い SteamOS（20261015 より前）では、0.3.3 までと同じく、名前の頭で見分けて全部の段を入れる
 -- （そのころの Valve の tracker も、マイクを使うアプリがいれば全部入れていた）
 -- - 「一定の雑音を消す」（Frame Mic Tuner のノイズ除去。frame-mic-denoise.conf を別プロセスで動かす）も、
---   frame-mic.steady-noise でオン・オフする。並びはいつもアプリ寄りの最後（エコー除去・Valve のノイズ除去の後ろ）。
+--   frame-mic.noise-mode で切り替える。並びはいつもアプリ寄りの最後（エコー除去・Valve のノイズ除去の後ろ）。
 --   WirePlumber は新しく来たフィルターを、ほかのフィルターの filter.smart.after に名前が無いかぎりマイク寄りに置くので、
 --   Valve のマイクのフィルターの after に名前を足す（filters メタデータ。Valve の設定ファイルは書き換えない）
 -- - 自動音量調整（frame-mic.auto-gain）: Valve のエコー除去には WebRTC の自動音量調整が入っていて、PipeWire の
@@ -30,8 +30,24 @@
 local BUILTIN_SOURCE = "alsa_input.platform-sound.HiFi__Mic__source"
 local BUILTIN_SOURCE_LOOPBACK = "alsa_loopback_device." .. BUILTIN_SOURCE
 -- 「一定の雑音を消す」のノードと smart filter の名前（contrib/denoise/frame-mic-denoise.conf）
-local DENOISE_SOURCE = "frame_mic_denoise_source"
-local DENOISE_FILTER = "frame-mic-tuner-denoise"
+local NS_FILTERS = {
+  [3] = { source = "frame_mic_denoise_source", name = "frame-mic-tuner-denoise" },
+  [4] = { source = "frame_mic_fft_v2_source", name = "frame-mic-tuner-fft-v2" },
+  [5] = { source = "frame_mic_xiphrnn_source", name = "frame-mic-tuner-xiphrnn" },
+}
+local ns_modes = {}
+local own_filters = {}
+for mode, filter in pairs (NS_FILTERS) do
+  ns_modes[filter.source] = mode
+  own_filters[filter.name] = true
+end
+
+local function noise_mode ()
+  local mode = Settings.get_int ("frame-mic.noise-mode")
+  if mode > 0 then return mode end
+  if Settings.get_boolean ("frame-mic.steady-noise") then return 3 end
+  return Settings.get_boolean ("frame-mic.noise-suppression") and 2 or 1
+end
 -- 自動音量調整なしのエコー除去のノードと、マイク側の smart filter の名前（同じファイル）
 local OWN_EC_SOURCE = "frame_mic_ec_source"
 local OWN_EC_SINK = "frame_mic_ec_sink"
@@ -95,8 +111,6 @@ local RULES = {
   echo_cancel_sink = { use = valve_ec_use, key = ECHO_KEY },
   [OWN_EC_SOURCE] = { use = own_ec_use, key = ECHO_KEY },
   [OWN_EC_SINK] = { use = own_ec_use, key = ECHO_KEY },
-  ns_source = { use = builtin_source, key = "frame-mic.noise-suppression" },
-  [DENOISE_SOURCE] = { use = builtin_source, key = "frame-mic.steady-noise" },
 }
 
 -- 予備が無いときの決まり（0.3.3 まで）: ノード名の頭から、どの設定でオン・オフするかを決める
@@ -108,12 +122,6 @@ local function legacy_rule_for (name)
   if name:find ("^echo_cancel") then
     return ECHO_KEY, function () return not own_ec_wanted () end
   end
-  if name:find ("^ns_") or name:find ("^dsp_") then
-    return "frame-mic.noise-suppression", nil
-  end
-  if name == DENOISE_SOURCE then
-    return "frame-mic.steady-noise", nil
-  end
   return nil, nil
 end
 
@@ -123,10 +131,13 @@ end
 -- つなぎ直すので）
 local function put_own_filters (metadata, node)
   local name = node.properties ["node.name"] or ""
-  if name == DENOISE_SOURCE or node.properties ["media.class"] ~= "Audio/Source" then
+  if ns_modes[name] or node.properties ["media.class"] ~= "Audio/Source" then
     return
   end
-  local add = { DENOISE_FILTER }
+  local add = {}
+  for mode = 3, 5 do
+    table.insert (add, NS_FILTERS[mode].name)
+  end
   if name == "eq_source" then
     table.insert (add, OWN_EC_FILTER)
   end
@@ -137,7 +148,7 @@ local function put_own_filters (metadata, node)
     local parsed = Json.Raw (original):parse ()
     if type (parsed) == "table" then
       for _, v in ipairs (parsed) do
-        if type (v) == "string" and v ~= DENOISE_FILTER and v ~= OWN_EC_FILTER then
+        if type (v) == "string" and not own_filters[v] and v ~= OWN_EC_FILTER then
           table.insert (names, v)
         end
       end
@@ -181,24 +192,29 @@ local function read_defaults ()
 end
 
 -- 1 つのフィルターを今の状態に合わせる
-local function apply_node (metadata, node)
-  local name = node.properties ["node.name"] or ""
-  local node_id = node.properties ["object.id"]
-
-  local enabled
-  if has_fallback () then
-    local rule = RULES [name]
-    enabled = state.stream_count > 0 and rule ~= nil and rule.use ()
-        and (rule.key == nil or Settings.get_boolean (rule.key))
-  else
-    local key, extra = legacy_rule_for (name)
-    enabled = state.stream_count > 0 and (key == nil or Settings.get_boolean (key))
-        and (extra == nil or extra ())
+local function node_enabled (name, mode, fallback)
+  if state.stream_count == 0 then return false end
+  if ns_modes[name] then
+    return builtin_source () and mode == ns_modes[name]
   end
-  put_own_filters (metadata, node)
-  local disabled = enabled and "false" or "true"
-  metadata:set (node_id, "filter.smart.disabled", "Spa:String:JSON", disabled)
-  return node_id, disabled
+  if name == "ns_source" then
+    return mode == 2 and (not fallback or builtin_source ())
+  end
+  if not fallback and (name:find ("^ns_") or name:find ("^dsp_")) then
+    return mode == 2
+  end
+  if fallback then
+    local rule = RULES[name]
+    return rule ~= nil and rule.use () and (rule.key == nil or Settings.get_boolean (rule.key))
+  end
+  local key, extra = legacy_rule_for (name)
+  return (key == nil or Settings.get_boolean (key)) and (extra == nil or extra ())
+end
+
+local function set_disabled (metadata, id, value)
+  if metadata:find (id, "filter.smart.disabled") ~= value then
+    metadata:set (id, "filter.smart.disabled", "Spa:String:JSON", value)
+  end
 end
 
 -- すべてのフィルターを今の状態に合わせる
@@ -210,13 +226,27 @@ local function apply_all ()
   read_defaults ()
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
+  local mode = noise_mode ()
+  local fallback = has_fallback ()
+  local enable = {}
+  -- Disable the previous route before enabling the new one.
   for node in filters_om:iterate () do
-    local node_id, disabled = apply_node (metadata, node)
+    local name = node.properties ["node.name"] or ""
+    local id = node.properties ["object.id"]
+    put_own_filters (metadata, node)
+    local enabled = node_enabled (name, mode, fallback)
+    if enabled then
+      table.insert (enable, id)
+    else
+      set_disabled (metadata, id, "true")
+    end
     if expected then
-      expected [node_id] = disabled
-      local name = node.properties ["node.name"]
+      expected[id] = enabled and "false" or "true"
       has_capture_filter = has_capture_filter or name == "echo_cancel_source" or name == "dsp_source"
     end
+  end
+  for _, id in ipairs (enable) do
+    set_disabled (metadata, id, "false")
   end
   if has_capture_filter then
     -- PipeWire と同期してから、書いた値をノードごとに読み返す。
@@ -261,39 +291,27 @@ SimpleEventHook {
   end
 }:register ()
 
-SimpleEventHook {
-  name = "frame-mic-stream-added",
-  interests = {
-    EventInterest {
-      Constraint { "event.type", "=", "node-added" },
-      Constraint { "media.class", "=", "Stream/Input/Audio" },
-      Constraint { "node.virtual", "!", "true" },
-    }
-  },
-  execute = function (event)
-    state.stream_count = state.stream_count + 1
-    if state.stream_count == 1 then
-      apply_all ()
+-- Track recording nodes by their live properties, including apps that were
+-- already recording when the tracker came up.
+local streams_om = ObjectManager {
+  Interest {
+    type = "node",
+    Constraint { "media.class", "=", "Stream/Input/Audio", type = "pw" },
+  }
+}
+local function read_streams ()
+  local count = 0
+  for node in streams_om:iterate () do
+    if node.properties ["node.virtual"] ~= "true" then
+      count = count + 1
     end
   end
-}:register ()
-
-SimpleEventHook {
-  name = "frame-mic-stream-removed",
-  interests = {
-    EventInterest {
-      Constraint { "event.type", "=", "node-removed" },
-      Constraint { "media.class", "=", "Stream/Input/Audio" },
-      Constraint { "node.virtual", "!", "true" },
-    }
-  },
-  execute = function (event)
-    state.stream_count = math.max (0, state.stream_count - 1)
-    if state.stream_count == 0 then
-      apply_all ()
-    end
-  end
-}:register ()
+  local changed = (count > 0) ~= (state.stream_count > 0)
+  state.stream_count = count
+  if changed then apply_all () end
+end
+streams_om:connect ("objects-changed", read_streams)
 
 filters_om:activate ()
 metadata_om:activate ()
+streams_om:activate ()

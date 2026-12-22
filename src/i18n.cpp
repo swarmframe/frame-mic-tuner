@@ -73,11 +73,11 @@ const UiText kEnglish = {
     "Strictness", "Lower lets more through", "Hold", "Sound kept after speech", "No effect while off", "Default",
     "Default: 23% · 500 ms (SteamOS)",
     // Fine-tune: noise filter type
-    "Voice only", "Steady noise", "Strength", "Too high muffles the voice",
+    "Built-in RNN", "FFT-Legacy", "FFT-v2", "XiphRNN", "XiphRNN (experimental)", "Strength", "Too high muffles the voice",
     "Keeps breath and whispers; only lowers steady sounds like air purifiers and fans", "Default: 20 dB",
-    "Restart the Frame to use Steady noise",
-    "The steady noise remover isn't running (frame-mic-tuner-denoise.service)",
-    "Steady noise", ", steady noise filter on", "Steady noise switch failed (wpctl)",
+    "Restart Frame to load noise filters",
+    "Noise filter unavailable",
+    "FFT-Legacy", ", FFT-Legacy", "Noise filter switch failed (wpctl)",
     "Can't change the steady noise filter (pw-cli)",
     // Fine-tune: echo cancel auto gain
     "Restart the Frame to switch Auto gain",
@@ -168,11 +168,11 @@ const UiText kSimplifiedChinese = {
     "人声门槛", "越低越容易收进轻声", "延长收音", "说完后还收音多久", "降噪已关闭", "恢复默认",
     "SteamOS 默认 23% · 500 ms",
     // 精细调整：噪声抑制的类型
-    "自带RNN", "FFT降噪", "降噪强度", "过高时声音会发闷",
+    "自带RNN", "FFT-Legacy", "FFT-v2", "XiphRNN", "XiphRNN（实验）", "降噪强度", "过高时声音会发闷",
     "压低风扇声等底噪，保留呼吸声和耳语", "默认 20 dB",
-    "重启 Frame 后可选 FFT降噪",
-    "FFT降噪暂不可用",
-    "FFT降噪", "・FFT降噪", "无法切换 FFT降噪",
+    "重启 Frame 后可用更多降噪模式",
+    "降噪暂不可用",
+    "FFT-Legacy", "・FFT-Legacy", "无法切换降噪模式",
     "无法调整降噪强度",
     // 精细调整：回声消除的自动增益
     "重启 Frame 后可切换自动增益",

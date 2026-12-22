@@ -1,7 +1,7 @@
 // ノイズ除去を wav ファイルに通す道具（試し聞き・測定用。リリースには入れない）。
 //   denoise-wav IN.wav OUT.wav [強さ dB]
 // IN は 16 bit PCM（2ch なら左右の平均）。OUT は 16 bit 1ch。遅れ（kFrame サンプル）は詰めてそろえる。
-#include "denoise/spectral_denoiser.h"
+#include "denoise/fft-legacy/spectral_denoiser.h"
 
 #include <algorithm>
 #include <cstdint>

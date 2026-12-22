@@ -3,3 +3,4 @@
 vendor/frame-updater/** text eol=lf
 vendor/frame-ui/** text eol=lf
 vendor/frame-apps/** text eol=lf
+src/denoise/xiphrnn/rnnoise/model/*.bin binary

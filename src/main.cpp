@@ -665,9 +665,9 @@ std::string describeProfile(const OutputProfile& p) {
     char text[352];
     const NoiseMode mode = p.noiseMode();
     std::snprintf(text, sizeof(text),
-                  "エコー除去%s・自動音量調整%s・ノイズ除去%s・%.0f%%/%.0fms・一定の雑音を消す%s・%.0fdB・頭切れ防止%s（%s、最後に使った日 %s）",
-                  p.echo ? "オン" : "オフ", p.autoGain ? "オン" : "オフ", mode == NoiseMode::Valve ? "オン" : "オフ", p.nsVad,
-                  p.nsGrace, mode == NoiseMode::Steady ? "オン" : "オフ", p.steadyDb, p.keepAwake ? "オン" : "オフ",
+                  "エコー除去%s・自動音量調整%s・ノイズ除去 %s・%.0f%%/%.0fms・FFT %.0fdB・頭切れ防止%s（%s、最後に使った日 %s）",
+                  p.echo ? "オン" : "オフ", p.autoGain ? "オン" : "オフ", noiseModeName(mode), p.nsVad,
+                  p.nsGrace, p.steadyDb, p.keepAwake ? "オン" : "オフ",
                   p.kind == OutputKind::Speaker ? "スピーカー" : "イヤホン", p.lastUsed.empty() ? "不明" : p.lastUsed.c_str());
     return text;
 }
@@ -729,17 +729,20 @@ void printState(const MicState& state) {
         std::printf("自動音量調整なしのエコー除去が動いていません（%s）。いまは Valve のエコー除去（自動音量調整あり）です\n",
                     kDenoiseServiceName);
     }
-    std::printf("ノイズ除去 (%s): %s\n", kNoiseSuppressionKey, onOff(state.nsKnown, state.ns));
-    std::printf("ノイズ除去の強さ: %s\n", describeNsParams(state.nsParams).c_str());
-    std::printf("一定の雑音を消す (%s): %s\n", kSteadyNoiseKey, steadyValueText(state, "オン（true）", "オフ（false）").c_str());
-    std::printf("一定の雑音を消す強さ: %s\n", describeSteadyParams(state.steadyParams).c_str());
-    if (state.nsKnown && state.ns && state.steadyKnown && state.steady) {
-        std::printf("ノイズ除去と一定の雑音を消すが両方オンです（パネルは一定の雑音を消すとして扱い、次にかけるときノイズ除去をオフにします）\n");
+    if (state.hasNoiseSelector) {
+        std::printf("ノイズ除去 (%s): %s\n", kNoiseModeKey, noiseModeName(state.noiseMode()));
+    } else {
+        std::printf("ノイズ除去 (%s): %s\n", kNoiseSuppressionKey, onOff(state.nsKnown, state.ns));
+        std::printf("FFT-Legacy (%s): %s\n", kSteadyNoiseKey, steadyValueText(state, "オン（true）", "オフ（false）").c_str());
+    }
+    std::printf("SteamOS RNN: %s\n", describeNsParams(state.nsParams).c_str());
+    if (isFft(state.noiseMode()) || !state.hasNoiseSelector) {
+        std::printf("FFT: %s\n", describeSteadyParams(state.steadyParams).c_str());
     }
     if (state.echoKnown && state.nsKnown) {
         // プリセット: イヤホン = エコー除去オフ・ノイズ除去オフ、スピーカー = エコー除去オン（自動音量調整オン）・ノイズ除去オフ
         // （ノイズ除去オフ = Valve のノイズ除去も、一定の雑音を消すも使わない）
-        const bool noise = state.ns || (state.steadyKnown && state.steady);
+        const bool noise = state.noiseMode() != NoiseMode::Off;
         const bool custom = noise || (state.echo && !state.gain);
         const char* preset = custom ? "細かく調整した設定（どちらのプリセットとも違う）"
                                     : (state.echo ? "スピーカー" : "イヤホン");
@@ -774,14 +777,12 @@ int runPrint(const Options& options) {
             case MicCommand::Kind::SetEcho: ok = writeSetting(kEchoCancelKey, command.value); break;
             case MicCommand::Kind::SetGain: ok = writeSetting(kAutoGainKey, command.value); break;
             case MicCommand::Kind::SetNs: {
-                // ノイズ除去と一定の雑音を消すは、どちらか 1 つ。オンにするときは、一定の雑音を消すが今オンなら先にオフにする
-                if (command.value) {
-                    MicState now;
-                    const CommandResult list = runCommand({"wpctl", "settings"});
-                    if (list.ok()) parseSettingsList(list.out, now);
-                    if (now.steadyKnown && now.steady && !writeSetting(kSteadyNoiseKey, false)) break;
+                const MicState now = readMicState(false);
+                if (command.value || now.noiseMode() == NoiseMode::Valve) {
+                    ok = writeNoiseMode(command.value ? NoiseMode::Valve : NoiseMode::Off, now) == MicError::None;
+                } else {
+                    ok = now.nsKnown;
                 }
-                ok = writeSetting(kNoiseSuppressionKey, command.value);
                 break;
             }
             case MicCommand::Kind::SetAutostart: ok = writeAutostart(command.value); break;
@@ -812,9 +813,9 @@ int runPrint(const Options& options) {
         if (!now.nodeKnown || !writeNsParams(now.nodeId, vad, grace)) writeError = MicError::WriteNsParams;
     }
     if (options.setSteady) {
-        // オンにするときは先にノイズ除去をオフにする（2 つが同時にオンにならないように）
-        bool ok = !options.steady || writeSetting(kNoiseSuppressionKey, false);
-        ok = ok && writeSetting(kSteadyNoiseKey, options.steady);
+        const MicState now = readMicState(false);
+        const bool ok = (options.steady || now.noiseMode() == NoiseMode::FftLegacy)
+            ? writeNoiseMode(options.steady ? NoiseMode::FftLegacy : NoiseMode::Off, now) == MicError::None : now.nsKnown;
         if (!ok) {
             writeError = MicError::WriteSteady;
             std::fprintf(stderr, "[一定の雑音] 切り替えられませんでした（設定 %s が無いときは、Frame の再起動が要ります）\n",
@@ -823,7 +824,8 @@ int runPrint(const Options& options) {
     }
     if (options.setSteadyDb) {
         // その場でかけるだけで、設定ファイルには保存しない
-        const SteadyParams now = readSteadyParams();
+        const NoiseMode mode = readMicState(false).noiseMode();
+        const SteadyParams now = readSteadyParams(isFft(mode) ? mode : NoiseMode::FftLegacy);
         if (!now.nodeKnown || !writeSteadyParams(now.nodeId, options.steadyDb)) {
             writeError = MicError::WriteSteadyDb;
             if (!now.nodeKnown) {
@@ -882,7 +884,7 @@ std::map<std::string, OutputProfile> fakeProfiles(int past) {
     ab13x.lastUsed = "2026-10-10";
     outputs[kFakeAb13xOut] = ab13x;
     OutputProfile bluetooth = firstProfile(kFakeBluetooth, "WH-1000XM4");
-    bluetooth.ns = true;
+    bluetooth.setNoiseMode(NoiseMode::Valve);
     bluetooth.lastUsed = "2026-10-09";
     outputs[kFakeBluetooth] = bluetooth;
     // 前に使った出口（いまはつながっていない）。日付の新しい順に並ぶ
@@ -905,7 +907,7 @@ std::map<std::string, OutputProfile> fakeProfiles(int past) {
         const auto& e = examples[i % 6];
         const std::string key = i < 6 ? std::string(e.key) : std::string(e.key) + "_" + std::to_string(i);
         OutputProfile p = firstProfile(key, i < 6 ? e.name : std::string(e.name) + " " + std::to_string(i / 6 + 1));
-        p.ns = e.ns;
+        p.setNoiseMode(noiseModeOf(e.ns, false));
         p.lastUsed = e.date;
         outputs[key] = p;
     }
@@ -926,6 +928,7 @@ MicState fakeState(const Options& options) {
     // --fake-echo を付けなければ、今の出口のプリセット（スピーカー = オン、イヤホン = オフ）に合わせる
     state.echo = options.fakeEchoGiven ? options.fakeEcho : !earphones;
     state.nsKnown = true;
+    state.hasNoiseSelector = !options.fakeSteadyMissing;
     state.ns = options.fakeNs && !options.fakeSteady;  // パネルと同じく、2 つはどちらか 1 つ
     // 自動音量調整の設定が無い（0.4.0 からの再起動前）なら、一定の雑音を消すも無い扱い（parseSettingsList と同じ）
     state.steadyMissing = options.fakeSteadyMissing || options.fakeGainMissing;
@@ -1017,10 +1020,10 @@ VoiceView fakeVoiceView(const Options& options) {
         auto clip = std::make_shared<VoiceClip>();
         clip->id = static_cast<uint64_t>(100 - i);
         clip->recordedAt = now - 90 * (i + 1);
-        clip->echoKnown = clip->nsKnown = true;
+        clip->echoKnown = true;
         clip->echo = echoes[i];
         clip->gain = gains[i];
-        clip->ns = nss[i];
+        clip->noiseMode = noiseModeOf(nss[i], i == 1);
         clip->outputKnown = true;
         clip->outputSpeaker = speakers[i];
         clip->outputName = speakers[i] ? "Built-in Audio" : "AB13X USB Audio";
@@ -1029,8 +1032,7 @@ VoiceView fakeVoiceView(const Options& options) {
         clip->nsParamsKnown = true;
         clip->nsVad = i == 3 ? 10.0 : kNsVadDefault;      // 4 件目は強さを変えて録った例
         clip->nsGrace = i == 3 ? 800.0 : kNsGraceDefault;
-        clip->steadyKnown = clip->steadyDbKnown = true;
-        clip->steady = i == 1;                            // 2 件目は一定の雑音を消すで録った例
+        clip->steadyDbKnown = true;
         clip->steadyDb = kSteadyDbDefault;
         clip->samples.assign(static_cast<size_t>(lengths[i] * kVoiceRate), 0);
         clip->wave.resize(kWaveBins);
@@ -1176,10 +1178,9 @@ int runDumpPng(const Options& options) {
                 OutputProfile& active = config.outputs[model.state.devices.defaultOutputKey];
                 active.echo = model.state.echo;
                 active.autoGain = !model.state.gainKnown || model.state.gain;
-                active.ns = model.state.ns;
+                active.setNoiseMode(model.state.noiseMode());
                 active.nsVad = model.state.nsParams.vad;
                 active.nsGrace = model.state.nsParams.grace;
-                active.steady = model.state.steady;
                 active.steadyDb = options.fakeSteadyDb;
                 model.activeOutputKey = model.state.devices.defaultOutputKey;
             }
@@ -1433,6 +1434,15 @@ int runSelfTest() {
                parseSettingFromList(list, kNoiseSuppressionKey, ns) && ns);
     {
         // 一定の雑音を消す: 一覧にある（入れて Frame を再起動した）とき・無い（再起動前）とき・切り替えの仕組みが無いとき
+        std::string nameList = list;
+        for (size_t at = nameList.find("- Id: "); at != std::string::npos; at = nameList.find("- Id: ", at + 1)) {
+            nameList.replace(at, 6, "- Name: ");
+        }
+        MicState selectedNoise;
+        parseSettingsList(nameList + "\n- Name: frame-mic.noise-mode\n  Value: 5\t[Saved: 5]\n", selectedNoise);
+        expect("Noise mode: read current value from older wpctl list format",
+               selectedNoise.echoKnown && selectedNoise.nsKnown && selectedNoise.hasNoiseSelector &&
+                   selectedNoise.noiseMode() == NoiseMode::XiphRnn);
         const std::string steadyLine = "\n- Id: frame-mic.steady-noise\n  Default: false\n  Value: true\t[Saved: true]\n";
         const std::string gainOnLine = "\n- Id: frame-mic.auto-gain\n  Default: true\n  Value: true\t[Saved: true]\n";
         MicState withSteady;
@@ -1514,7 +1524,7 @@ int runSelfTest() {
                steadyChain.chain[0].kind == ChainStage::Kind::Eq &&
                steadyChain.chain[1].kind == ChainStage::Kind::SteadyNoise &&
                steadyChain.chain[1].name == "frame_mic_denoise" &&
-               describeChain(steadyChain) == "マイク → EQ → 一定の雑音を消す → 出力");
+               describeChain(steadyChain) == "マイク → EQ → fft-legacy → 出力");
 
     // 自動音量調整オフのエコー除去（frame-mic-tracker.lua が Valve の echo_cancel の代わりに入れる）
     const std::string ownEchoLinks =
@@ -2017,23 +2027,25 @@ int runSelfTest() {
         expect("知らせ: 自動で切り替えたあとは「元に戻す」を出す", panel.buttonCenter(PanelAction::UndoSwitch, x, y));
     }
 
-    // ノイズ除去の種類（細かく調整）: 3 つの切り替え・一定の雑音を消すのバー・使えないとき
+    // Noise mode selector, mode-specific sliders and upgrade states.
     {
         MicPanel panel(fonts);
         Config config;
         config.tab = PanelTab::Fine;
         PanelModel model = loadedModel(false);
         model.state.steadyKnown = true;
+        model.state.hasNoiseSelector = true;
         model.state.steadyParams.nodeKnown = model.state.steadyParams.dbKnown = true;
         model.state.steadyParams.nodeId = 88;
         model.state.steadyParams.db = kSteadyDbDefault;
         panel.render(config, model);
         double x = 0.0;
         double y = 0.0;
-        const bool threeShown = panel.buttonCenter(PanelAction::NsOff, x, y) && panel.buttonCenter(PanelAction::NsOn, x, y) &&
-                                panel.buttonCenter(PanelAction::SteadyOn, x, y);
-        expect("ノイズ除去の種類: オフのときは 3 つを押せて、Valve のバー 2 本（灰色）と標準に戻すを出す",
-               threeShown && panel.trackCenter(PanelAction::NsVadSlider, x, y) &&
+        const bool fiveShown = panel.buttonCenter(PanelAction::NsOff, x, y) && panel.buttonCenter(PanelAction::NsOn, x, y) &&
+                                panel.buttonCenter(PanelAction::SteadyOn, x, y) && panel.buttonCenter(PanelAction::FftV2On, x, y) &&
+                                panel.buttonCenter(PanelAction::XiphRnnOn, x, y);
+        expect("Off shows five mode buttons and the muted RNN controls",
+               fiveShown && panel.trackCenter(PanelAction::NsVadSlider, x, y) &&
                    !panel.trackCenter(PanelAction::SteadySlider, x, y) && panel.buttonRect(PanelAction::NsReset).y == 514);
         panel.buttonCenter(PanelAction::SteadyOn, x, y);
         const PanelHit picked = panel.pointerDown(x, y, 0.0);
@@ -2087,15 +2099,30 @@ int runSelfTest() {
             fits = fits && r.w > 0 && r.x >= 50 && r.right() <= 666.5 && r.bottom() <= 568 && on.right() <= 666.5;
         }
         expect("一定の雑音を消す: どの言語でも標準に戻すと切り替えが左のカードの中に収まる", fits);
+        bool advancedModesFit = true;
+        for (const Language language : kLanguages) {
+            config.language = language;
+            model.state.noiseSelection = static_cast<int>(NoiseMode::FftV2);
+            panel.render(config, model);
+            advancedModesFit &= panel.trackCenter(PanelAction::SteadySlider, x, y);
+            const auto v2 = panel.buttonRect(PanelAction::FftV2On);
+            const auto xiph = panel.buttonRect(PanelAction::XiphRnnOn);
+            advancedModesFit &= v2.w > 0 && xiph.w > 0 && v2.right() <= xiph.x + 0.5 && xiph.right() <= 666.5;
+            model.state.noiseSelection = static_cast<int>(NoiseMode::XiphRnn);
+            panel.render(config, model);
+            advancedModesFit &= !panel.trackCenter(PanelAction::SteadySlider, x, y) &&
+                                !panel.trackCenter(PanelAction::NsVadSlider, x, y);
+        }
+        expect("Advanced noise modes fit both languages and show their own controls", advancedModesFit);
         expect("ノイズ除去の種類: 2 つの設定から決める（両方オンなら一定の雑音を消す）",
-               noiseModeOf(true, true) == NoiseMode::Steady && noiseModeOf(true, false) == NoiseMode::Valve &&
-                   noiseModeOf(false, true) == NoiseMode::Steady && noiseModeOf(false, false) == NoiseMode::Off);
-        const MicCommand toSteady = MicCommand::noiseMode(NoiseMode::Steady);
+               noiseModeOf(true, true) == NoiseMode::FftLegacy && noiseModeOf(true, false) == NoiseMode::Valve &&
+                   noiseModeOf(false, true) == NoiseMode::FftLegacy && noiseModeOf(false, false) == NoiseMode::Off);
+        const MicCommand toSteady = MicCommand::noiseMode(NoiseMode::FftLegacy);
         const MicCommand toValve = MicCommand::noiseMode(NoiseMode::Valve);
         const MicCommand toOff = MicCommand::noiseMode(NoiseMode::Off);
         expect("ノイズ除去の種類: 切り替えの書き込みは 2 つが同時にオンにならない形（Steady = ns オフ、Valve = steady オフ）",
-               toSteady.kind == MicCommand::Kind::SetNoiseMode && !toSteady.ns && toSteady.steady && toValve.ns &&
-                   !toValve.steady && !toOff.ns && !toOff.steady);
+               toSteady.kind == MicCommand::Kind::SetNoiseMode && toSteady.mode == NoiseMode::FftLegacy &&
+                   toValve.mode == NoiseMode::Valve && toOff.mode == NoiseMode::Off);
         MicState a = model.state;
         MicState b = a;
         b.steadyParams.db = 30;
@@ -2429,14 +2456,20 @@ int runOverlay(const Options& options) {
             changeViewedProfile([on](OutputProfile& p) { p.autoGain = on; });
             return;
         }
-        const NoiseMode mode = action == PanelAction::SteadyOn ? NoiseMode::Steady
-                               : action == PanelAction::NsOn   ? NoiseMode::Valve
-                                                               : NoiseMode::Off;
-        std::fprintf(stderr, "[操作] ノイズ除去: %s（%s）\n",
-                     mode == NoiseMode::Steady ? "一定の雑音を消す" : (mode == NoiseMode::Valve ? "Valve のノイズ除去" : "オフ"),
+        NoiseMode mode = NoiseMode::Off;
+        switch (action) {
+            case PanelAction::NsOn: mode = NoiseMode::Valve; break;
+            case PanelAction::SteadyOn: mode = NoiseMode::FftLegacy; break;
+            case PanelAction::FftV2On: mode = NoiseMode::FftV2; break;
+            case PanelAction::XiphRnnOn: mode = NoiseMode::XiphRnn; break;
+            default: break;
+        }
+        std::fprintf(stderr, "[操作] ノイズ除去: %s（%s）\n", noiseModeName(mode),
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
-        if (viewingLive()) writeViewed(MicCommand::noiseMode(mode));
-        changeViewedProfile([mode](OutputProfile& p) { p.setNoiseMode(mode); });
+        changeViewedProfile([&](OutputProfile& profile) {
+            if (viewingLive()) writeViewed(MicCommand::noiseMode(mode, profile.steadyDb));
+            profile.setNoiseMode(mode);
+        });
     };
     /**
      * 出口の「頭切れを防ぐ」だけを切り替えて保存する（音の出口を選ぶ画面の行のスイッチ）。
@@ -2612,6 +2645,8 @@ int runOverlay(const Options& options) {
             case PanelAction::GainOff:
             case PanelAction::NsOn:
             case PanelAction::NsOff:
+            case PanelAction::FftV2On:
+            case PanelAction::XiphRnnOn:
             case PanelAction::SteadyOn: applyToggle(action); break;
             case PanelAction::NsReset:
                 std::fprintf(stderr, "[操作] ノイズ除去の強さを標準に戻す\n");

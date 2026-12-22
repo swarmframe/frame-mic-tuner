@@ -74,15 +74,17 @@ OutputProfile readProfile(const JsonValue& object, const std::string& key, std::
     if (const JsonValue* echo = object.get("echo"); echo != nullptr && echo->isBool()) profile.echo = echo->boolean;
     // 自動音量調整（無い = 前の版の設定ファイル。firstProfile の既定のまま = オン。前の版は Valve のエコー除去だけだった）
     if (const JsonValue* gain = object.get("auto_gain"); gain != nullptr && gain->isBool()) profile.autoGain = gain->boolean;
-    if (const JsonValue* ns = object.get("ns"); ns != nullptr && ns->isBool()) profile.ns = ns->boolean;
+    const JsonValue* ns = object.get("ns");
     const JsonValue* vad = object.get("ns_vad_threshold_percent");
     if (vad != nullptr && vad->isNumber()) profile.nsVad = clampNsVad(vad->number);
     const JsonValue* grace = object.get("ns_vad_grace_ms");
     if (grace != nullptr && grace->isNumber()) profile.nsGrace = clampNsGrace(grace->number);
-    // 一定の雑音を消す（無い = 前の版の設定ファイル。firstProfile の既定のまま = オフ・20 dB）。
-    // ns と両方 true のときは、かけるときに一定の雑音を消すにする（OutputProfile::noiseMode）
-    if (const JsonValue* steady = object.get("steady_noise"); steady != nullptr && steady->isBool()) {
-        profile.steady = steady->boolean;
+    const JsonValue* steady = object.get("steady_noise");
+    profile.setNoiseMode(noiseModeOf(ns && ns->isBool() && ns->boolean, steady && steady->isBool() && steady->boolean));
+    if (const JsonValue* mode = object.get("noise_mode"); mode && mode->isString()) {
+        for (const NoiseMode value : {NoiseMode::Off, NoiseMode::Valve, NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::XiphRnn}) {
+            if (mode->text == noiseModeName(value)) profile.setNoiseMode(value);
+        }
     }
     const JsonValue* steadyDb = object.get("steady_noise_db");
     if (steadyDb != nullptr && steadyDb->isNumber()) profile.steadyDb = clampSteadyDb(steadyDb->number);
@@ -224,8 +226,9 @@ bool saveConfig(const std::string& path, const Config& config, std::string& erro
             out << (first ? "\n" : ",\n") << "    " << jsonString(entry.first) << ": {\"name\": " << jsonString(p.name)
                 << ", \"kind\": \"" << (p.kind == OutputKind::Speaker ? "speaker" : "earphones") << "\""
                 << ", \"echo\": " << (p.echo ? "true" : "false") << ", \"auto_gain\": " << (p.autoGain ? "true" : "false")
-                << ", \"ns\": " << (p.ns ? "true" : "false") << ", "
-                << numbers << ", \"steady_noise\": " << (p.steady ? "true" : "false") << steadyDb
+                << ", \"ns\": " << (p.noiseMode() == NoiseMode::Valve ? "true" : "false") << ", "
+                << numbers << ", \"steady_noise\": " << (p.noiseMode() == NoiseMode::FftLegacy ? "true" : "false") << steadyDb
+                << ", \"noise_mode\": " << jsonString(noiseModeName(p.noiseMode()))
                 << ", \"last_used\": " << jsonString(p.lastUsed)
                 << ", \"keep_awake\": " << (p.keepAwake ? "true" : "false") << "}";
             first = false;

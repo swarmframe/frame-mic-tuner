@@ -20,6 +20,14 @@ RELEASE_MANIFEST = ".frame-mic-tuner-release"
 SHARED_MODULE = "install_shared.py"
 PANEL = f"{APP}.service"
 FILTER = f"{APP}-denoise.service"
+FILTER_CONFIG = "frame-mic-denoise.conf"
+FILTER_COMPAT_CONFIG = "frame-mic-denoise-compat.conf"
+NOISE_MODE_KEY = "frame-mic.noise-mode"
+DENOISE_PLUGINS = {
+    "frame-mic-denoise.so": ("@PLUGIN_PATH@", "frame_mic_denoise_capture"),
+    "frame-mic-fft-v2.so": ("@FFT_V2_PATH@", "frame_mic_fft_v2_capture"),
+    "frame-mic-xiphrnn.so": ("@XIPHRNN_PATH@", "frame_mic_xiphrnn_capture"),
+}
 UPDATE = f"{APP}-update.service"
 WIREPLUMBER = "wireplumber.service"
 UNIT_TARGETS = {PANEL: ("steamvr.service",), FILTER: ("pipewire.service", WIREPLUMBER)}
@@ -264,8 +272,8 @@ def release_destinations(home, paths):
         f"{APP}-uninstall": home / ".local/bin" / f"{APP}-uninstall",
         f"{APP}.desktop": data / f"applications/{APP}.desktop",
         "frame-update.sh": data / APP / "frame-update.sh",
-        "frame-mic-denoise.so": home / ".local/lib" / APP / "frame-mic-denoise.so",
-        "frame-mic-denoise.conf": data / APP / "frame-mic-denoise.conf",
+        **{name: home / ".local/lib" / APP / name for name in DENOISE_PLUGINS},
+        **{name: data / APP / name for name in (FILTER_CONFIG, FILTER_COMPAT_CONFIG)},
         "frame-mic-tracker.lua": data / "wireplumber/scripts/frame-mic-tracker.lua",
         "90-frame-mic.conf": wp_dropin(paths["config"]),
     }
@@ -318,14 +326,14 @@ def release_files(directory):
     if manifest.is_symlink() or manifest.stat().st_uid != os.getuid():
         raise OperationError(f"Unexpected release manifest: {manifest}")
     names = {Path(name) for name in manifest.read_text(encoding="utf-8").splitlines()}
-    root_files = {APP, "frame-mic-denoise.so", "install.sh", "install.py", "uninstall.py", SHARED_MODULE,
+    root_files = {APP, *DENOISE_PLUGINS, "install.sh", "install.py", "uninstall.py", SHARED_MODULE,
                   "README.md", "README.sc.md", "LICENSE", "THIRD_PARTY_LICENSES.md", "CHANGELOG.md"}
     if not {Path("install.sh"), Path("uninstall.py"), Path(APP)} <= names:
         raise OperationError(f"Incomplete release manifest: {manifest}")
     for name in names:
         if not name.parts or name.is_absolute() or ".." in name.parts or not (
                 name.as_posix() in root_files or name.parts[0] == "contrib"
-                or name.as_posix() in ("vendor/frame-updater/frame-update.sh", "third_party/openvr/LICENSE")):
+                or name.as_posix() in ("vendor/frame-updater/frame-update.sh", "third_party/openvr/LICENSE", "third_party/rnnoise/COPYING")):
             raise OperationError(f"Unexpected release path: {name}")
         if (directory / name).parent.resolve() != (directory / name).parent:
             raise OperationError(f"Unexpected symlink in extracted release: {name}")

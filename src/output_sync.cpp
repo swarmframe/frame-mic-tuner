@@ -44,9 +44,9 @@ bool touch(OutputProfile& profile, const std::string& today) {
 std::string describe(const OutputProfile& p) {
     char text[192];
     const NoiseMode mode = p.noiseMode();
-    std::snprintf(text, sizeof(text), "エコー除去%s・自動音量%s・ノイズ除去%s・%.0f%%/%.0fms・一定の雑音%s・%.0fdB",
-                  p.echo ? "オン" : "オフ", p.autoGain ? "オン" : "オフ", mode == NoiseMode::Valve ? "オン" : "オフ", p.nsVad,
-                  p.nsGrace, mode == NoiseMode::Steady ? "オン" : "オフ", p.steadyDb);
+    std::snprintf(text, sizeof(text), "エコー除去%s・自動音量%s・ノイズ除去 %s・%.0f%%/%.0fms・FFT %.0fdB",
+                  p.echo ? "オン" : "オフ", p.autoGain ? "オン" : "オフ", noiseModeName(mode), p.nsVad,
+                  p.nsGrace, p.steadyDb);
     return text;
 }
 
@@ -78,14 +78,17 @@ OutputProfile liveProfile(const MicState& state, const OutputProfile& base) {
     if (state.echoKnown) live.echo = state.echo;
     // 自動音量調整: 設定が無い（Frame をまだ再起動していない）ときは覚えた値のまま
     if (state.gainKnown) live.autoGain = state.gain;
-    if (state.nsKnown) live.ns = state.ns;
+    if (state.nsKnown && (state.hasNoiseSelector ||
+                          (base.noiseMode() != NoiseMode::FftV2 && base.noiseMode() != NoiseMode::XiphRnn &&
+                           (!state.steadyMissing || base.noiseMode() != NoiseMode::FftLegacy)))) {
+        live.setNoiseMode(state.noiseMode());
+    }
     if (state.nsParams.vadKnown && state.nsParams.graceKnown) {
         live.nsVad = clampNsVad(state.nsParams.vad);
         live.nsGrace = clampNsGrace(state.nsParams.grace);
     }
     // 一定の雑音を消す: 設定が無い（Frame をまだ再起動していない）ときは覚えた値のまま。
     // 強さは、かけたい値をかけ終えたあとの読み返しだけ（サービスが起動し直した直後の既定値を取り込まない）
-    if (state.steadyKnown) live.steady = state.steady;
     if (state.steadyParams.dbKnown && state.steadyApplied) live.steadyDb = clampSteadyDb(state.steadyParams.db);
     return live;
 }
@@ -216,7 +219,6 @@ bool OutputSync::undo(Config& config) {
     OutputProfile& profile = it->second;
     profile.echo = notice_.previous.echo;
     profile.autoGain = notice_.previous.autoGain;
-    profile.ns = notice_.previous.ns;
     profile.nsVad = notice_.previous.nsVad;
     profile.nsGrace = notice_.previous.nsGrace;
     profile.setNoiseMode(notice_.previous.noiseMode());

@@ -1,0 +1,8 @@
+/* SPDX-License-Identifier: MIT */
+.section .rodata
+.p2align 6
+.global frame_mic_xiphrnn_model
+.hidden frame_mic_xiphrnn_model
+frame_mic_xiphrnn_model:
+.incbin "@RNNOISE_MODEL@"
+.section .note.GNU-stack,""

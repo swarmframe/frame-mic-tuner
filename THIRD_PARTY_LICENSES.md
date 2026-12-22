@@ -76,7 +76,11 @@ The build links dynamically against these libraries, which are already installed
 
 cairo is only linked dynamically, which keeps its LGPL option satisfied.
 
-The steady-noise remover (`frame-mic-denoise.so`, from `src/denoise/`) is this project's own code. It is a LADSPA 1.1 plugin: the plugin interface's structures and constants are declared in `src/denoise/ladspa_denoise.cpp` to match that format, and no code or header from the LADSPA SDK is included. It is loaded by PipeWire's filter-chain module (`/usr/bin/pipewire`, already on the headset).
+The FFT-Legacy and FFT-v2 LADSPA plugins use project code. FFT-Legacy preserves the three original source files from tag `v0.4.1`. The LADSPA 1.1 ABI declarations are written in the repository.
+
+## Bundled Xiph RNNoise
+
+The `frame-mic-xiphrnn.so` plugin embeds the Xiph RNNoise C runtime from commit `70f1d256acd4b34a572f999a05c87bf00b67730d` and the matching model bytes from the Echoless snapshot. The release contains the BSD-3-Clause license at `third_party/rnnoise/COPYING`. The source copy includes the model origin and checksum. [License](src/denoise/xiphrnn/rnnoise/COPYING) · [Provenance](src/denoise/xiphrnn/rnnoise/UPSTREAM.zh-CN.md)
 
 ## Not bundled: font
 

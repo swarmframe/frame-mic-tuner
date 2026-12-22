@@ -3,7 +3,7 @@ set(version_file "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_file}")
 file(READ "${version_file}" app_version)
 string(STRIP "${app_version}" app_version)
-project(frame-mic-tuner VERSION "${app_version}" LANGUAGES CXX)
+project(frame-mic-tuner VERSION "${app_version}" LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -86,10 +86,41 @@ set_target_properties(frame-mic-tuner PROPERTIES
 install(TARGETS frame-mic-tuner RUNTIME DESTINATION bin)
 
 # 一定の雑音だけを引くノイズ除去（LADSPA プラグイン。別プロセスの PipeWire filter-chain が読む）
-add_library(frame-mic-denoise MODULE src/denoise/ladspa_denoise.cpp src/denoise/spectral_denoiser.cpp)
+add_library(frame-mic-denoise MODULE src/denoise/fft-legacy/ladspa_denoise.cpp src/denoise/fft-legacy/spectral_denoiser.cpp)
 set_target_properties(frame-mic-denoise PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_include_directories(frame-mic-denoise PRIVATE src)
 target_compile_options(frame-mic-denoise PRIVATE -Wall -Wextra)
+
+add_library(frame-mic-fft-v2 MODULE src/denoise/fft-v2/ladspa_denoise.cpp src/denoise/fft-v2/spectral_denoiser.cpp)
+set_target_properties(frame-mic-fft-v2 PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+target_compile_options(frame-mic-fft-v2 PRIVATE -Wall -Wextra)
+
+set(rnnoise "${CMAKE_CURRENT_SOURCE_DIR}/src/denoise/xiphrnn/rnnoise")
+set(RNNOISE_MODEL "${rnnoise}/model/weights_blob.bin")
+file(SIZE "${RNNOISE_MODEL}" rnnoise_model_size)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RNNOISE_MODEL}")
+configure_file(src/denoise/xiphrnn/model.S.in xiphrnn-model.S @ONLY)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/xiphrnn-model.S" PROPERTIES OBJECT_DEPENDS "${RNNOISE_MODEL}")
+add_library(frame-mic-xiphrnn MODULE
+  src/denoise/xiphrnn/ladspa_xiphrnn.cpp "${CMAKE_CURRENT_BINARY_DIR}/xiphrnn-model.S"
+  ${rnnoise}/src/denoise.c
+  ${rnnoise}/src/rnn.c
+  ${rnnoise}/src/pitch.c
+  ${rnnoise}/src/kiss_fft.c
+  ${rnnoise}/src/celt_lpc.c
+  ${rnnoise}/src/nnet.c
+  ${rnnoise}/src/nnet_default.c
+  ${rnnoise}/src/rnnoise_model.c
+  ${rnnoise}/src/parse_lpcnet_weights.c
+  ${rnnoise}/src/rnnoise_tables.c
+)
+set_target_properties(frame-mic-xiphrnn PROPERTIES PREFIX "" C_STANDARD 99 C_STANDARD_REQUIRED TRUE
+                      C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
+target_include_directories(frame-mic-xiphrnn PRIVATE "${rnnoise}/include" "${rnnoise}/src")
+target_compile_definitions(frame-mic-xiphrnn PRIVATE RNNOISE_BUILD RNNOISE_EXPORT= USE_WEIGHTS_FILE DISABLE_DEBUG_FLOAT
+                           FRAME_MIC_RNNOISE_MODEL_SIZE=${rnnoise_model_size})
+target_compile_options(frame-mic-xiphrnn PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>)
+target_link_libraries(frame-mic-xiphrnn PRIVATE m)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -102,12 +133,18 @@ if(BUILD_TESTING)
     set_property(TARGET rgba-test PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
   endif()
   add_test(NAME rgba COMMAND rgba-test)
-  add_executable(denoise-test tests/denoise_test.cpp src/denoise/spectral_denoiser.cpp)
+  add_executable(denoise-test tests/denoise_test.cpp src/denoise/fft-legacy/spectral_denoiser.cpp)
   target_include_directories(denoise-test PRIVATE src)
   target_compile_options(denoise-test PRIVATE -Wall -Wextra)
   add_test(NAME denoise COMMAND denoise-test)
+  add_executable(ladspa-denoise-test tests/ladspa_denoise_test.cpp)
+  target_include_directories(ladspa-denoise-test PRIVATE src)
+  target_compile_options(ladspa-denoise-test PRIVATE -Wall -Wextra)
+  target_link_libraries(ladspa-denoise-test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME ladspa-denoise COMMAND ladspa-denoise-test
+    $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v2> $<TARGET_FILE:frame-mic-xiphrnn>)
   # 試し聞き・測定用に wav を通す道具（リリースには入れない）
-  add_executable(denoise-wav tests/denoise_wav.cpp src/denoise/spectral_denoiser.cpp)
+  add_executable(denoise-wav tests/denoise_wav.cpp src/denoise/fft-legacy/spectral_denoiser.cpp)
   target_include_directories(denoise-wav PRIVATE src)
   target_compile_options(denoise-wav PRIVATE -Wall -Wextra)
 endif()

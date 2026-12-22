@@ -139,15 +139,10 @@ enum class OutputKind {
     Earphones,  ///< それ以外（イヤホン・ヘッドホン。エコー除去オフ・ノイズ除去オフから始める）
 };
 
-/**
- * ノイズ除去の種類（画面では 3 つから 1 つを選ぶ）。WirePlumber の設定 2 つ（frame-mic.noise-suppression と
- * frame-mic.steady-noise）の組み合わせで表す。両方オンのときは「一定の雑音を消す」として扱う。
- */
-enum class NoiseMode {
-    Off,     ///< どちらも使わない
-    Valve,   ///< Valve のノイズ除去（声以外を消す。息やささやき声も消える）
-    Steady,  ///< Frame Mic Tuner の「一定の雑音を消す」（空気清浄機・ファンなど。息やささやき声は残す）
-};
+// Values match frame-mic.noise-mode. Zero delegates to older boolean settings.
+enum class NoiseMode { Off = 1, Valve, FftLegacy, FftV2, XiphRnn };
+constexpr bool isFft(NoiseMode mode) { return mode == NoiseMode::FftLegacy || mode == NoiseMode::FftV2; }
+const char* noiseModeName(NoiseMode mode);
 
 /**
  * 2 つの設定からノイズ除去の種類を決める（両方オンなら「一定の雑音を消す」）。
@@ -163,10 +158,9 @@ struct OutputProfile {
     OutputKind kind = OutputKind::Earphones;
     bool echo = false;                    ///< エコー除去
     bool autoGain = true;                 ///< エコー除去の自動音量調整（キーは auto_gain。エコー除去がオフなら効かない）
-    bool ns = false;                      ///< Valve のノイズ除去
+    NoiseMode mode = NoiseMode::Off;
     double nsVad = 23.0;                  ///< ノイズ除去の判定の厳しさ（%）
     double nsGrace = 500.0;               ///< ノイズ除去の余韻（ms）
-    bool steady = false;                  ///< 一定の雑音を消す（キーは steady_noise）
     double steadyDb = 20.0;               ///< 一定の雑音を消す強さ（dB。キーは steady_noise_db）
     std::string lastUsed;                 ///< 最後に使った日（YYYY-MM-DD、ローカル時刻。空 = 分からない）
     bool keepAwake = false;               ///< 音の頭切れを防ぐ（聞こえない音を流し続ける。keep_awake.h）
@@ -176,14 +170,8 @@ struct OutputProfile {
      */
     bool sameSettings(const OutputProfile& other) const;
 
-    /** @return ノイズ除去の種類（ns と steady が両方オンなら Steady） */
-    NoiseMode noiseMode() const { return noiseModeOf(ns, steady); }
-
-    /**
-     * ノイズ除去の種類を決める（ns と steady を、ほかの 1 つがオフになる形で書き換える）。
-     * @param mode 種類
-     */
-    void setNoiseMode(NoiseMode mode);
+    NoiseMode noiseMode() const { return mode; }
+    void setNoiseMode(NoiseMode value) { mode = value; }
 };
 
 /**

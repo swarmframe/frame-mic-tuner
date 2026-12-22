@@ -41,6 +41,8 @@ enum class PanelAction {
     GainOff,          ///< エコー除去の自動音量調整: オフ
     NsOn,             ///< ノイズ除去の種類: Valve のノイズ除去（声以外を消す）
     NsOff,            ///< ノイズ除去の種類: オフ
+    FftV2On,
+    XiphRnnOn,
     SteadyOn,         ///< ノイズ除去の種類: 一定の雑音を消す（Frame Mic Tuner のもの）
     NsVadSlider,      ///< 判定の厳しさのバー（押したところへ飛び、そのままドラッグ）
     NsGraceSlider,    ///< 余韻のバー

@@ -193,7 +193,7 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
     guard = paths["config"] / shared.TRACKER_GUARD
     contrib = source / "contrib"
     denoise = contrib / "denoise"
-    filter_conf = paths["data"] / shared.APP / "frame-mic-denoise.conf"
+    filter_conf = paths["data"] / shared.APP / shared.FILTER_CONFIG
     config_path = json.dumps(str(filter_conf), ensure_ascii=False)[1:-1].replace("%", "%%")
     panel_text = (contrib / shared.PANEL).read_text(encoding="utf-8")
     filter_text = (denoise / shared.FILTER).read_text(encoding="utf-8").replace("@CONFIG_PATH@", config_path)
@@ -243,10 +243,14 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
         if tracker_active:
             shared.systemctl("restart" if unit_changed or denoise_changed else "start", shared.FILTER)
             shared.systemctl("is-active", "--quiet", shared.FILTER)
-            shared.wait_for_graph(
-                lambda objects: any(shared.node_props(obj).get("node.name") == "frame_mic_denoise_capture"
-                                    for obj in objects),
-                f"the {shared.FILTER} PipeWire node", timeout=5)
+            def filters_present(objects):
+                names = {shared.node_props(obj).get("node.name") for obj in objects}
+                settings = shared.metadata(objects, "sm-settings") or {}
+                expected = ([node for _, node in shared.DENOISE_PLUGINS.values()]
+                            if shared.NOISE_MODE_KEY in settings else [shared.DENOISE_PLUGINS["frame-mic-denoise.so"][1]])
+                return set(expected) <= names
+
+            shared.wait_for_graph(filters_present, f"the {shared.FILTER} PipeWire nodes", timeout=5)
         else:
             shared.systemctl("stop", shared.FILTER)
             shared.log("Noise removal will start when the custom microphone tracker is ready.")
@@ -297,7 +301,7 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
         f"{shared.APP}-uninstall": source / "uninstall.py",
         shared.SHARED_MODULE: source / shared.SHARED_MODULE,
         "frame-update.sh": source / "vendor/frame-updater/frame-update.sh",
-        "frame-mic-denoise.so": build / "frame-mic-denoise.so",
+        **{name: build / name for name in shared.DENOISE_PLUGINS},
         "frame-mic-tracker.lua": tracker / "frame-mic-tracker.lua",
         **{f"{shared.APP}-{size}.png": contrib / f"icons/{shared.APP}-{size}.png" for size in (48, 128, 256)},
     }
@@ -313,13 +317,17 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
             shared.run("desktop-file-validate", str(release / desktop))
         except shared.OperationError as error:
             shared.log(str(error))
-    filter_conf = "frame-mic-denoise.conf"
-    (release / filter_conf).write_text((denoise / filter_conf).read_text(encoding="utf-8")
-                                      .replace("@PLUGIN_PATH@", str(destinations["frame-mic-denoise.so"])),
-                                      encoding="utf-8")
+    template = (denoise / shared.FILTER_CONFIG).read_text(encoding="utf-8")
+    extra_filters = (denoise / "extra-noise-filters.conf").read_text(encoding="utf-8")
+    # A running pre-upgrade WirePlumber tracker can still use the original node.
+    for name, extra in ((shared.FILTER_CONFIG, extra_filters), (shared.FILTER_COMPAT_CONFIG, "")):
+        config = template.replace("@EXTRA_NS_MODULES@", extra)
+        for plugin, (placeholder, _) in shared.DENOISE_PLUGINS.items():
+            config = config.replace(f'"{placeholder}"', json.dumps(str(destinations[plugin]), ensure_ascii=False))
+        (release / name).write_text(config, encoding="utf-8")
     denoise_changed = any(not destinations[name].is_file() or
                           destinations[name].read_bytes() != (release / name).read_bytes()
-                          for name in (filter_conf, "frame-mic-denoise.so"))
+                          for name in (shared.FILTER_CONFIG, shared.FILTER_COMPAT_CONFIG, *shared.DENOISE_PLUGINS))
     known_destinations = [shared.release_destinations(home, {key: Path(value) for key, value in root.items()})
                           for root in state["roots"]]
     shared.check_tracker_fragment(shared.wp_dropin(paths["config"]))

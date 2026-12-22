@@ -34,8 +34,10 @@ python3 -B -m unittest discover -s tests
 # 安定版 SteamOS（glibc 2.39）でも起動するか: 要求する glibc の版が 2.38 を超えていたら止める
 # （ベータの Frame でビルドすると、関数によっては新しい版につながる。0.3.6 の前に log10f が GLIBC_2.43 になった）
 max_glibc="2.38"
+plugins=(frame-mic-denoise.so frame-mic-fft-v2.so frame-mic-xiphrnn.so)
 # 実行ファイルと、ノイズ除去のプラグイン（frame-mic-denoise.so）の両方を確かめる
-for built in "$build_dir/$name" "$build_dir/frame-mic-denoise.so"; do
+for artifact in "$name" "${plugins[@]}"; do
+    built="$build_dir/$artifact"
     need_glibc="$(objdump -T "$built" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
     if [[ -z "$need_glibc" ]]; then
         echo "Could not read the glibc versions from $built (objdump -T)" >&2
@@ -61,8 +63,10 @@ mkdir -p "$root/contrib/icons" "$root/contrib/wireplumber" "$root/contrib/denois
 install -m755 "$build_dir/$name" "$root/$name"
 strip "$root/$name"
 # 一定の雑音を消すノイズ除去（LADSPA プラグインと、それを動かす PipeWire の設定・systemd のユニット）
-install -m644 "$build_dir/frame-mic-denoise.so" "$root/frame-mic-denoise.so"
-strip "$root/frame-mic-denoise.so"
+for plugin in "${plugins[@]}"; do
+    install -m644 "$build_dir/$plugin" "$root/$plugin"
+    strip "$root/$plugin"
+done
 install -m644 contrib/denoise/* "$root/contrib/denoise/"
 install -m755 install.sh install.py uninstall.py "$root/"
 install -m644 install_shared.py "$root/"
@@ -71,6 +75,7 @@ install -m644 "contrib/$name.service" "contrib/$name.desktop" contrib/config.exa
 install -m644 contrib/icons/*.png "$root/contrib/icons/"
 install -m644 contrib/wireplumber/* "$root/contrib/wireplumber/"
 install -Dm644 third_party/openvr/LICENSE "$root/third_party/openvr/LICENSE"
+install -Dm644 src/denoise/xiphrnn/rnnoise/COPYING "$root/third_party/rnnoise/COPYING"
 # install.sh が ~/.local/share/frame-mic-tuner/ に入れる更新スクリプト（cpp/*・python/* は不要。パネルにはもう埋め込み済み）
 install -m755 vendor/frame-updater/frame-update.sh "$root/vendor/frame-updater/"
 

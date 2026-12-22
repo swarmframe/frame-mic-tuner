@@ -29,13 +29,10 @@ struct VoiceClip {
     bool echoKnown = false;       ///< 録ったときの設定
     bool echo = false;
     bool gain = true;             ///< 録ったときにエコー除去の自動音量調整がかかっていたか（オフでも、自動音量調整なしの方が動いていなければ true）
-    bool nsKnown = false;
-    bool ns = false;
+    NoiseMode noiseMode = NoiseMode::Off;
     bool nsParamsKnown = false;   ///< 録ったときのノイズ除去の強さが読めていたか
     double nsVad = 0.0;           ///< 判定の厳しさ（%）
     double nsGrace = 0.0;         ///< 余韻（ms）
-    bool steadyKnown = false;     ///< 録ったときの「一定の雑音を消す」
-    bool steady = false;
     bool steadyDbKnown = false;   ///< 録ったときの消す強さが読めていたか
     double steadyDb = 0.0;        ///< 消す強さ（dB）
     bool outputKnown = false;     ///< 録ったときの音の出口が分かっているか
