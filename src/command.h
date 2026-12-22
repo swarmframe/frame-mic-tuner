@@ -31,7 +31,7 @@ struct CommandResult {
  */
 CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs = 2000);
 
-/** The installed helper records previous system audio preferences before changing them. */
+/** The installed helper records microphone mute changes and app-owned configuration paths. */
 std::string audioPreferencesHelper();
 
 /**

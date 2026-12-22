@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -22,12 +23,16 @@ class UninstallTests(unittest.TestCase):
         self.dropin = removal.wp_dropin(self.paths["config"])
         self.denoise = self.paths["data"] / removal.APP / "frame-mic-denoise.conf"
         self.cache = self.paths["cache"] / removal.APP / "update.log"
-        for file in (self.script, self.installed, self.binary, self.config, self.denoise, self.cache):
+        self.catalog = self.cache.parent / "apps.json"
+        self.icon = self.cache.parent / "icons/companion.png"
+        for file in (self.script, self.installed, self.binary, self.config, self.denoise, self.cache,
+                     self.catalog, self.icon):
             self.write(file, "application file\n")
         self.write(self.dropin, "custom.frame-mic-tracker\n")
         self.shared = self.paths["cache"] / "frame-apps/apps.json"
         self.write(self.shared, "shared cache\n")
         self.system_calls = []
+        self.pulse_active = False
         for name, fake in (
                 ("systemctl", self.fake_systemctl), ("stop_unit", lambda unit: self.system_calls.append(("stop", unit))),
                 ("disable_unit", lambda unit: self.system_calls.append(("disable", unit))),
@@ -55,7 +60,8 @@ class UninstallTests(unittest.TestCase):
 
     def fake_systemctl(self, *args, **kwargs):
         self.system_calls.append(args)
-        return SimpleNamespace(stdout="")
+        status = 3 if args == ("is-active", "--quiet", removal.PIPEWIRE_PULSE) and not self.pulse_active else 0
+        return SimpleNamespace(stdout="", returncode=status)
 
     def run_uninstall(self):
         removal.uninstall(self.home, self.state_path, self.paths, self.script)
@@ -73,7 +79,7 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(streams.read_text(), "[stream-props]\nAudio/Sink:application.name:game={}\n")
         self.assertTrue(self.shared.is_file())
         for path in (self.script, self.installed, self.binary, self.config, self.dropin, self.denoise, self.cache,
-                     self.state_path):
+                     self.catalog, self.icon, self.state_path):
             self.assertFalse(path.exists(), str(path))
         self.assertLess(self.system_calls.index(("stop", removal.UPDATE)),
                         self.system_calls.index(("restart", removal.PIPEWIRE)))
@@ -107,37 +113,55 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue(self.binary.is_file())
         self.assertTrue(self.dropin.is_file())
 
-    def test_disconnected_muted_microphone_keeps_only_recovery_files(self):
+    def test_offline_microphone_restores_only_exact_saved_mute(self):
         state = removal.make_state(False)
-        state["mutes"] = {"usb-mic": True}
+        key = "alsa_card.usb-mic:input:analog-input"
+        state["mutes"] = {"mic-route": {"name": "usb-mic", "file": "default-routes", "key": key,
+                                        "before": False, "applied": True}}
         removal.write_state(self.state_path, state)
-        with patch.object(removal, "graph", return_value=[]):
-            with self.assertRaisesRegex(removal.UninstallError, "Reconnect.*usb-mic"):
-                self.run_uninstall()
-        self.assertTrue(self.installed.is_file())
-        self.assertTrue(removal.read_state(self.state_path)["audio_reloaded"])
-        self.assertFalse(self.binary.exists())
-        self.assertFalse(self.cache.exists())
-
-        microphone = {"id": 7, "info": {"props": {"node.name": "usb-mic", "media.class": "Audio/Source"}}}
-        with patch.object(removal, "graph", return_value=[microphone]), \
-                patch.object(removal, "mute_value", return_value=True):
+        other_route = "alsa_card.usb-mic:input:other"
+        output_route = "alsa_card.usb-mic:output:headphones"
+        routes = self.write(self.paths["wp_state"] / "default-routes",
+                            f'[default-routes]\n{key}={{"mute":true,"volume":0.4}}\n'
+                            f'{other_route}={{"mute":true}}\n{output_route}={{"mute":true}}\n')
+        with patch.object(removal, "graph", return_value=[]), patch.object(removal, "run") as run:
             self.run_uninstall()
-        self.assertFalse(self.installed.exists())
+        run.assert_not_called()
+        self.assertEqual(routes.read_text(),
+                         f'[default-routes]\n{key}={{"mute":false,"volume":0.4}}\n'
+                         f'{other_route}={{"mute":true}}\n{output_route}={{"mute":true}}\n')
+        for path in (self.installed, self.state_path, self.binary, self.cache):
+            self.assertFalse(path.exists(), str(path))
         self.assertEqual(self.system_calls.count(("restart", removal.PIPEWIRE)), 1)
 
-    def test_restore_default_history_leaves_other_preferences(self):
+    def test_offline_unmatched_microphone_does_not_block_uninstall(self):
+        state = removal.make_state(False)
+        state["mutes"] = {"unknown": {"name": "usb-mic", "file": None, "key": None,
+                                      "before": False, "applied": True}}
+        removal.write_state(self.state_path, state)
+        with patch.object(removal, "graph", return_value=[]), patch.object(removal, "log") as log:
+            self.run_uninstall()
+        self.assertFalse(self.installed.exists())
+        self.assertFalse(self.state_path.exists())
+        self.assertTrue(any("no matching live input or saved mute entry" in call.args[0] for call in log.call_args_list))
+
+    def test_default_device_choices_and_history_stay_byte_identical(self):
         audio_state = self.write(self.paths["wp_state"] / "default-nodes",
                                  "[default-nodes]\ndefault.configured.audio.sink=usb\n"
                                  "default.configured.audio.source=mic\n"
+                                 "default.configured.audio.sink.0=previous\n"
                                  "default.configured.video.source=camera\n")
-        backup = {"sink": ["default.configured.audio.sink=speakers",
-                           "default.configured.audio.sink.0=older-speakers"]}
-        removal.restore_default_history(audio_state, backup, {"sink": "speakers"})
-        self.assertNotIn("=usb", audio_state.read_text())
-        self.assertIn("default.configured.audio.sink.0=older-speakers", audio_state.read_text())
-        self.assertIn("default.configured.audio.source=mic", audio_state.read_text())
-        self.assertIn("default.configured.video.source=camera", audio_state.read_text())
+        new_audio_state = self.write(self.paths["wp_state"] / "0.6/default-streams",
+                                     "[default-streams]\ndefault.configured.audio.sink=usb\n")
+        originals = [file.read_bytes() for file in (audio_state, new_audio_state)]
+        state = removal.make_state(False)
+        state["defaults"] = {"sink": "speakers", "source": None}
+        state["default_history"] = {str(audio_state): {"sink": ["default.configured.audio.sink=speakers"]}}
+        removal.write_state(self.state_path, state)
+        with patch.object(removal, "run") as run:
+            self.run_uninstall()
+        self.assertEqual(originals, [file.read_bytes() for file in (audio_state, new_audio_state)])
+        run.assert_not_called()
 
     def test_release_cleanup_only_removes_packaged_files(self):
         release = self.home / "extracted"
@@ -151,22 +175,74 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue((release / "uninstall.py").is_file())
         self.assertFalse((release / "install.sh").exists())
 
-    def test_audio_preference_record_precedes_mutation(self):
+    def test_mute_record_identifies_route_before_mutation(self):
         config = removal.make_state(False)
-        config["baseline"] = {"sink": "original-speakers"}
         removal.write_state(self.state_path, config)
         objects = [
             {"props": {"metadata.name": "default"}, "metadata": [
-                {"subject": 0, "key": removal.DEFAULT_KEYS["sink"], "value": {"name": "other-speakers"}}]},
-            {"id": 27, "info": {"props": {"node.name": "headphones", "media.class": "Audio/Sink"}}},
+                {"subject": 0, "key": "default.audio.source", "value": {"name": "usb-mic"}}]},
+            {"id": 27, "info": {"props": {"node.name": "usb-mic", "media.class": "Audio/Source",
+                                        "device.id": "28", "card.profile.device": 3}}},
+            {"id": 28, "type": "PipeWire:Interface:Device", "info": {
+                "props": {"device.name": "alsa_card.usb-mic"},
+                "params": {"Route": [
+                    {"device": 3, "direction": "Output", "name": "output",
+                     "props": {"mute": False, "channelVolumes": [0.5]}},
+                    {"device": 3, "direction": "Input", "name": "mic-input",
+                     "props": {"mute": False, "channelVolumes": [0.5]}},
+                ]}}},
         ]
 
-        def set_default(*args, **kwargs):
-            self.assertEqual(removal.read_state(self.state_path)["defaults"], {"sink": "original-speakers"})
-            self.assertEqual(args, ("wpctl", "set-default", "27"))
+        def set_mute(*args, **kwargs):
+            records = removal.read_state(self.state_path)["mutes"]
+            self.assertEqual(records, {"default-routes:alsa_card.usb-mic:input:mic-input": {
+                "name": "usb-mic", "file": "default-routes", "key": "alsa_card.usb-mic:input:mic-input",
+                "before": False, "applied": True}})
+            self.assertEqual(args, ("wpctl", "set-mute", "27", "1"))
 
-        with patch.object(removal, "graph", return_value=objects), patch.object(removal, "run", set_default):
-            removal.change_audio(self.state_path, "default", ("sink", "headphones"))
+        with patch.object(removal, "graph", return_value=objects), \
+                patch.object(removal, "mute_value", return_value=False), patch.object(removal, "run", set_mute):
+            removal.change_mute(self.state_path, True)
+
+    def test_native_stream_state_cleanup_preserves_other_properties(self):
+        state = removal.make_state(False)
+        identity = "stream-props:Audio/Source:node.name:virtual-mic"
+        state["mutes"][identity] = {"name": "virtual-mic", "file": "stream-props",
+                                    "key": "Audio/Source:node.name:virtual-mic", "before": True, "applied": False}
+        payload = json.dumps({"mute": False, "volume": 0.8})
+        stream = self.write(self.paths["wp_state"] / "stream-properties",
+                            "[stream-properties]\n"
+                            "Output/Audio:application.name:Frame Mic Tuner={}\n"
+                            f"Audio/Source:node.name:virtual-mic={payload}\n"
+                            "Audio/Source:node.name:another-mic={\"mute\":true}\n")
+        self.assertEqual(removal.clean_wp_state({self.paths["wp_state"]}, state, self.paths["wp_state"]), [identity])
+        self.assertEqual(stream.read_text(),
+                         "[stream-properties]\n"
+                         "Audio/Source:node.name:virtual-mic={\"mute\": true, \"volume\": 0.8}\n"
+                         "Audio/Source:node.name:another-mic={\"mute\":true}\n")
+
+    def test_running_pulse_bridge_restarts_with_native_stack(self):
+        self.pulse_active = True
+        self.run_uninstall()
+        self.assertLess(self.system_calls.index(("stop", removal.PIPEWIRE_PULSE)),
+                        self.system_calls.index(("restart", removal.PIPEWIRE)))
+        self.assertLess(self.system_calls.index(("start", removal.WIREPLUMBER)),
+                        self.system_calls.index(("restart", removal.PIPEWIRE_PULSE)))
+
+    def test_connected_microphone_restores_previous_mute_only_for_that_node(self):
+        state = removal.make_state(False)
+        state["mutes"]["source"] = {"name": "usb-mic", "file": None, "key": None,
+                                    "before": True, "applied": False}
+        nodes = [
+            {"id": 11, "info": {"props": {"node.name": "other-mic", "media.class": "Audio/Source"}}},
+            {"id": 27, "info": {"props": {"node.name": "usb-mic", "media.class": "Audio/Source"}}},
+        ]
+        with patch.object(removal, "graph", return_value=nodes), \
+                patch.object(removal, "mute_value", side_effect=[False, True]), \
+                patch.object(removal, "wait_for_graph", side_effect=lambda predicate, *_args, **_kwargs: predicate(nodes)), \
+                patch.object(removal, "run") as run:
+            removal.restore_audio(state)
+        run.assert_called_once_with("wpctl", "set-mute", "27", "1")
 
     def test_install_wrapper_preserves_autostart_option(self):
         installer = self.home / "install.sh"

@@ -26,8 +26,9 @@ UPDATE = f"{APP}-update.service"
 UNITS = (PANEL, FILTER, UPDATE)
 WIREPLUMBER = "wireplumber.service"
 PIPEWIRE = "pipewire.service"
+PIPEWIRE_PULSE = "pipewire-pulse.service"
 SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
-DEFAULT_KEYS = {kind: f"default.configured.audio.{kind}" for kind in ("sink", "source")}
+STREAM_STATE_FILES = ("stream-properties", "stream-props", "stream-target")
 VAD_CONTROLS = ("noise_suppressor_mono:VAD Threshold (%)", "noise_suppressor_mono:VAD Grace Period (ms)")
 
 
@@ -172,11 +173,11 @@ def node_props(obj):
     return (obj.get("info") or {}).get("props") or {}
 
 
-def node_id(objects, name, media_class):
+def microphone(objects, name):
     for obj in objects:
         props = node_props(obj)
-        if props.get("node.name") == name and props.get("media.class") == media_class:
-            return obj["id"]
+        if props.get("node.name") == name and props.get("media.class") == "Audio/Source":
+            return obj
     return None
 
 
@@ -202,14 +203,9 @@ def mute_value(device):
 
 
 def make_state(legacy, objects=None):
-    baseline = {}
-    if objects is not None:
-        values = default_metadata(objects)
-        baseline = {kind: node_name(values.get(key)) for kind, key in DEFAULT_KEYS.items()}
     vad = vad_params(objects)[1] if objects is not None else None
-    return {"version": 1, "legacy": legacy, "roots": [], "releases": [], "builds": [], "baseline": baseline, "defaults": {},
-            "mutes": {}, "initial_mutes": {}, "default_history": {}, "extra_configs": [], "vad": vad,
-            "audio_reloaded": False, "uninstalling": False}
+    return {"version": 1, "legacy": legacy, "roots": [], "releases": [], "builds": [], "mutes": {},
+            "extra_configs": [], "vad": vad, "audio_reloaded": False, "uninstalling": False}
 
 
 def prepare_install(path, paths, source):
@@ -225,22 +221,6 @@ def prepare_install(path, paths, source):
         objects = None if legacy else wait_for_graph(lambda graph: metadata(graph, "default") is not None,
                                                       "pre-install audio preferences")
         state = make_state(legacy, objects)
-        manager = environment(systemctl("show-environment").stdout)
-        wireplumber = environment(systemctl("show", "--property=Environment", "--value", WIREPLUMBER).stdout)
-        audio_paths = locations({**manager, **wireplumber}, Path.home())
-        for directory in wp_state_dirs({paths["wp_state"], audio_paths["wp_state"]}):
-            for filename in ("default-nodes", "default-streams"):
-                file = directory / filename
-                state["default_history"][str(file)] = default_history(file)
-        if objects is not None:
-            for obj in objects:
-                props = node_props(obj)
-                if props.get("media.class") == "Audio/Source" and not props.get("filter.smart"):
-                    name = props.get("node.name")
-                    if name:
-                        level = run("wpctl", "get-volume", str(obj["id"]), check=False, timeout=5)
-                        if level.returncode == 0 and level.stdout.startswith("Volume:"):
-                            state["initial_mutes"][name] = "[MUTED]" in level.stdout
     roots = {name: str(value) for name, value in paths.items()}
     if roots not in state["roots"]:
         state["roots"].append(roots)
@@ -263,34 +243,51 @@ def record_config(state_path, config):
         write_state(state_path, state)
 
 
-def change_audio(path, action, args):
+def mute_state_key(objects, node):
+    props = node_props(node)
+    # WirePlumber's mixer writes either the active device Route or the node's Props.
+    device = next((obj for obj in objects if obj.get("type") == "PipeWire:Interface:Device"
+                   and str(obj.get("id")) == str(props.get("device.id"))), None)
+    if device and "card.profile.device" in props:
+        name = node_props(device).get("device.name")
+        routes = (device["info"].get("params") or {}).get("Route", [])
+        matching = [route for route in routes if str(route.get("device")) == str(props["card.profile.device"])
+                    and str(route.get("direction", "")).lower() == "input"
+                    and isinstance((route.get("props") or {}).get("mute"), bool)
+                    and isinstance(route["props"].get("channelVolumes"), list) and route.get("name")]
+        if name and len(matching) == 1:
+            return "default-routes", f"{name}:input:{matching[0]['name']}"
+        if matching or routes:
+            return None, None
+    # A named source can store its mixer state as stream properties. A generic media/app
+    # name may be shared by multiple sources, so only use it when WirePlumber keys by node.name.
+    if props.get("node.name") and not any(props.get(key) for key in (
+            "media.role", "application.id", "application.name", "media.name", "state.stream-key")):
+        return "stream-props", f"Audio/Source:node.name:{props['node.name']}"
+    return None, None
+
+
+def change_mute(path, muted):
     state = read_state(path)
     if state is None:
         raise UninstallError("The audio recovery record is missing. Re-run install.sh before changing system audio.")
     if state["uninstalling"]:
         raise UninstallError("The program is being uninstalled.")
     objects = graph()
-    defaults = default_metadata(objects)
-    if action == "mute":
-        name = node_name(defaults.get("default.audio.source"))
-        device = node_id(objects, name, "Audio/Source") if name else None
-        if device is None:
-            raise UninstallError("The default microphone is unavailable.")
-        if name not in state["mutes"]:
-            value = state["initial_mutes"].get(name)
-            state["mutes"][name] = mute_value(device) if value is None else value
-            write_state(path, state)
-        run("wpctl", "set-mute", str(device), args[0], timeout=5)
+    name = node_name(default_metadata(objects).get("default.audio.source"))
+    node = microphone(objects, name) if name else None
+    if node is None:
+        raise UninstallError("The default microphone is unavailable.")
+    current = mute_value(node["id"])
+    if current == muted:
         return
-
-    kind, name = args
-    device = node_id(objects, name, f"Audio/{kind.capitalize()}")
-    if device is None:
-        raise UninstallError(f"The requested audio {kind} is unavailable: {name}")
-    if kind not in state["defaults"]:
-        state["defaults"][kind] = state["baseline"].get(kind, node_name(defaults.get(DEFAULT_KEYS[kind])))
-        write_state(path, state)
-    run("wpctl", "set-default", str(device), timeout=5)
+    filename, key = mute_state_key(objects, node)
+    identity = f"{filename}:{key}" if key else name
+    previous = state["mutes"].get(identity)
+    before = previous["before"] if isinstance(previous, dict) and previous["applied"] == current else current
+    state["mutes"][identity] = {"name": name, "file": filename, "key": key, "before": before, "applied": muted}
+    write_state(path, state)
+    run("wpctl", "set-mute", str(node["id"]), "1" if muted else "0", timeout=5)
 
 
 def wp_dropin(config):
@@ -419,58 +416,65 @@ def wp_state_text(path):
     return path.read_bytes().decode("utf-8")
 
 
-def default_history(path):
-    lines = wp_state_text(path).splitlines()
-    return {kind: [line for line in lines
-                   if re.fullmatch(re.escape(key) + r"(?:\.\d+)?", line.partition("=")[0].strip())
-                   and "=" in line]
-            for kind, key in DEFAULT_KEYS.items()}
+def restore_saved_mute(payload, change):
+    # Change just the boolean token, leaving other route properties and keyfile escaping intact.
+    try:
+        props = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(props, dict) or not isinstance(props.get("mute"), bool):
+        return None
+    pattern = r'("mute"\s*:\s*)(true|false)(?=\s*[,}])'
+    matches = list(re.finditer(pattern, payload))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    if (match[2] == "true") != change["applied"]:
+        return payload
+    return payload[:match.start(2)] + json.dumps(change["before"]) + payload[match.end(2):]
 
 
-def restore_default_history(path, backup, touched):
-    if not touched or backup is None:
-        return
-    original = wp_state_text(path)
-    keys = re.compile("|".join(re.escape(DEFAULT_KEYS[kind]) + r"(?:\.\d+)?" for kind in touched))
-    lines = [line for line in original.splitlines() if not keys.fullmatch(line.partition("=")[0].strip())]
-    saved = [line for kind in touched for line in backup[kind]]
-    if saved:
-        header = f"[{path.name}]"
-        if header not in lines:
-            lines.extend(["", header] if lines else [header])
-        section = lines.index(header)
-        lines[section + 1:section + 1] = saved
-    updated = "\n".join(lines) + "\n" if lines else ""
-    if updated != original and (present(path) or saved):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        mode = stat.S_IMODE(path.stat().st_mode) if present(path) else 0o600
-        atomic_write(path, updated, mode)
-        log(f"Restored default-device history entries in {path}")
-
-
-def clean_wp_state(roots, state):
+def clean_wp_state(roots, state, mute_root):
     stream_ids = ("Frame Mic Tuner", "Frame Mic Tuner keep-awake", f"{APP}-record", f"{APP}-play",
                   f"{APP}-keep-awake")
+    changes = {(change["file"], change["key"]): (identity, change) for identity, change in state["mutes"].items()
+               if isinstance(change, dict) and change["key"] and change["before"] != change["applied"]}
+    resolved = set()
     for directory in wp_state_dirs(roots):
-        for filename in ("sm-settings", "stream-props", "default-nodes", "default-streams"):
+        for filename in ("sm-settings", "default-routes", *STREAM_STATE_FILES, "default-nodes", "default-streams"):
             remove(directory / f".{filename}.{APP}.tmp")
-        for filename in ("sm-settings", "stream-props"):
+        for filename in ("sm-settings", "default-routes", *STREAM_STATE_FILES):
             path = directory / filename
+            if filename == "default-routes" and (not changes or not path.is_relative_to(mute_root)):
+                continue
             text = wp_state_text(path)
             kept = []
+            state_file = "stream-props" if filename in ("stream-properties", "stream-props") else filename
+            restored = []
             for line in text.splitlines(keepends=True):
-                key, equals, _ = line.partition("=")
-                app_stream = any(key.strip().endswith(":" + name) or f":{name}:" in key for name in stream_ids)
-                if equals and (key.strip() in SETTINGS if filename == "sm-settings" else app_stream):
+                key, equals, payload = line.partition("=")
+                key = key.strip()
+                app_stream = filename in STREAM_STATE_FILES and any(
+                    key.endswith(":" + name) or f":{name}:" in key for name in stream_ids)
+                if equals and (filename == "sm-settings" and key in SETTINGS or app_stream):
                     continue
+                entry = changes.get((state_file, key)) if path.is_relative_to(mute_root) else None
+                if equals and entry:
+                    identity, change = entry
+                    replacement = restore_saved_mute(payload, change)
+                    if replacement is not None:
+                        resolved.add(identity)
+                        if replacement != payload:
+                            restored.append(change["name"])
+                            line = line[:len(line) - len(payload)] + replacement
                 kept.append(line)
             updated = "".join(kept)
             if updated != text:
                 atomic_write(path, updated, stat.S_IMODE(path.stat().st_mode))
-                log(f"Removed application entries from {path}")
-        for filename in ("default-nodes", "default-streams"):
-            path = directory / filename
-            restore_default_history(path, state["default_history"].get(str(path)), state["defaults"])
+                log(f"Cleaned application state in {path}")
+                for name in restored:
+                    log(f"Restored persisted microphone mute for {name}")
+    return sorted(resolved)
 
 
 def native_audio(objects):
@@ -480,36 +484,36 @@ def native_audio(objects):
     filters_gone = not any(str(node_props(obj).get("node.name", "")).startswith(("frame_mic_", APP + "-"))
                            for obj in objects)
     return (values is not None and settings is not None and persistent is not None and filters_gone
-            and not SETTINGS.intersection(settings) and not SETTINGS.intersection(persistent)
-            and bool(node_name(values.get("default.audio.sink")))
-            and bool(node_name(values.get("default.audio.source"))))
+            and not SETTINGS.intersection(settings) and not SETTINGS.intersection(persistent))
 
 
 def restore_audio(state):
-    for kind, name in state["defaults"].items():
-        key = DEFAULT_KEYS[kind]
-        current = node_name(default_metadata(graph()).get(key))
-        if current != name:
-            if name is None:
-                run("wpctl", "clear-default", "0" if kind == "sink" else "1")
-            else:
-                # A configured name is valid even if the Bluetooth/USB device is disconnected.
-                run("pw-metadata", "-n", "default", "0", key, json.dumps({"name": name}), "Spa:String:JSON")
-        wait_for_graph(lambda objects: node_name(default_metadata(objects).get(key)) == name,
-                       f"restored default {kind}")
-        log(f"Verified default {kind}: {name or 'automatic selection'}")
-
-    missing = []
-    for name, muted in state["mutes"].items():
-        device = node_id(graph(), name, "Audio/Source")
-        if device is None:
-            missing.append(name)
+    for identity, change in state["mutes"].items():
+        if isinstance(change, dict):
+            name, before, applied = change["name"], change["before"], change["applied"]
+            saved_key = change["file"], change["key"]
+        else:
+            name, before, applied, saved_key = identity, change, None, (None, None)
+        if before == applied:
             continue
-        if mute_value(device) != muted:
-            run("wpctl", "set-mute", str(device), "1" if muted else "0")
-        wait_for_graph(lambda objects: node_id(objects, name, "Audio/Source") is not None
-                       and mute_value(node_id(objects, name, "Audio/Source")) == muted, f"mute for {name}")
-        log(f"Verified microphone {name}: {'muted' if muted else 'unmuted'}")
+        objects = graph()
+        node = microphone(objects, name)
+        if node is None or (saved_key[0] and mute_state_key(objects, node) != saved_key):
+            if identity not in state.get("saved_mutes_restored", []):
+                log(f"Microphone {name}: no matching live input or saved mute entry. No mute change applied.")
+            continue
+        try:
+            current = mute_value(node["id"])
+            if current != before and (applied is None or current == applied):
+                run("wpctl", "set-mute", str(node["id"]), "1" if before else "0")
+                wait_for_graph(lambda objects: (found := microphone(objects, name)) is not None
+                               and mute_value(found["id"]) == before, f"mute for {name}", timeout=5)
+            log(f"Verified microphone {name}: {'muted' if before else 'unmuted'}")
+        except UninstallError as exc:
+            # A device can disappear while the graph is being rebuilt, for example a Bluetooth profile switch.
+            if microphone(graph(), name) is not None:
+                raise
+            log(f"Microphone {name} disconnected during recovery: {exc}")
 
     saved_vad = state["vad"]
     if saved_vad is not None:
@@ -528,10 +532,6 @@ def restore_audio(state):
         log(f"Verified noise suppression sensitivity {saved_vad[0]}% and hold {saved_vad[1]} ms")
     else:
         log("No pre-install noise suppression readings. The audio restart loads SteamOS defaults.")
-
-    if missing:
-        raise UninstallError("Reconnect the microphones to finish restoring mute: " + ", ".join(missing))
-
 
 def refresh_desktop(roots):
     for data in sorted(roots):
@@ -699,17 +699,25 @@ def uninstall(home, state_path, current, script):
         if state is not None and not state["audio_reloaded"]:
             log("Reloading SteamOS audio. Active games or streaming sessions may need to reconnect.")
             service_env = environment(systemctl("show", "--property=Environment", "--value", WIREPLUMBER).stdout)
-            state_roots = {dirs["wp_state"] for dirs in roots}
-            state_roots.add(locations({**manager_env, **service_env}, home)["wp_state"])
+            mute_root = locations({**manager_env, **service_env}, home)["wp_state"]
+            state_roots = {dirs["wp_state"] for dirs in roots} | {mute_root}
+            if "pulse_active" not in state:
+                state["pulse_active"] = systemctl("is-active", "--quiet", PIPEWIRE_PULSE, check=False).returncode == 0
+                write_state(state_path, state)
             try:
+                if state["pulse_active"]:
+                    stop_unit(PIPEWIRE_PULSE)
                 stop_unit(WIREPLUMBER)
-                clean_wp_state(state_roots, state)
+                state["saved_mutes_restored"] = clean_wp_state(state_roots, state, mute_root)
                 systemctl("restart", PIPEWIRE, timeout=55)
             finally:
-                # Even a failed state cleanup must not leave the user's audio manager stopped.
+                # Restore the running parts of the native stack even if state cleanup fails.
                 systemctl("start", WIREPLUMBER, timeout=55)
+                if state["pulse_active"]:
+                    systemctl("restart", PIPEWIRE_PULSE, timeout=55)
             wait_for_graph(native_audio, "native SteamOS audio with the Frame Mic Tuner filters removed")
             log("Verified SteamOS audio policy and removal of the four Frame Mic Tuner filter settings.")
+            log("Preserved system default input and output preferences.")
             state["audio_reloaded"] = True
             write_state(state_path, state)
 
@@ -748,7 +756,6 @@ def main():
     parser.add_argument("--purge", action="store_true", help=argparse.SUPPRESS)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--install", type=Path, help=argparse.SUPPRESS)
-    modes.add_argument("--set-default", nargs=2, metavar=("KIND", "NAME"), help=argparse.SUPPRESS)
     modes.add_argument("--set-mute", choices=("0", "1"), help=argparse.SUPPRESS)
     modes.add_argument("--record-config", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("install_args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
@@ -768,14 +775,9 @@ def main():
             if options[:1] == ["--"]:
                 options = options[1:]
             return subprocess.run([str(args.install), "--audio-backup-ready", *options], env=env).returncode
-    if args.set_default:
-        if args.set_default[0] not in DEFAULT_KEYS:
-            parser.error("invalid audio device kind")
+    if args.set_mute is not None:
         with operation_lock(home):
-            change_audio(state_path, "default", args.set_default)
-    elif args.set_mute is not None:
-        with operation_lock(home):
-            change_audio(state_path, "mute", [args.set_mute])
+            change_mute(state_path, args.set_mute == "1")
     elif args.record_config:
         with operation_lock(home):
             record_config(state_path, args.record_config)

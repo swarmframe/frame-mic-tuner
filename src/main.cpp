@@ -1106,9 +1106,12 @@ frame_updater::UpdateStatus fakeUpdateStatus(const Options& options) {
 frame_apps::ManagerConfig makeAppsConfig() {
     frame_apps::ManagerConfig cfg;
     cfg.self = kUpdateAppName;  // "frame-mic-tuner"（一覧に自分は出さない）
-    if (!cfg.fetch.cacheDir.empty()) {
-        cfg.fetch.cacheDir = cfg.fetch.cacheDir.substr(0, cfg.fetch.cacheDir.find_last_of('/')) + "/" + kUpdateAppName;
-    }
+    const char* xdgCache = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    const std::string base = xdgCache != nullptr && xdgCache[0] == '/' ? xdgCache
+                           : home != nullptr && home[0] == '/' ? std::string(home) + "/.cache"
+                                                              : std::string();
+    cfg.fetch.cacheDir = base.empty() ? std::string() : base + "/" + kUpdateAppName;
     cfg.related = {{"frame-aux-shortcuts", uiText(Language::Ja).appsReasonAux, uiText(Language::En).appsReasonAux}};
     return cfg;
 }

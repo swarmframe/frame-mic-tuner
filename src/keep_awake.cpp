@@ -132,7 +132,8 @@ bool KeepAwake::start() {
     pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback", PW_KEY_MEDIA_NAME, kMediaName, PW_KEY_NODE_NAME,
         kNodeName, PW_KEY_NODE_DESCRIPTION, kMediaName, PW_KEY_APP_NAME, "Frame Mic Tuner", PW_KEY_TARGET_OBJECT,
-        target_.c_str(), PW_KEY_NODE_DONT_RECONNECT, "true", "node.dont-fallback", "true", nullptr);
+        target_.c_str(), PW_KEY_NODE_DONT_RECONNECT, "true", "node.dont-fallback", "true",
+        "state.restore-props", "false", "state.restore-target", "false", nullptr);
     pw_thread_loop_lock(loop_);
     pw_stream* stream = pw_stream_new_simple(pw_thread_loop_get_loop(loop_), kMediaName, props, &events(), this);
     int result = -EINVAL;

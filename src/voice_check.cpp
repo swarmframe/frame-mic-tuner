@@ -186,7 +186,8 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
     pw_properties* props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY,
                                              capture ? "Capture" : "Playback", PW_KEY_NODE_NAME, name,
                                              PW_KEY_NODE_DESCRIPTION, "Frame Mic Tuner", PW_KEY_APP_NAME,
-                                             "Frame Mic Tuner", nullptr);
+                                             "Frame Mic Tuner", "state.restore-props", "false",
+                                             "state.restore-target", "false", nullptr);
     // node.virtual は付けない（録音は tracker にマイク使用中と数えてもらう）。target も付けない（既定の入力・出力）
     pw_stream* stream = pw_stream_new_simple(pw_thread_loop_get_loop(loop_), name, props,
                                              capture ? &recordEvents() : &playEvents(), this);
