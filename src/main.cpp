@@ -1456,7 +1456,7 @@ int runSelfTest() {
         const std::string nodes = R"json(
             {"id":1,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_input.platform-sound.HiFi__Mic__source"}}},
             {"id":2,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_loopback_stream.alsa_input.platform-sound.HiFi__Mic__source"}}},
-            {"id":3,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source"}}},
+            {"id":3,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source","object.serial":301}}},
             {"id":4,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"recorder","media.class":"Stream/Input/Audio"}}})json";
         const std::string filter = R"json(,
             {"id":5,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_xiphrnn_capture","media.class":"Stream/Input/Audio","node.virtual":true}}},
@@ -1469,7 +1469,7 @@ int runSelfTest() {
         const std::string otherSources = R"json(,
             {"id":7,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"eq_capture","media.class":"Stream/Input/Audio","node.virtual":true,"node.link-group":"eq"}}},
             {"id":8,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"eq_source","node.link-group":"eq"}}},
-            {"id":9,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_input.usb-mic"}}})json";
+            {"id":9,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_input.usb-mic","object.serial":901}}})json";
         expect("XiphRNN: a saved selection requires both filter nodes",
                parseNoiseRoute(NoiseMode::XiphRnn, "[" + nodes + link(1, 2) + link(3, 4) + "]") == NoiseRoute::Unavailable);
         expect("XiphRNN: an idle loopback can arm the filter without a recorder",
@@ -1498,6 +1498,15 @@ int runSelfTest() {
                parseNoiseRoute(NoiseMode::XiphRnn, graph + idleTargeted + "]") == NoiseRoute::Idle);
         expect("XiphRNN: a running recorder with no link is still waiting for its input",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + runningRecorder + "]") == NoiseRoute::Unfiltered);
+        const auto serialTargeted = [](const std::string& target) {
+            return R"json(,{"id":17,"type":"PipeWire:Interface:Node","info":{"state":"running","props":
+                {"node.name":"serial-targeted","media.class":"Stream/Input/Audio","target.object":)json" + target + "}}}";
+        };
+        expect("XiphRNN: a reconnecting recorder can target the Frame mic by serial",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + serialTargeted("301") + "]") == NoiseRoute::Unfiltered &&
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + serialTargeted("\"301\"") + "]") == NoiseRoute::Unfiltered);
+        expect("XiphRNN: an unlinked recorder targeting a USB mic by serial leaves the Frame route idle",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + serialTargeted("901") + "]") == NoiseRoute::Idle);
         expect("XiphRNN: confirm the Frame microphone through upstream filters",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + link(1, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
                    NoiseRoute::Active);

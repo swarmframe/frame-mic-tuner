@@ -172,7 +172,7 @@ Start with `diagnostics/summary.json` for service status, the tracker's readines
 
 ## Privacy
 
-- Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the devices, EC/AGC, noise mode, and available parameters at the start of recording. The headset keeps the 20 most recent exports and removes them on uninstall.
+- Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the devices, EC/AGC, and available settings from the start of recording. For built-in mic recordings, the filename uses `ns-unknown` if the noise mode changes or the route cannot be verified during the clip. The headset keeps the 20 most recent exports and removes them on uninstall.
 - While it records, the panel shows "● Recording". Recording stops as soon as you close the panel.
 - The microphone may pick up the voices of people around you. Keep that in mind before recording.
 - To pick the default language it reads the `language` line of Steam's `~/.steam/registry.vdf` once at startup (read only).

@@ -15,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -28,6 +29,7 @@ constexpr const char* kXiphRnnSource = "frame_mic_xiphrnn_source";
 constexpr const char* kFftV2Capture = "frame_mic_fft_v2_capture";
 constexpr const char* kFftV2Source = "frame_mic_fft_v2_source";
 constexpr const char* kNoiseTrialKey = "frame-mic.noise-trial";
+constexpr const char* kSerialIdentityPrefix = "serial:";
 /** 通り道の終点（ここから既定のマイク alsa_loopback_device... になってアプリに届く）。 */
 constexpr const char* kLoopbackStreamPrefix = "alsa_loopback_stream.alsa_input.";
 /** アプリが音を取る既定のマイク。 */
@@ -338,13 +340,18 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         return graph;
     }
 
+    std::set<std::string_view> frameSourceIdentities;
+    for (const auto& [id, node] : nodes) {
+        if (frameRouteSource(node.name)) frameSourceIdentities.insert(node.identity);
+    }
     graph.route = NoiseRoute::Idle;
     for (const auto& [id, recorder] : nodes) {
         if (!recorder.recorder) continue;
         const auto found = inputs.find(id);
         if (found == inputs.end()) {
             // A running stream can briefly have no links while WirePlumber reconnects it.
-            if (recorder.running && (recorder.target.empty() || frameRouteSource(recorder.target))) {
+            if (recorder.running && (recorder.target.empty() || frameRouteSource(recorder.target) ||
+                                     frameSourceIdentities.count(kSerialIdentityPrefix + recorder.target))) {
                 graph.frameRecorders.insert(recorder.identity);
                 graph.route = NoiseRoute::Unfiltered;
             }
@@ -392,7 +399,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         const JsonValue* state = info->get("state");
         const bool recorder = mediaClass && mediaClass->text == "Stream/Input/Audio" &&
                               !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
-        const std::string identity = serial ? "serial:" + serial->text : id->text;
+        const std::string identity = serial ? kSerialIdentityPrefix + serial->text : id->text;
         const bool available = !state || state->text != "error";
         nodes.emplace(id->text, NoiseRouteNode{name->text, group ? group->text : "", identity,
                                                target ? target->text : "", recorder,

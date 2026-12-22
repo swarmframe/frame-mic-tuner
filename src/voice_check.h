@@ -11,7 +11,6 @@
 #include <deque>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -161,8 +160,6 @@ private:
     StreamFailure recordFailure_;
     double recordProgressAt_ = 0.0;
     double recordDeadline_ = 0.0;
-    bool recordNoiseChecked_ = false;
-    std::optional<NoiseMode> recordStartMode_;
     std::unique_ptr<RecordingNoiseRoute> recordRoute_;
     std::atomic<int> levelPeak_ {0};  // Absolute PCM peak since the last UI snapshot.
     VoiceClip pending_;          ///< 録っている 1 件の設定と時刻
