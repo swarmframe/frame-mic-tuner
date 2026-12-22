@@ -62,7 +62,7 @@ const LADSPA_Descriptor kDescriptor = {
     "frame_mic_fft_v2",
     kHardRtCapable,
     "Frame Mic Tuner FFT-v2",
-    "sasaken@",
+    "Swarmframe",
     "MIT",
     kPortCount,
     kPortDescriptors,

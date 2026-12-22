@@ -1,7 +1,5 @@
-// SPDX-License-Identifier: MIT — part of frame-ui by sasaken1102r, shipped under the host app's MIT license
-// Steam Frame のパネル（frame-mic-tuner・frame-perf-overlay）で共通の見た目の部品。
-// frame-ui リポジトリの原稿を各アプリの vendor/frame-ui/ に sync.sh でコピーして使う。コピー側は直さない。
-//
+// SPDX-License-Identifier: MIT
+// Steam Frame 用の描画部品。
 // 依存: cairo と、vendor/frame-updater/cpp/update_check.h（更新の帯が UpdateStatus を読む）だけ。
 // フォントはアプリが読み込んで cairo_font_face_t* で渡す（FreeType もここでは使わない）。
 // 使い方の流れ（くわしくは README.md）:
@@ -18,7 +16,7 @@
 #include <string>
 #include <vector>
 
-/** frame-ui の版（sync.sh が UPSTREAM に書く）。 */
+/** frame-ui の版。 */
 #define FRAME_UI_VERSION "0.2.0"
 
 namespace frame_ui {

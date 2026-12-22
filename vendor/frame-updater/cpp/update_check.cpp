@@ -458,6 +458,7 @@ void UpdateChecker::readStateFile() {
     std::string text;
     stateFile_ = readFile(cacheDir_ + "/update-state.json", text) ? parseFlatJson(text)
                                                                   : std::map<std::string, std::string>();
+    if (get(stateFile_, "repo") != config_.repo) stateFile_.clear();
     lastStateRead_ = Clock::now();
     stateReadOnce_ = true;
 }

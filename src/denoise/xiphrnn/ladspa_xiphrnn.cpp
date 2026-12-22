@@ -213,7 +213,7 @@ void cleanup(LADSPA_Handle handle) { delete static_cast<Instance*>(handle); }
 
 const LADSPA_Descriptor kDescriptor = {
     0x46ad03, "frame_mic_xiphrnn", kHardRtCapable, "Frame Mic Tuner XiphRNN",
-    "sasaken@", "MIT and BSD-3-Clause", PortCount, kPorts, kNames, kHints,
+    "Swarmframe", "MIT and BSD-3-Clause", PortCount, kPorts, kNames, kHints,
     nullptr, instantiate, connectPort, activate, run, nullptr, nullptr, nullptr, cleanup,
 };
 }  // namespace

@@ -44,7 +44,7 @@ class UninstallTests(unittest.TestCase):
                      self.catalog, self.icon):
             self.write(file, "application file\n")
         self.write(self.dropin, "custom.frame-mic-tracker\n")
-        self.shared = self.paths["cache"] / "frame-apps/apps.json"
+        self.shared = self.paths["cache"] / "unrelated-app/catalog.json"
         self.write(self.shared, "shared cache\n")
         self.system_calls = []
         self.pulse_active = False

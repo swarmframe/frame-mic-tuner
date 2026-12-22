@@ -1,7 +1,6 @@
 #!/bin/sh
 # Checks GitHub for a newer release of a Steam Frame app and installs it with the release's own
-# install.sh. Shared by the apps: the original lives in the frame-updater repository and each app
-# carries a copy (vendor/frame-updater/, see UPSTREAM there). POSIX sh; needs curl, tar, sha256sum
+# install.sh. POSIX sh; needs curl, tar, sha256sum
 # and python3 (only to read the GitHub API's JSON). Writes nothing outside the user's home.
 #
 #   frame-update.sh --app A --repo O/R --current V [--asset P] [--force] check
@@ -10,7 +9,7 @@
 #   frame-update.sh --version
 #
 # --asset is the release file name with {version} in place of the version, e.g.
-# "frameeyeosc-{version}-steamframe-aarch64.tar.gz". Every command prints one line of JSON on
+# "frame-mic-tuner-{version}.tar.gz". Every command prints one line of JSON on
 # stdout (see README.md). Files, with C = ${XDG_CACHE_HOME:-~/.cache}/A:
 #   C/update-check.json  last answer from GitHub, reused for 24 hours (errors for 1 hour)
 #   C/update-state.json  progress of the last install: running (with step) / done / failed
@@ -22,14 +21,11 @@
 # --install-arg ones when that file is missing. --detach hands the install to a transient systemd
 # user unit (A-update), so it keeps going when install.sh restarts the caller (the panel).
 #
-# Test overrides (environment): FRAME_UPDATE_API_URL (default https://api.github.com),
-# FRAME_UPDATE_ALLOW_INSECURE=1 (allow http:// and any host), FRAME_UPDATE_CHECK_TTL (86400),
-# FRAME_UPDATE_ERROR_TTL (3600).
+# Cache lifetimes in seconds: FRAME_UPDATE_CHECK_TTL (86400), FRAME_UPDATE_ERROR_TTL (3600).
 
 FRAME_UPDATE_VERSION=0.1.0
 
-api_base=${FRAME_UPDATE_API_URL:-https://api.github.com}
-insecure=${FRAME_UPDATE_ALLOW_INSECURE:-0}
+api_base=https://api.github.com
 check_ttl=${FRAME_UPDATE_CHECK_TTL:-86400}
 error_ttl=${FRAME_UPDATE_ERROR_TTL:-3600}
 # A detached install that hasn't written its PID after this many seconds never started
@@ -114,11 +110,8 @@ vercmp() {
     echo 0
 }
 
-# True if the URL may be fetched: https to GitHub only (unless FRAME_UPDATE_ALLOW_INSECURE=1).
+# True for HTTPS URLs on GitHub and its release asset hosts.
 url_allowed() {
-    if [ "$insecure" = 1 ]; then
-        case $1 in http://* | https://*) return 0 ;; *) return 1 ;; esac
-    fi
     case $1 in https://*) ;; *) return 1 ;; esac
     _host=${1#https://}
     _host=${_host%%/*}
@@ -137,14 +130,9 @@ fetch() { # url output max-seconds [extra curl options...]
     _out=$2
     _max=$3
     shift 3
-    if [ "$insecure" = 1 ]; then
-        curl --silent --show-error --fail --location --max-redirs 5 --connect-timeout 15 \
-            --max-time "$_max" --max-filesize 268435456 -o "$_out" -w '%{http_code} %{url_effective}' "$@" "$_url"
-    else
-        curl --silent --show-error --fail --location --max-redirs 5 --connect-timeout 15 \
-            --proto =https --proto-redir =https \
-            --max-time "$_max" --max-filesize 268435456 -o "$_out" -w '%{http_code} %{url_effective}' "$@" "$_url"
-    fi
+    curl -q --silent --show-error --fail --location --max-redirs 5 --connect-timeout 15 \
+        --proto =https --proto-redir =https \
+        --max-time "$_max" --max-filesize 268435456 -o "$_out" -w '%{http_code} %{url_effective}' "$@" "$_url"
 }
 
 # Download URL to FILE. On failure sets err_code/err_msg and returns 1.
@@ -184,7 +172,7 @@ fetch_release() {
     fi
     mkdir -p "$work_dir" || { err_code=io; err_msg="cannot create $work_dir"; return 1; }
     _json="$work_dir/release.$$.json"
-    _res=$(fetch "$rel_url" "$_json" 30 -H 'Accept: application/vnd.github+json' \
+    _res=$(fetch "$rel_url" "$_json" 30 --max-redirs 0 -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' 2>"$_json.err")
     _rc=$?
     _code=${_res%% *}
@@ -200,7 +188,7 @@ fetch_release() {
         esac
         return 1
     fi
-    if ! url_allowed "$_eff"; then
+    if [ "$_eff" != "$rel_url" ]; then
         rm -f "$_json"
         err_code=bad-url
         err_msg="redirected to $_eff"
@@ -212,9 +200,10 @@ fetch_release() {
         err_msg="python3 is needed to read GitHub's answer"
         return 1
     fi
-    _fields=$(python3 - "$_json" "$asset_pattern" <<'EOF'
+    _fields=$(python3 - "$_json" "$asset_pattern" "$repo" <<'EOF'
 import json
 import sys
+from urllib.parse import quote
 
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
@@ -222,6 +211,9 @@ try:
     tag = release["tag_name"]
     version = tag[1:] if tag[:1] in ("v", "V") else tag
     name = sys.argv[2].replace("{version}", version) if sys.argv[2] else ""
+    page = release.get("html_url") or ""
+    release_base = f"https://github.com/{sys.argv[3]}/releases"
+    tag_path = quote(tag, safe="")
     asset = sums = ""
     for item in release.get("assets") or []:
         url = item.get("browser_download_url") or ""
@@ -229,7 +221,12 @@ try:
             asset = url
         if item.get("name") == "SHA256SUMS":
             sums = url
-    fields = [tag, release.get("html_url") or "", "1" if release.get("draft") else "0",
+    if page and page != f"{release_base}/tag/{tag_path}":
+        raise ValueError("Release page belongs to a different repository or tag")
+    for url, filename in ((asset, name), (sums, "SHA256SUMS")):
+        if url and url != f"{release_base}/download/{tag_path}/{quote(filename, safe='')}":
+            raise ValueError("Release asset belongs to a different repository or tag")
+    fields = [tag, page, "1" if release.get("draft") else "0",
               "1" if release.get("prerelease") else "0", asset, sums, name]
     for value in fields:
         if not isinstance(value, str) or any(c in value for c in "\r\n\"\\"):
@@ -316,7 +313,7 @@ report_check() { # cached(true/false)
 cmd_check() {
     mkdir -p "$cache_dir" || usage_error "cannot create $cache_dir"
     clear_stale_done
-    _source="$(json_safe "$api_base/repos/$repo/releases/latest") $(json_safe "$asset_pattern")"
+    _source="repo-release-v1 $(json_safe "$api_base/repos/$repo/releases/latest") $(json_safe "$asset_pattern")"
     if [ "$force" != 1 ] && [ -f "$check_file" ] && [ "$(json_str "$check_file" source)" = "$_source" ]; then
         _checked=$(json_raw "$check_file" checked_at)
         _age=$(($(now) - ${_checked:-0}))
@@ -353,7 +350,7 @@ cmd_check() {
 write_state() { # state step version error message
     _tmp="$state_file.tmp.$$"
     {
-        printf '{"state":"%s"' "$1"
+        printf '{"state":"%s","repo":"%s"' "$1" "$repo"
         [ -z "$2" ] || printf ',"step":"%s"' "$2"
         [ -z "$3" ] || printf ',"version":"%s"' "$(json_safe "$3")"
         [ -z "$4" ] || printf ',"error":"%s"' "$4"
@@ -499,7 +496,7 @@ cmd_detach() {
     set -- systemd-run --user --unit="$app-update" --description="Update $app" --collect --quiet \
         --setenv=FRAME_UPDATE_DETACHED=1
     for _var in HOME XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR \
-        FRAME_UPDATE_API_URL FRAME_UPDATE_ALLOW_INSECURE FRAME_UPDATE_CHECK_TTL FRAME_UPDATE_ERROR_TTL; do
+        FRAME_UPDATE_CHECK_TTL FRAME_UPDATE_ERROR_TTL; do
         eval "_isset=\${$_var+1}"
         if [ -n "$_isset" ]; then
             eval "_val=\$$_var"
@@ -679,7 +676,7 @@ main() {
         esac
     done
     [ -n "$cmd" ] || usage_error "no command (check, install or status)"
-    case $app in '' | .* | *[!a-z0-9._-]*) usage_error "--app must be a name like frameeyeosc" ;; esac
+    case $app in '' | .* | *[!a-z0-9._-]*) usage_error "--app must be a name like frame-mic-tuner" ;; esac
     case $asset_pattern in */* | *\\*) usage_error "--asset must be a file name" ;; esac
     for _ttl in "$check_ttl" "$error_ttl"; do
         case $_ttl in '' | *[!0-9]*) usage_error "FRAME_UPDATE_*_TTL must be a number of seconds" ;; esac

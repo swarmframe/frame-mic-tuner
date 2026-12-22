@@ -55,7 +55,7 @@ Language detectSystemLanguage() {
 
 const UiText kEnglish = {
     // Header
-    "Mic", "In use", "Not in use", "Muted", "Loading…", "Unknown", "Mute", "Unmute", "Apps & updates", "Mic settings",
+    "Mic", "In use", "Not in use", "Muted", "Loading…", "Unknown", "Mute", "Unmute", "Updates", "Mic settings",
     // Output and mic buttons
     "Output", "Mic", "%d", "Frame speakers", "Speaker", "Frame built-in mic", "Built-in", "%s mic",
     // Tabs
@@ -121,38 +121,22 @@ const UiText kEnglish = {
     // Mic to use
     "Mic to use", "Echo cancel and the noise filter only work on the Frame's built-in mic",
     "Echo cancel and noise filter apply", "No processing (straight to apps)", "Use this mic",
-    // Apps & updates: this app
+    // Updates: this app
     "This app", "Switches the mic echo cancellation and noise suppression",
     "Checks GitHub for a new version at start and once a day", "Doesn't check by itself. Use \"Check now\"",
-    "Check for updates", "When off, nothing is fetched from GitHub or the app list (frame.sasaken1102s.net)",
+    "Check for updates", "When off, updates are checked only when you select \"Check now\"",
     "How to use · report a problem",
     "Downloads and installs the new version. Quit and start the app again to use it",
     "%s is installed. Quit and start the app again to use it",
     "If the WirePlumber script changed too, restart the headset (see ~/.cache/frame-mic-tuner/update.log)",
     "Release page: ",
-    // Apps & updates: other apps (as in frame-apps' strings.md)
-    "Companion apps", "Only the apps this app uses", "Toggles the mic mute with the aux button",
-    "Frame apps by sasaken@", "%2$d of %1$d not installed", "All %d are installed",
-    "Install", "Running", "Installed", "Running in Konsole…", "Used by this app",
-    "Installing opens the installer in Konsole. No sudo; everything goes into your home folder",
-    "Install, update and remove in the installer in Konsole",
-    "With update checks on, this list comes from frame.sasaken1102s.net (at most hourly; otherwise the last one or the built-in one)",
-    "Open the installer",
-    "Install %s", "Open the installer", "Konsole opens and runs this command",
-    "Konsole shows the progress (answer any questions there)",
-    "In the menu, pick the apps to install, update or remove by number",
-    "No sudo; everything goes into your home folder",
-    "Close Konsole when it's done; this panel updates too",
-    "Cancel", "Open in Konsole",
-    "A Konsole for this app is still open", "Couldn't open Konsole: no screen (DISPLAY isn't set)",
-    "Couldn't open Konsole: Konsole isn't installed", "Couldn't open Konsole",
     // 一番下の行
     "Start with SteamVR", "Quit", "Press again to quit",
 };
 
 const UiText kSimplifiedChinese = {
     // 标题
-    "麦克风", "使用中", "未使用", "静音中", "加载中…", "状态未知", "静音", "取消静音", "应用与更新", "麦克风设置",
+    "麦克风", "使用中", "未使用", "静音中", "加载中…", "状态未知", "静音", "取消静音", "更新", "麦克风设置",
     // 声音输出与麦克风
     "声音输出", "麦克风", "%d 个", "Frame 扬声器", "扬声器", "Frame 内置麦克风", "Frame 内置", "%s 的麦克风",
     // 标签页
@@ -216,31 +200,15 @@ const UiText kSimplifiedChinese = {
     // 使用的麦克风
     "选择麦克风", "回声消除和降噪仅适用于 Frame 内置麦克风", "支持回声消除和降噪",
     "声音直接传给应用", "使用此麦克风",
-    // 应用与更新：本应用
+    // 更新：本应用
     "本应用", "调节麦克风的回声消除和降噪",
     "每天自动检查更新", "自动检查已关闭，可手动检查",
-    "检查新版本", "关闭后，仅手动检查更新，应用列表也会停止刷新",
+    "检查新版本", "关闭后，只有点击“立即检查”时才会检查更新",
     "使用说明 · 问题反馈",
     "安装完成后，重启应用即可使用新版本",
     "已安装 %s。重启应用后生效",
     "音频组件更新后需重启头显（详见更新日志）",
     "发布页面：",
-    // 应用与更新：其他应用（按 frame-apps 的 strings.md 翻译）
-    "配套应用", "为麦克风添加快捷操作", "用 AUX 键开启或取消静音",
-    "sasaken@ 的 Frame 应用", "共 %1$d 个，%2$d 个未安装", "%d 个均已安装",
-    "安装", "运行中", "已安装", "正在 Konsole 中运行…", "本应用会用到",
-    "在 Konsole 中安装，无需管理员权限",
-    "在 Konsole 中安装、更新或卸载",
-    "开启“检查新版本”后，应用列表最多每小时刷新一次",
-    "打开安装程序",
-    "安装 %s", "打开安装程序", "将打开 Konsole 并运行以下命令",
-    "在 Konsole 中查看进度并按提示操作",
-    "输入编号，选择要安装、更新或卸载的应用",
-    "安装到主文件夹，无需管理员权限",
-    "完成后关闭 Konsole，面板会自动刷新",
-    "取消", "在 Konsole 中打开",
-    "该应用的安装窗口仍开着", "无法打开 Konsole：桌面未就绪",
-    "未安装 Konsole", "无法打开 Konsole",
     // 一番下の行
     "随 SteamVR 启动", "退出", "再按一次退出",
 };

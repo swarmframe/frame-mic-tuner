@@ -1,12 +1,7 @@
 // Checks for and installs app updates by running frame-update.sh, without blocking the caller.
-// Shared by the Steam Frame panels (copied from the frame-updater repository; see UPSTREAM next to
-// the copy). Depends only on the C++17 standard library and POSIX: no drawing, no i18n, no JSON
-// library. The panel maps UpdateStatus to its own text (see strings.md in frame-updater).
+// Depends on C++17 and POSIX. The panel maps UpdateStatus to its own text.
 //
 // Use from the panel's main loop:
-//   frame_updater::UpdateChecker updater({script, "frameeyeosc", "sasaken1102r/frameeyeosc",
-//                                         FRAMEEYEOSC_VERSION, "frameeyeosc-{version}-steamframe-aarch64.tar.gz",
-//                                         {"--with-panel"}});
 //   every frame:  updater.tick(config.update_check);
 //                 if (updater.revision() != drawn) redraw with updater.status();
 //   on "Update":  updater.install();
@@ -25,7 +20,7 @@ namespace frame_updater {
 /** What the checker needs to know about the app. */
 struct UpdaterConfig {
     std::string script;                           ///< absolute path of the installed frame-update.sh
-    std::string app;                              ///< app name: cache/config folder and unit name ("frameeyeosc")
+    std::string app;                              ///< app name: cache/config folder and unit name
     std::string repo;                             ///< GitHub "owner/name"
     std::string currentVersion;                   ///< version of the running app ("0.3.0")
     std::string assetPattern;                     ///< release file, {version} for the version

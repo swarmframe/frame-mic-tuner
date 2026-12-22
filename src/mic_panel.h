@@ -1,13 +1,12 @@
 // SteamVR ダッシュボードに出すマイクのパネル（描画・ボタンの当たり判定）と、サムネイル（アイコン）の絵。
 // 部品（切り替え・ボタン・カード・一番下の行）は共通の UI 部品 frame-ui で描き、色は theme.h（frame-ui と同じ）から取る。
-// 画面は 2 つ（マイクの設定 / アプリと更新）と、重ねて出す画面（音の出口を選ぶ・使うマイク）。配置は見本（1200×788）を横に広げた 1400×788。
+// 画面は 2 つ（マイクの設定 / 更新）と、重ねて出す画面（音の出口を選ぶ・使うマイク）。配置は見本（1200×788）を横に広げた 1400×788。
 #pragma once
 
 #include "config.h"
 #include "mic_state.h"
 #include "voice_check.h"
 
-#include "frame_apps.h"
 #include "frame_ui.h"
 #include "update_check.h"
 
@@ -26,7 +25,7 @@ enum class PanelAction {
     None,
     // ---- 見出し ----
     MuteToggle,       ///< 「ミュートする」/「ミュートを解除」（確認なし。今の状態の逆にする）
-    ShowApps,         ///< 「アプリと更新」（パネルの中で画面を切り替える）
+    ShowUpdates,         ///< 「更新」（パネルの中で画面を切り替える）
     ShowSettings,     ///< 「← マイクの設定へ」
     // ---- マイクの設定 ----
     OpenOutputPicker, ///< 「音の出口」の欄（音の出口を選ぶ画面を重ねる）
@@ -62,7 +61,7 @@ enum class PanelAction {
     KeepAwakeOn,      ///< 出口の行の「頭切れを防ぐ」: オン（key。その出口の keepAwake だけを変える）
     KeepAwakeOff,     ///< 出口の行の「頭切れを防ぐ」: オフ（key）
     MicUse,           ///< 「このマイクを使う」（key。既定の入力にする）
-    // ---- アプリと更新 ----
+    // ---- 更新 ----
     UpdateCheckNow,   ///< 「今すぐ確かめる」
     UpdateInstall,    ///< 「更新する」の 1 回目（パネルの中で確認の表示にするだけ）
     UpdateConfirmYes, ///< 確認の「更新する」
@@ -71,11 +70,6 @@ enum class PanelAction {
     UpdateDismiss,    ///< 「閉じる」
     UpdateCheckOn,    ///< 「新しい版の確認」オン
     UpdateCheckOff,   ///< 「新しい版の確認」オフ
-    AppsOpenList,     ///< 「ささけん＠の Frame アプリ」の行（一覧を重ねる）
-    AppInstall,       ///< 「入れる」（key = インストーラーでの呼び名。パネルの中で確認の画面を出す）
-    AppsOpenMenu,     ///< 「インストーラーを開く」（パネルの中で確認の画面を出す）
-    AppsConfirmCancel,///< 確認の「やめる」（パネルの中で戻る）
-    AppsConfirmLaunch,///< 確認の「Konsole で開く」（key = 呼び名。空ならメニュー）
     // ---- 一番下の行 ----
     LanguageMenu,     ///< 言語の一覧を開く・閉じる
     LanguagePick,     ///< 言語を選ぶ（index = Language の番号、key = 言語コード）
@@ -101,7 +95,7 @@ struct PanelHit {
 /** パネルの画面。 */
 enum class PanelView {
     Settings,  ///< マイクの設定
-    Apps,      ///< アプリと更新
+    Updates,      ///< 更新
 };
 
 /** 重ねて出す画面。 */
@@ -109,8 +103,6 @@ enum class PanelOverlay {
     None,
     OutputPicker,  ///< 音の出口を選ぶ
     MicPicker,     ///< 使うマイク
-    AppsList,      ///< ささけん＠の Frame アプリ（アプリと更新の画面から）
-    AppsConfirm,   ///< 入れる前の確認（実行するコマンドを見せる）
 };
 
 /** 描くときに渡す、今の状態（メインが作る）。 */
@@ -121,8 +113,6 @@ struct PanelModel {
     std::string activeOutputKey;             ///< 今の出口（設定をかけている出口。空なら一覧の既定）
     bool switchNotice = false;               ///< 自動で切り替えた知らせを出すか
     std::string switchKey;                   ///< その出口
-    std::vector<frame_apps::Entry> apps;     ///< ささけん＠のほかのアプリ（使うものが先、自分は入っていない）
-    bool menuBusy = false;                   ///< インストーラーのメニューの Konsole がまだ開いている
 };
 
 /**
@@ -200,12 +190,6 @@ public:
 
     /** 今の出口が変わった（自動の切り替え・ここから音を出す）: 設定の表示を今の出口に戻す。 */
     void followActiveOutput();
-
-    /**
-     * Konsole を開いた結果を知らせる。開けたら確認の画面を閉じ（一覧から開いたなら一覧に戻る）、開けなければ理由を出す。
-     * @param result AppsManager::openInstaller の結果
-     */
-    void setLaunchResult(frame_apps::LaunchResult result);
 
     /** @return 今の画面 */
     PanelView view() const { return view_; }
@@ -345,13 +329,6 @@ public:
      * @param key 出口のキー
      */
     void setViewedOutputForPreview(const std::string& key) { viewKey_ = key; }
-    /**
-     * 入れる前の確認の画面を出す。
-     * @param key 呼び名（空ならメニュー）
-     * @param fromList 一覧から開いたか（やめると一覧に戻る）
-     */
-    void openConfirmForPreview(const std::string& key, bool fromList);
-
     /** @return 画像の幅（px） */
     int width() const;
     /** @return 画像の高さ（px） */
@@ -375,7 +352,7 @@ private:
     const FontSet& fonts_;
     cairo_surface_t* surface_ = nullptr;
     cairo_t* cr_ = nullptr;
-    cairo_surface_t* appIcon_ = nullptr;  ///< このアプリのアイコン（サムネイルと同じ絵。アプリと更新の画面）
+    cairo_surface_t* appIcon_ = nullptr;  ///< このアプリのアイコン（サムネイルと同じ絵。更新の画面）
     std::vector<uint8_t> rgba_;
     std::vector<Button> buttons_;  ///< 最後に描いたときの配置
     std::vector<Track> tracks_;    ///< 最後に描いたときのバーの溝
@@ -417,11 +394,6 @@ private:
     PanelHit listPress_;            ///< 押した行・ボタン（ドラッグせずに離したら返す）
     double listStartY_ = 0.0;
     double listStartScroll_ = 0.0;
-    // ほかのアプリを入れる前の確認
-    std::string confirmKey_;                         ///< 入れるアプリの呼び名（空ならメニュー）
-    PanelOverlay confirmBack_ = PanelOverlay::None;  ///< やめたときに戻る画面（一覧から開いたなら一覧）
-    frame_apps::LaunchResult launchResult_ = frame_apps::LaunchResult::Started;  ///< 最後に開けなかった理由（Started なら無し）
-
     /**
      * バーの溝の上の x から値を出す（範囲に丸める）。
      * @param track 溝
@@ -493,7 +465,7 @@ private:
                       NoiseMode mode, const std::string& outputName);
     void drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const MicState& state, bool external);
     void drawVoice(const frame_ui::Canvas& ui, const UiText& t, const VoiceView& voice);
-    void drawApps(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
+    void drawUpdates(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawUpdateBox(const frame_ui::Canvas& ui, const UiText& t, frame_ui::Lang lang, const Config& config,
                        const frame_updater::UpdateStatus& update, frame_ui::Rect box);
     void drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const MicState& state);
@@ -501,16 +473,6 @@ private:
     void drawLanguageMenu(const frame_ui::Canvas& ui, Language current);
     void drawOutputPicker(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawMicPicker(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model);
-    /** アプリと更新の画面の右のカード（いっしょに使うアプリと、一覧を開く行）。 */
-    void drawRelatedApps(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model);
-    /**
-     * アプリの行 1 つ（アイコン・名前・説明か理由・右に「入れる」か状態の札）。
-     * @param inList 重ねた一覧の中か（「このアプリで使う」の札を出し、ボタンは離したときに返す）
-     */
-    void drawAppRow(const frame_ui::Canvas& ui, const UiText& t, const frame_apps::Entry& entry,
-                    frame_ui::Rect row, bool inList);
-    void drawAppsList(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model);
-    void drawAppsConfirm(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     /**
      * 重ねた画面の地（後ろを暗くし、枠のあるカード）と見出し・✕ を描く。
      * @return 中身を置き始める y
@@ -552,7 +514,7 @@ std::string outputDisplayName(const std::string& key, const std::string& name, c
 
 /**
  * ダッシュボードの下に並ぶサムネイル（アイコン）を描く。言語によらず同じ（マイクの絵と「Mic」の文字）。
- * ＋（プログラムを起動）のアイコン（contrib/icons）と、アプリと更新の画面のアイコンも同じ絵。
+ * ＋（プログラムを起動）のアイコン（contrib/icons）と、更新の画面のアイコンも同じ絵。
  * @param fonts 使うフォント
  * @param size 一辺の px
  * @param rgba 非乗算済み RGBA の書き込み先

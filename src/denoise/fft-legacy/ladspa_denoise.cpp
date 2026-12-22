@@ -113,7 +113,7 @@ const LADSPA_Descriptor kDescriptor = {
     "frame_mic_denoise",
     kPropertyRealtime | kPropertyHardRtCapable,
     "Frame Mic Tuner steady-noise remover",
-    "sasaken@",
+    "Swarmframe",
     "MIT",
     kPortCount,
     kPortDescriptors,

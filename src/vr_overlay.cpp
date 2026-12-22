@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr const char* kDashboardKey = "sasaken.frame-mic-tuner";
+constexpr const char* kDashboardKey = "swarmframe.frame-mic-tuner";
 constexpr const char* kDashboardName = "Mic";
 // パネルの 1px の幅（1200px を 2.8m に出していたときと同じ。約 429px/m で、v2 の 1024px / 2.4m ともほぼ同じ）。
 // 幅はパネルの px から決める: 1400×788 なら幅約 3.27m・高さ約 1.84m
@@ -458,7 +458,7 @@ int VrOverlay::switchAway(double seconds) {
         return 1;
     }
     vr::IVROverlay* overlay = vr::VROverlay();
-    constexpr const char* kAwayKey = "sasaken.frame-mic-tuner.probe-away";
+    constexpr const char* kAwayKey = "swarmframe.frame-mic-tuner.probe-away";
     vr::VROverlayHandle_t main = vr::k_ulOverlayHandleInvalid;
     vr::VROverlayHandle_t thumbnail = vr::k_ulOverlayHandleInvalid;
     const vr::EVROverlayError createError = overlay->CreateDashboardOverlay(kAwayKey, "Probe", &main, &thumbnail);

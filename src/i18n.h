@@ -1,7 +1,7 @@
 // 画面に出す文言の表（日本語・英語・簡体字中国語・ドイツ語・フランス語・スペイン語・イタリア語）。
 // 描画コードの中に文言を書かず、ここから引く。
 // 一番下の行のうち SteamVR と一緒に起動・終了はこの表。言語の名前はその言語自身の書き方（languageEndonym）。
-// 更新の帯と、いっしょに使うアプリのカタログは frame-ui / frame-apps の表（ja / en / sc だけ。ほかの言語は英語）。
+// 更新の状態表示には frame-ui の文言を使う。
 // ログや --print の出力は日本語のまま（ここには入れない）。
 #pragma once
 
@@ -36,7 +36,7 @@ struct UiText {
     const char* chipUnknown;       ///< 状態ラベル: つながりを読めない
     const char* mute;              ///< 「ミュートする」
     const char* unmute;            ///< 「ミュートを解除」
-    const char* appsButton;        ///< 「アプリと更新」
+    const char* updatesButton;        ///< 「更新」
     const char* backToSettings;    ///< 「← マイクの設定へ」（矢印は絵）
     // ---- 音の出口・マイクの欄 ----
     const char* outputLabel;       ///< 欄の小さな見出し（音の出口）
@@ -174,7 +174,7 @@ struct UiText {
     const char* micNoteBuiltin;    ///< 内蔵マイクの行の説明
     const char* micNoteExternal;   ///< 外付けのマイクの行の説明
     const char* useMic;            ///< 「このマイクを使う」
-    // ---- アプリと更新: このアプリ ----
+    // ---- 更新: このアプリ ----
     const char* thisApp;           ///< カードの見出し
     const char* thisAppDesc;       ///< このアプリの説明
     const char* updateAutoHint;    ///< 新しい版の確認がオンのときの説明
@@ -187,35 +187,6 @@ struct UiText {
     const char* updateInstalledFormat;  ///< 入れ終わった（%s は版）
     const char* updateInstalledHint;    ///< 入れ終わりの補足（WirePlumber が変わったらヘッドセットの再起動）
     const char* updateReleasePage;      ///< 「リリースページ: 」（手で更新するときに URL の前に出す）
-    // ---- アプリと更新: ほかのアプリ（vendor/frame-apps/strings.md から。簡体字中国語はこのアプリで訳した） ----
-    const char* appsRelatedTitle;       ///< いっしょに使うアプリ
-    const char* appsRelatedHint;        ///< このアプリの機能で使うものだけを出しています
-    const char* appsReasonAux;          ///< frame-aux-shortcuts を使う理由
-    const char* appsAllTitle;           ///< ささけん＠の Frame アプリ
-    const char* appsAllCountFormat;     ///< %1$d 個のうち %2$d 個が入っていません
-    const char* appsAllInstalledFormat; ///< %d 個すべて入っています
-    const char* appsInstall;            ///< 入れる
-    const char* appsChipRunning;        ///< 動作中
-    const char* appsChipInstalled;      ///< 入っています
-    const char* appsChipBusy;           ///< Konsole で実行中…
-    const char* appsRelatedTag;         ///< このアプリで使う
-    const char* appsInstallNote;        ///< いっしょに使うアプリの下の説明（Konsole・sudo なし・ホームの中だけ）
-    const char* appsListSub;            ///< 一覧の見出しの下
-    const char* appsListNote;           ///< 一覧の下の補足
-    const char* appsOpenInstaller;      ///< インストーラーを開く
-    const char* appsConfirmTitleFormat; ///< %s を入れる
-    const char* appsConfirmMenuTitle;   ///< インストーラーを開く
-    const char* appsConfirmLead;        ///< Konsole が開いて、このコマンドを実行します
-    const char* appsConfirmProgress;    ///< 1 つを入れるとき
-    const char* appsConfirmMenu;        ///< メニューのとき
-    const char* appsConfirmNoSudo;      ///< sudo は使いません…
-    const char* appsConfirmClose;       ///< 終わったら Konsole を閉じてね…
-    const char* appsConfirmCancel;      ///< やめる
-    const char* appsConfirmLaunch;      ///< Konsole で開く
-    const char* appsErrorBusy;          ///< LaunchResult::Busy
-    const char* appsErrorNoDisplay;     ///< LaunchResult::NoDisplay
-    const char* appsErrorNoKonsole;     ///< LaunchResult::NoKonsole
-    const char* appsErrorFailed;        ///< LaunchResult::Failed・UnknownApp
     // ---- 一番下の行（言語の名前は languageEndonym。オン／オフは上の on / off） ----
     const char* footerStart;         ///< SteamVR と一緒に起動
     const char* footerQuit;          ///< 終了

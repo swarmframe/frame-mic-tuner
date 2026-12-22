@@ -6,13 +6,7 @@ A SteamVR dashboard panel for the Steam Frame that switches the headset micropho
 
 | Quick (presets) | Fine-tune |
 |---|---|
-| ![The Quick tab](docs/v12-en-quick-speaker_2026-10-18_19-50-00.png) | ![The Fine-tune tab](docs/v12-en-fine_2026-10-18_19-50-00.png) |
-
-### Demo video (with sound)
-
-The Frame's speakers play a blizzard sound while the voice check records, and the two recordings are played back. 1st clip: noise suppression off (Speaker preset). 2nd clip: echo cancellation off too (Earphones preset). With echo cancellation off, the blizzard from the speakers leaks into the mic. The panel in the video is in Japanese.
-
-https://github.com/user-attachments/assets/14b5e180-f417-4d90-85f5-6ba1dc573546
+| ![The Quick tab](docs/panel-en-quick.png) | ![The Fine-tune tab](docs/panel-en-fine.png) |
 
 ## What it does
 
@@ -23,8 +17,8 @@ https://github.com/user-attachments/assets/14b5e180-f417-4d90-85f5-6ba1dc573546
 - **Signal path**: shows whether an app is using the mic and which filters the sound actually goes through (mic → EQ → echo cancellation → noise suppression or steady noise → apps), read from the live PipeWire links. **Auto gain** hangs under the echo cancellation step, because it runs inside it; on the Fine-tune tab, a line under the switches says it only works while echo cancellation is on.
 - **Mute**: the header shows "In use", "Not in use" or a red "Muted" (muted from Steam, `wpctl`, an aux button or anywhere else), and a **Mute** / **Unmute** button right next to it.
 - **Voice check**: records up to 10 seconds of the final sound apps receive, keeps the last 5 recordings in the panel, and plays them through the current output. Each clip can be exported as a WAV.
-- **Apps & updates** (button at the top right; a pink dot means there's something to look at): the running version, **Check now** and **Update**, the **Check for updates** switch, and the author's other Steam Frame apps. The one this app works with, frame-aux-shortcuts (toggles the mic mute with the aux button), is listed first; the others are one tap away. Installing opens the installer in Konsole after showing you the exact command.
-- Japanese, English, Simplified Chinese, German, French, Spanish and Italian UI. Text and controls meet WCAG 2.x AA contrast.
+- **Updates** (top right) shows the running version, checks for releases and installs updates from this repository. A pink dot indicates an available update or an update result.
+- English and Simplified Chinese UI. Text and controls meet WCAG 2.x AA contrast.
 
 Why this is needed: while an app uses the mic, SteamOS runs it through EQ, echo cancellation and noise suppression. Echo cancellation strongly reduces small sounds, and noise suppression silences anything that doesn't sound like a voice. With earphones there is no speaker sound to cancel, so turning echo cancellation off lets more of your voice through. Noise suppression also removes breath and whispers (measured on a Frame: breaths 10–55 dB lower even at its mildest setting), so **FFT-Legacy** only takes out the steady background (about 20 dB at the default strength) and leaves them alone (they lost 0–1.4 dB). SteamOS's echo cancellation also has automatic gain control built in, so your voice reaches apps louder on the Frame's speakers than on earphones (about 6 dB when measured at a normal speaking level; it depends on how loud you speak), and apps like VRChat need a different mic volume for each; with **Auto gain** off you keep echo cancellation for the Frame's speakers and your voice is about as loud as with earphones.
 
@@ -33,72 +27,67 @@ Why this is needed: while an app uses the mic, SteamOS runs it through EQ, echo 
 - A Steam Frame with Developer Mode on and SSH access (Settings > System > Developer Mode, then set a password under Developer). Choose a strong password: with SSH on, anyone on your network who knows it can log in to the headset.
 - SteamVR on the headset. Building from source (see below) needs cmake, ninja, g++, pkg-config and the cairo, FreeType, Fontconfig, PipeWire and Vulkan development files, which already come with SteamOS; a downloaded release doesn't need any of them.
 
-## Install
+## Manual installation
 
-### Easiest: install right inside the Frame (recommended)
+### Install a release package
 
-No PC needed. In Konsole on the Frame (+ on the bar at the bottom → the list of programs → Konsole), type this command, press Enter, and pick **3** (frame-mic-tuner) from the menu.
+Download `frame-mic-tuner-<version>.tar.gz` from [this project's Releases](https://github.com/swarmframe/frame-mic-tuner/releases). In a terminal on your computer, go to the download directory, set the headset IP and release version, then copy the package to the headset:
 
 ```sh
-curl -fsSL https://frame.sasaken1102s.net | sh
+frame_ip='headset IP address'
+version='x.y.z'
+scp "frame-mic-tuner-$version.tar.gz" "steamos@$frame_ip:"
+ssh "steamos@$frame_ip"
 ```
 
-- Do this once first: Steam Settings → System → turn on "Enable Developer Mode" (while it's off, Konsole doesn't show up in the + list).
-- The other apps (frameeyeosc, frame-jp-keyboard, frame-perf-overlay, frame-aux-shortcuts) can be installed from the same menu.
-- You can read the script before running it: `curl -fsSL https://frame.sasaken1102s.net/i | less`.
-- To update, run the same command and pick the same number again. To uninstall, use `u` in the menu.
-- Step-by-step guide and video: https://frame.sasaken1102s.net
-- To install without any prompts: `curl -fsSL https://frame.sasaken1102s.net | sh -s -- install mic`
-
-What gets installed and the options are the same as in "Install from a PC" below (it runs `install.sh` for you).
-
-### Install from a PC
-
-Download `frame-mic-tuner-<version>.tar.gz` from the [releases page](https://github.com/sasaken1102r/frame-mic-tuner/releases) and copy it to the headset, for example from your PC:
+On the headset, set `version` to the version you just downloaded and run:
 
 ```sh
-scp frame-mic-tuner-*.tar.gz steamos@<headset-ip>:
-```
-
-Then on the headset (`ssh steamos@<headset-ip>`):
-
-```sh
-tar xzf frame-mic-tuner-*.tar.gz
+version='x.y.z'
+tar -xzf "frame-mic-tuner-$version.tar.gz"
 cd frame-mic-tuner
 ./install.sh
 ```
 
-Or build it from source instead (also on the headset):
+### Build and install from source
+
+Run these commands in a terminal or SSH session on the headset:
 
 ```sh
-git clone https://github.com/sasaken1102r/frame-mic-tuner.git
+git clone https://github.com/swarmframe/frame-mic-tuner.git
 cd frame-mic-tuner
 ./install.sh
 ```
 
-Then **restart the headset** once, so WirePlumber loads the switch script. Don't restart PipeWire or WirePlumber by hand while playing: SteamVR and Steam Link lose their sound. If that happens anyway, restart SteamVR on the headset (or reconnect Steam Link) and the sound comes back.
+Restart the headset once so WirePlumber loads the configuration. Installation writes to your home directory and requires no sudo.
 
-No sudo is needed. `install.sh` puts everything into your home directory (`~/.local/bin`, `~/.local/share`, `~/.config`), so SteamOS updates don't remove it. To update by hand: download the new release and run its `install.sh` again (or, in a source checkout, `git pull && ./install.sh`) — or just press **Update** in the panel's **Apps & updates** once it shows a newer version is available. Version 0.1.0 has no update button, so going from 0.1.0 to 0.2.0 has to be done by hand this once.
+To update manually, run `./install.sh` from the new release, or run `git pull --ff-only origin main && ./install.sh` in your clone of this repository. To migrate an existing installation to this fork, install it manually once and restart the headset. After that, the panel's **Updates** screen uses this project's GitHub Releases.
 
 What gets installed:
 
 - the app, a launcher entry for the dashboard's **+** (launch a program) list, and its icons
 - a systemd user unit for starting it together with SteamVR (not enabled unless you turn it on; see below)
 - a WirePlumber script and config (`contrib/wireplumber/`) that replace SteamOS's microphone tracker with one whose echo cancellation (and its auto gain) and noise suppression can be switched. It behaves like the original otherwise.
-- the shared update script (`~/.local/share/frame-mic-tuner/frame-update.sh`, from `vendor/frame-updater/`), used by **Apps & updates**
+- the update script (`~/.local/share/frame-mic-tuner/frame-update.sh`, from `vendor/frame-updater/`), used by **Updates**
 - Three LADSPA plugins in `~/.local/lib/frame-mic-tuner/` and their PipeWire configuration. The `frame-mic-tuner-denoise.service` user service hosts them and the echo canceller without auto gain. Only the selected noise filter processes the mic while an app records.
 
-### Uninstall
+## Manual uninstall
 
 Uninstall performs a full cleanup by default and requires no `--purge` flag. A successful uninstall removes app-owned files and state created during installation, updates, and use, including leftovers from older versions. Reinstalling starts with fresh app settings.
 
-Run `./uninstall.py` from the extracted release or source directory. You can also run `~/.local/bin/frame-mic-tuner-uninstall` after installation, or use `./install.sh --uninstall` with an up-to-date package. All three run the same full removal. Run as the installing user without sudo.
+Run the installed uninstaller on the headset:
+
+```sh
+~/.local/bin/frame-mic-tuner-uninstall
+```
+
+From an extracted release or source checkout you can also run `./uninstall.py` or `./install.sh --uninstall`. Run as the installing user without sudo.
 
 The script stops the panel, filters and updater, then removes services, autostart, launchers, installed files, app configuration, runtime files, update logs and private caches. It restarts PipeWire and WirePlumber and also restarts the PulseAudio compatibility service if it was running. SteamOS's current default input and output preferences stay in place. The script removes app-owned entries in WirePlumber state, restores the native microphone policy and waits for the default input and output to appear. It restores the voice filter sensitivity and hold time captured at install if the running SteamOS version still exposes those controls. Active games and streams may briefly lose audio.
 
 Uninstall restores the previous mute state for microphones changed through the app. A connected microphone can be restored directly. For a disconnected microphone, the script can restore an exact WirePlumber route or source entry that still contains the app's last mute value. If there is no safe match, it prints the device name and finishes without changing its current state. Verification must pass before the installed uninstaller, its recovery record and the files listed in the extracted package manifest are removed.
 
-The application list, icons and update files use `~/.cache/frame-mic-tuner/` by default and are removed together. The shared system journal and any system crash dumps use system retention rules. The older shared `frame-apps` cache, other apps' data, source checkouts, manual builds, downloaded archives and explicitly exported files are kept.
+Update files and private caches are stored under `~/.cache/frame-mic-tuner/` by default and removed on uninstall. The system journal and crash dumps follow system retention rules. Source checkouts, manual builds, downloaded archives and explicitly exported files are kept.
 
 ## Usage
 
@@ -116,15 +105,14 @@ The application list, icons and update files use `~/.cache/frame-mic-tuner/` by 
 5. **Mute** / **Unmute** (top, next to the status): mutes or unmutes the default mic at once, without asking.
 6. **Voice check**: press **Record**, say something, and press **Stop** (it stops by itself after 10 seconds). Switch the setting, record again, and use ▶ on each row to compare. Select **Export WAV** on a row to save the clip. Recording stops as soon as you close the panel.
 7. **Start with SteamVR** (bottom row): turn it on to have the app start automatically with SteamVR from now on. You can also enable it with `./install.sh --autostart`.
-8. **Language**: the panel starts in your Steam Frame's language (Japanese, Simplified Chinese, German, French, Spanish or Italian when Steam is set to that language, English otherwise). Change it with the menu at the bottom left (日本語, English, 简体中文, Deutsch, Français, Español, Italiano); your choice is saved.
+8. **Language**: the panel uses Simplified Chinese when Steam is set to Chinese and English otherwise. Use the menu at the bottom left to change the language.
 9. **Quit**: press it twice, or hover over the Mic icon in the dashboard and choose Close.
-10. **Apps & updates** (top right; **← Mic settings** goes back). **This app** shows the running version. **Check now** looks for a newer release right away (this works even if **Check for updates** is off).
+10. **Updates** (top right; **← Mic settings** goes back). **This app** shows the running version. **Check now** looks for a newer release right away (this works even if **Check for updates** is off).
     - When one is available, the box gets an accent-colored border and says "Version X is available". Press **Update**; it asks "Update to X?" with **Cancel** and **Update** (the question goes away by itself after 3 seconds). Press **Update** again to start. The box then shows the progress ("Updating: Downloading", and so on).
     - The panel stays open and keeps running the old version while it installs. When it says "X is installed. Quit and start the app again to use it", press **Quit** twice and start the app again from **+** (or restart SteamVR), then **Close** the message if it's still shown. If the new version changed the WirePlumber script, restart the headset too (the box reminds you, and the update log says whether it changed).
-    - If it says "This version can't be installed from here" (the release has no `SHA256SUMS` or no package), update by hand as described under Install; the box shows the release page.
+    - If it says "This version can't be installed from here" (the release has no `SHA256SUMS` or no package), update by hand as described under [Manual installation](#manual-installation); the box shows the release page.
     - If the update fails, the box gets a red border, says why and that nothing was changed, and offers **Try again** and **Close**. If only the check fails (for example with no network), just the text turns red and **Check now** stays.
-    - **Check for updates** on / off: off stops the daily check and the fetching of the app list (see Privacy).
-    - **Companion apps** shows frame-aux-shortcuts (toggles the mic mute with the aux button) with **Install** when it's missing. "Frame apps by sasaken@" opens the full list. **Install** and **Open the installer** first show the exact command; **Open in Konsole** then runs it in Konsole, where the installer shows its progress. No sudo; everything goes into your home folder.
+    - **Check for updates** on / off: off stops the daily check (see Privacy).
 
 The settings are also available from SSH:
 
@@ -171,7 +159,6 @@ A change made this way (or by an aux button) is noticed while the panel is open,
 - **The update check fails, or "Update" doesn't do anything**: `~/.cache/frame-mic-tuner/update.log` has the details, and `~/.cache/frame-mic-tuner/update-check.json` / `update-state.json` the last raw answer. Turning **Check for updates** off (or `update_check: false` in the settings file) stops the automatic daily check without removing **Check now** / **Update**.
 - **The settings didn't switch when I plugged in earphones**: the app only follows the *default* output. If SteamVR keeps playing through the Frame's speakers, press **Play sound here** on the earphones in **Output** (or choose them in SteamVR's audio settings). Outputs that aren't real devices (filters, virtual outputs) are ignored.
 - **The start of sounds is cut off with USB-C earphones**: turn on **Stop cut-off** for that output in **Output**. If it doesn't help, it doesn't work for that adapter, so turn it off again.
-- **"Couldn't open Konsole"** when installing another app: Konsole needs Developer Mode (Steam Settings → System → Enable Developer Mode).
 
 ## Collect diagnostics from a computer
 
@@ -185,20 +172,19 @@ Each run saves a bundle under `temp/logs/<UTC timestamp>/` with application and 
 - While it records, the panel shows "● Recording". Recording stops as soon as you close the panel.
 - The microphone may pick up the voices of people around you. Keep that in mind before recording.
 - To pick the default language it reads the `language` line of Steam's `~/.steam/registry.vdf` once at startup (read only).
-- The app has no telemetry. Its network use is the update check and the app list (below):
-  - **When**: while the app runs, it asks GitHub at startup if its last answer is more than 24 hours old, and after that about once a day (an hour later after a failed check). **Check now** asks right away. Turn **Check for updates** off in **Apps & updates** (or set `update_check: false` in the settings file) to stop the automatic check; then it only connects when you press **Check now** or **Update**.
-  - **What it sends**: one HTTPS request for this project's latest release to `api.github.com`, with no account, ID or usage data. Like any web request, GitHub sees your IP address and the User-Agent of `curl`. Your recordings, settings and logs are never sent.
+- The app has no telemetry. Its network use is the update check:
+  - **When**: while the app runs, it asks GitHub at startup if its last answer is more than 24 hours old, and after that about once a day (an hour later after a failed check). **Check now** asks right away. Turn **Check for updates** off in **Updates** (or set `update_check: false` in the settings file) to stop the automatic check; then it only connects when you press **Check now** or **Update**.
+  - **What it sends**: one HTTPS request for the latest `swarmframe/frame-mic-tuner` release to `api.github.com`, with no account, ID or usage data. Like any web request, GitHub sees your IP address and the User-Agent of `curl`. Your recordings, settings and logs are never sent.
   - **What it receives**: the latest release's version number, its page and the names and links of its files. The answer is kept in `~/.cache/frame-mic-tuner/update-check.json`.
   - **Only when you press Update and confirm**, it also downloads that release's package and `SHA256SUMS` from `github.com` / `*.githubusercontent.com`.
-- With **Check for updates** on, it also fetches the list of the author's other Steam Frame apps and their icons from `frame.sasaken1102s.net` (at most once an hour, kept in `~/.cache/frame-mic-tuner/`). It is a plain HTTPS GET with nothing attached (`curl -q --proto =https --max-redirs 0`): like GitHub, `frame.sasaken1102s.net` sees your IP address and the User-Agent of `curl`, and nothing else is sent. Turning **Check for updates** off stops this too, and the panel then shows the last fetched list or the one built into the app. When you install another app from **Apps & updates**, Konsole opens and runs the installer command shown on the confirmation, which connects to `frame.sasaken1102s.net` and GitHub inside Konsole.
-- Files include `~/.config/frame-mic-tuner/config.json`, `~/.cache/frame-mic-tuner/` for app list and update data, and a PID lock in `$XDG_RUNTIME_DIR`. The local recovery record at `~/.local/state/frame-mic-tuner/restore.json` holds audio settings needed for uninstall. The active and previous release files live under `~/.local/state/frame-mic-tuner/installations/`.
+- Files include `~/.config/frame-mic-tuner/config.json`, `~/.cache/frame-mic-tuner/` for update data, and a PID lock in `$XDG_RUNTIME_DIR`. The local recovery record at `~/.local/state/frame-mic-tuner/restore.json` holds audio settings needed for uninstall. The active and previous release files live under `~/.local/state/frame-mic-tuner/installations/`.
 
 ## Disclaimer
 
 - Use at your own risk. This project was made with Claude Opus 5.5, an AI model. I've tested it on my own Steam Frame, but I can't take responsibility for what happens on yours, so please read the code and check it yourself before you run it. The software comes with no warranty (see [LICENSE](LICENSE)).
-- What it changes: the WirePlumber settings `frame-mic.echo-cancel`, `frame-mic.auto-gain` and `frame-mic.noise-mode` (older trackers use the two legacy noise settings) (through `wpctl settings`), the noise suppressor's two live parameters "VAD Threshold (%)" and "VAD Grace Period (ms)" and the steady-noise remover's "Strength (dB)" (through `pw-cli set-param`; they go back to their defaults when the audio or that service restarts), and WirePlumber's configuration in your home directory, where it replaces SteamOS's microphone tracker with its own script. The install also adds a systemd user service, `frame-mic-tuner-denoise.service`, that always runs a separate small PipeWire process with the noise plugins from `~/.local/lib/frame-mic-tuner/` and the echo canceller without auto gain (removed by `./install.sh --uninstall`). When you press **Play sound here**, **Use this mic** / **Use the built-in mic** or **Mute** / **Unmute**, it changes the default output, the default mic or its mute (through `wpctl set-default` / `wpctl set-mute`, like SteamVR's audio settings do). While **Stop cut-off** is on for the current output, it plays an inaudible 5 Hz tone to that output (an audio stream named "Frame Mic Tuner keep-awake"). Apart from that it only enables or disables its own systemd user unit when you ask it to, opens Konsole with the installer when you confirm installing another app, and, when you update from the panel, runs the new release's `install.sh` in a short-lived systemd user unit (`frame-mic-tuner-update`).
+- What it changes: the WirePlumber settings `frame-mic.echo-cancel`, `frame-mic.auto-gain` and `frame-mic.noise-mode` (older trackers use the two legacy noise settings) (through `wpctl settings`), the noise suppressor's two live parameters "VAD Threshold (%)" and "VAD Grace Period (ms)" and the steady-noise remover's "Strength (dB)" (through `pw-cli set-param`; they go back to their defaults when the audio or that service restarts), and WirePlumber's configuration in your home directory, where it replaces SteamOS's microphone tracker with its own script. The install also adds a systemd user service, `frame-mic-tuner-denoise.service`, that always runs a separate small PipeWire process with the noise plugins from `~/.local/lib/frame-mic-tuner/` and the echo canceller without auto gain (removed by `./install.sh --uninstall`). When you press **Play sound here**, **Use this mic** / **Use the built-in mic** or **Mute** / **Unmute**, it changes the default output, the default mic or its mute (through `wpctl set-default` / `wpctl set-mute`, like SteamVR's audio settings do). While **Stop cut-off** is on for the current output, it plays an inaudible 5 Hz tone to that output (an audio stream named "Frame Mic Tuner keep-awake"). Apart from that it only enables or disables its own systemd user unit when you ask it to and, when you update from the panel, runs the new release's `install.sh` in a short-lived systemd user unit (`frame-mic-tuner-update`).
 - Installation leaves PipeWire and WirePlumber running. Uninstall reloads them to restore the native audio policy in the same command. Both run without root and leave `/etc` and the ALSA mixer alone.
-- **Update**: downloads the latest release's `.tar.gz` and `SHA256SUMS` from GitHub over HTTPS (only to GitHub's own hosts), checks the hash, and only then extracts it into `~/.cache/frame-mic-tuner/update/` and runs its `install.sh`. The installer preserves the current SteamVR autostart setting. It stages the release files and retains the previous release. If service activation fails, the installer restores the previous files, service configuration and autostart links. After an abrupt interruption, the next run of the installer completes that recovery before continuing. It refuses a release with no `SHA256SUMS`, a hash mismatch, or an archive containing an absolute path, `..`, a link or a special file; nothing is changed if any of that happens. The download is deleted afterwards. `SHA256SUMS` is a checksum published in the same release, not a signature: it catches a corrupted or incomplete download, but not a release that was replaced on GitHub. The running app isn't restarted: quit it and start it again to use the new version. See [frame-update.sh's own notes](vendor/frame-updater/frame-update.sh) for the exact steps.
+- **Update**: downloads the latest `swarmframe/frame-mic-tuner` release's `.tar.gz` and `SHA256SUMS` from GitHub over HTTPS (only to GitHub's own hosts), checks the hash, and only then extracts it into `~/.cache/frame-mic-tuner/update/` and runs its `install.sh`. The installer preserves the current SteamVR autostart setting. It stages the release files and retains the previous release. If service activation fails, the installer restores the previous files, service configuration and autostart links. After an abrupt interruption, the next run of the installer completes that recovery before continuing. It refuses a release with no `SHA256SUMS`, a hash mismatch, or an archive containing an absolute path, `..`, a link or a special file; nothing is changed if any of that happens. The download is deleted afterwards. `SHA256SUMS` is a checksum published in the same release, not a signature: it catches a corrupted or incomplete download, but not a release that was replaced on GitHub. The running app isn't restarted: quit it and start it again to use the new version. See [frame-update.sh's own notes](vendor/frame-updater/frame-update.sh) for the exact steps.
 - A SteamOS update can change how the microphone filters are set up. If that happens, the switches may stop working until this project is updated. Because the switch script is a required part of WirePlumber, a script that no longer loads can also stop all sound on the headset (see Troubleshooting). `./uninstall.py` removes the replacement and reloads SteamOS audio.
 - This is an unofficial project with no affiliation with or endorsement from Valve Corporation. Steam, Steam Frame, SteamOS, SteamVR and Steam Link are trademarks and/or registered trademarks of Valve Corporation in the U.S. and/or other countries. The names are used here only to say what this works with.
 
@@ -213,16 +199,47 @@ cmake -G Ninja -S . -B build && ninja -C build
 
 Useful options that don't need SteamVR: `--print`, `--set-ns-vad N` / `--set-ns-grace N` (apply a noise filter strength right away without saving it), `--set-steady on|off` and `--set-steady-db N` (switch FFT-Legacy or apply FFT strength right away; the strength isn't saved), `--set-gain on|off` (switch the echo canceller's Auto gain), `--dump-png PATH` (render the panel, with `--fake-*` states for screenshots, such as `--fake-output`, `--fake-switched`, `--fake-external-mic`, `--fake-steady on`, `--fake-steady-missing`, `--fake-gain off`, `--fake-gain-missing`, `--fake-denoise-stopped`, `--fake-update STATE`, and `--view` / `--overlay` for the other screens), `--test-record 3` (record 3 seconds and play them back), `--contrast-report` (WCAG contrast of every color pair) and `--version`. Design notes, how the switch script works and test results are in [docs/DEVELOPMENT.ja.md](docs/DEVELOPMENT.ja.md) (Japanese).
 
-The update mechanism (`vendor/frame-updater/`), the shared UI parts (`vendor/frame-ui/`) and the list of the author's other apps (`vendor/frame-apps/`) are copied from shared, private repositories; don't edit the copies by hand — their `verify.sh` (run by `scripts/package.sh`) checks that they weren't.
-
 Release builds keep the compiler's speed optimization and enable link-time optimization when supported, plus removal of unused code and data. After building, `ctest --test-dir build --output-on-failure` runs the existing `--self-test`, the exhaustive pixel-conversion tests and the steady-noise remover's tests (`tests/denoise_test.cpp`) without SteamVR or audio hardware. `./build/rgba-test --benchmark` also compares conversion timing with the previous algorithm. Tests are not included in release packages; configure with `-DBUILD_TESTING=OFF` to skip building them.
 
 ### Releasing
 
-On macOS or Linux with Docker and `just` installed, run `just build`. It uses the same Linux ARM64 container as GitHub Actions, checks the vendored files, runs the C++ and Python tests, and writes `dist/frame-mic-tuner-<version>.tar.gz` and `dist/SHA256SUMS`. Copy the archive to the Steam Frame, extract it, and run `./install.sh` inside the extracted directory. The panel updater also needs `SHA256SUMS` attached to the release.
+On macOS or Linux with Docker and `just` installed, run `just build`. It uses the same Linux ARM64 container as GitHub Actions, runs the C++ and Python tests, and writes `dist/frame-mic-tuner-<version>.tar.gz` and `dist/SHA256SUMS`. Copy the archive to the Steam Frame, extract it, and run `./install.sh` inside the extracted directory. The panel updater also needs `SHA256SUMS` attached to the release.
 
 Run `just up-version major`, `just up-version minor`, or `just up-version patch` to bump the app version in the root `VERSION` file. The default is `patch`. Add a `## x.y.z (YYYY-MM-DD)` section with release changes to `CHANGELOG.md` and commit both files. Run **Build Release** manually in GitHub Actions with `version` set to the value in `VERSION`. The workflow validates the version and the changelog in the archive, then publishes both files with `vx.y.z` as the tag, title, and release notes. Select `prerelease` for a testing release, which GitHub excludes from latest-release checks.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The bundled OpenVR header (`third_party/openvr/`) is BSD-3-Clause by Valve Corporation. The language icon (`assets/heroicons-language-16-solid.svg`, also built into the program) is from [Heroicons](https://github.com/tailwindlabs/heroicons) by Tailwind Labs, MIT. `vendor/frame-updater/`, `vendor/frame-ui/` and `vendor/frame-apps/` (including the other apps' icons built into the program) are copies of the author's own code and are MIT like the rest of this repository. Licenses of the bundled header and the libraries it uses are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+MIT. See [LICENSE](LICENSE). Licenses for bundled dependencies and icons are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## Acknowledgments
+
+This project is derived from [the original Frame Mic Tuner repository](https://github.com/sasaken1102r/frame-mic-tuner). Thanks to the original author for their work.
+
+<details>
+<summary>MIT license and copyright notice</summary>
+
+```text
+MIT License
+
+Copyright (c) 2026 sasaken1102r
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
