@@ -191,20 +191,44 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(hook("ExecStartPre", "third"), 0)
         self.assertEqual(hook("ExecStartPost", "third", check_result=1), 0)
         self.assertFalse((runtime / "third").exists())
+        self.assertTrue(self.dropin.exists())
+
+        self.dropin.unlink()
+        self.assertEqual(hook("ExecStartPre", "fourth"), 0)
+        self.write(self.dropin, "custom.frame-mic-tracker\n")
+        self.assertEqual(hook("ExecStartPost", "fourth", check_result=1), 1)
+        self.assertEqual(hook("ExecStopPost", "fourth", "exit-code"), 0)
+        self.assertFalse(self.dropin.exists())
+
+        self.assertEqual(hook("ExecStartPre", "fifth"), 0)
+        self.write(self.dropin, "custom.frame-mic-tracker\n")
+        self.assertEqual(hook("ExecStopPost", "fifth", "exit-code"), 0)
+        self.assertFalse(self.dropin.exists())
 
     def test_override_is_enabled_only_after_all_startup_guard_hooks_are_loaded(self):
         source = Path(removal.__file__).parent / "contrib/wireplumber"
         native_tracker = self.write(self.home / "valve.lua", "Valve tracker\n")
-        post_hooks = ("ExecStartPost={ argv[]=frame-mic-guard }\n"
-                      "ExecStopPost={ argv[]=frame-mic-guard }\n")
-        guard_hooks = "ExecStartPre={ argv[]=frame-mic-guard }\n" + post_hooks
+        paths = {**self.paths, "config": self.home / "new config"}
+        fragment = shared.wp_dropin(paths["config"])
+        phases = ("ExecStartPre", "ExecStartPost", "ExecStopPost")
+
+        def hooks(guard_id, phases=phases):
+            return "\n".join(f"{phase}={{ path=/usr/bin/bash ; argv[]=/usr/bin/bash -c script {guard_id} arg ; }}"
+                             for phase in phases)
+
+        guard_id = f"frame-mic-guard-v2-{os.fsencode(fragment).hex()}"
+        old_guard = f"frame-mic-guard-v2-{os.fsencode(self.dropin).hex()}"
 
         with patch.object(installer, "VALVE_TRACKER", native_tracker):
-            with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=post_hooks)):
-                self.assertEqual(installer.stage_tracker(source, self.paths), shared.NATIVE_POLICY)
+            for loaded in (hooks(guard_id, phases[1:]), hooks(old_guard), hooks("frame-mic-guard")):
+                with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=loaded)):
+                    self.assertEqual(installer.stage_tracker(source, paths), shared.NATIVE_POLICY)
 
-            with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=guard_hooks)):
-                self.assertIn(shared.TRACKER_FEATURE, installer.stage_tracker(source, self.paths))
+            with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=hooks(guard_id))):
+                self.assertIn(shared.TRACKER_FEATURE, installer.stage_tracker(source, paths))
+            guard_text = (paths["config"] / shared.TRACKER_GUARD).read_text()
+            self.assertEqual(guard_text.count(guard_id), 3)
+            self.assertIn(f'"{fragment}"', guard_text)
 
             with patch.object(shared, "wait_for_graph", side_effect=shared.OperationError("Incompatible")):
                 self.assertEqual(installer.stage_tracker(source, self.paths), shared.NATIVE_POLICY)
@@ -386,13 +410,13 @@ class UninstallTests(unittest.TestCase):
         state = shared.make_state(False)
         state["mutes"]["source"] = {"name": "usb-mic", "file": None, "key": None,
                                     "before": True, "applied": False}
-        nodes = [
-            {"id": 11, "info": {"props": {"node.name": "other-mic", "media.class": "Audio/Source"}}},
+        nodes = self.native_audio_graph() + [
+            {"id": 12, "info": {"props": {"node.name": "other-mic", "media.class": "Audio/Source"}}},
             {"id": 27, "info": {"props": {"node.name": "usb-mic", "media.class": "Audio/Source"}}},
         ]
         with patch.object(shared, "graph", return_value=nodes), \
                 patch.object(removal, "mute_value", side_effect=[False, True]), \
-                patch.object(shared, "wait_for_graph", side_effect=lambda predicate, *_args, **_kwargs: predicate(nodes)), \
+                patch.object(shared, "wait_for_graph", self.check_graph), \
                 patch.object(shared, "run") as run:
             removal.restore_audio(state)
         run.assert_called_once_with("wpctl", "set-mute", "27", "1")
@@ -558,21 +582,80 @@ class UninstallTests(unittest.TestCase):
                 self.run_uninstall()
         self.assertFalse(any(call[0] == "stop" for call in self.system_calls))
 
-    def test_native_audio_check_rejects_own_settings_and_filters(self):
-        objects = [
+    def native_audio_graph(self):
+        return [
             {"props": {"metadata.name": "default"}, "metadata": [
                 {"subject": 0, "key": "default.audio.sink", "value": {"name": "speakers"}},
                 {"subject": 0, "key": "default.audio.source", "value": '{"name": "microphone"}'},
             ]},
             {"props": {"metadata.name": "sm-settings"}, "metadata": []},
             {"props": {"metadata.name": "persistent-sm-settings"}, "metadata": []},
+            {"id": 10, "info": {"props": {"node.name": "microphone", "media.class": "Audio/Source"}}},
+            {"id": 11, "info": {"props": {"node.name": "speakers", "media.class": "Audio/Sink"}}},
         ]
+
+    def check_graph(self, predicate, description, **_kwargs):
+        objects = shared.graph()
+        if not predicate(objects):
+            raise shared.OperationError(f"Could not verify {description}")
+        return objects
+
+    def test_native_audio_check_requires_live_defaults_and_rejects_own_settings_and_filters(self):
+        objects = self.native_audio_graph()
+        self.assertFalse(removal.native_audio(objects[:3]))
+        self.assertFalse(removal.native_audio(objects[:-1]))
         self.assertTrue(removal.native_audio(objects))
-        objects[-1]["metadata"].append({"subject": 0, "key": "frame-mic.echo-cancel", "value": True})
+        mic_props = objects[3]["info"]["props"]
+        mic_props["media.class"] = "Audio/Sink"
         self.assertFalse(removal.native_audio(objects))
-        objects[-1]["metadata"].clear()
+        mic_props["media.class"] = "Audio/Source/Virtual"
+        self.assertTrue(removal.native_audio(objects))
+        persistent = objects[2]["metadata"]
+        persistent.append({"subject": 0, "key": "frame-mic.echo-cancel", "value": True})
+        self.assertFalse(removal.native_audio(objects))
+        persistent.clear()
         objects.append({"info": {"props": {"node.name": "frame_mic_denoise_source"}}})
         self.assertFalse(removal.native_audio(objects))
+
+    def test_uninstall_retains_mute_recovery_until_native_devices_are_ready(self):
+        state = shared.make_state(False)
+        change = {"name": "microphone", "file": None, "key": None, "before": False, "applied": True}
+        state["mutes"]["microphone"] = change
+        objects = self.native_audio_graph()
+
+        with patch.object(shared, "wait_for_graph", self.check_graph), patch.object(shared, "graph") as graph, \
+                patch.object(shared, "run") as run, patch.object(removal, "mute_value") as mute:
+            graph.return_value = objects[:3]
+            for already_reloaded in (False, True):
+                state["audio_reloaded"] = already_reloaded
+                shared.write_state(self.state_path, state)
+                with self.assertRaisesRegex(shared.OperationError, "Could not verify native SteamOS audio"):
+                    self.run_uninstall()
+                self.assertEqual(shared.read_state(self.state_path)["mutes"]["microphone"], change)
+                self.assertTrue(self.installed.is_file())
+            mute.assert_not_called()
+
+            graph.return_value = objects
+            mute.side_effect = [True, False]
+            self.run_uninstall()
+            run.assert_called_once_with("wpctl", "set-mute", "10", "0")
+        self.assertFalse(self.state_path.exists())
+
+    def test_uninstall_finishes_and_allows_reinstall_when_saved_vad_is_unavailable(self):
+        state = shared.make_state(False)
+        state["vad"] = [23.0, 500.0]
+        shared.write_state(self.state_path, state)
+
+        with patch.object(shared, "wait_for_graph", self.check_graph), \
+                patch.object(shared, "graph", return_value=self.native_audio_graph()), \
+                patch.object(shared, "log") as log, patch.object(shared, "run") as run:
+            self.run_uninstall()
+            run.assert_not_called()
+        self.assertTrue(any("does not expose the saved noise suppression controls" in call.args[0]
+                            for call in log.call_args_list))
+        self.assertFalse(self.state_path.exists())
+        self.assertFalse(self.installed.exists())
+        self.assertEqual(self.install_package(self.fake_release(self.home / "new", "new version")), 0)
 
 
 if __name__ == "__main__":

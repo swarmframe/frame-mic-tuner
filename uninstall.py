@@ -45,6 +45,21 @@ def default_metadata(objects):
     return values
 
 
+def live_audio_defaults(objects):
+    defaults = shared.metadata(objects, "default")
+    if defaults is None:
+        return False
+    nodes = [shared.node_props(obj) for obj in objects]
+    for kind in ("source", "sink"):
+        name = node_name(defaults.get(f"default.audio.{kind}"))
+        media_class = f"Audio/{kind.title()}/"
+        if name is None or not any(props.get("node.name") == name
+                                   and f"{props.get('media.class')}/".startswith(media_class)
+                                   for props in nodes):
+            return False
+    return True
+
+
 def mute_value(device):
     result = shared.run("wpctl", "get-volume", str(device), timeout=5).stdout.strip()
     if not result.startswith("Volume:"):
@@ -116,11 +131,7 @@ def tracker_start_ready(objects, pid):
             or not shared.tracker_ready(objects, pid) or not shared.tracker_graph_compatible(objects)):
         return False
 
-    defaults = default_metadata(objects)
-    audio_nodes = {props.get("node.name") for obj in objects if (props := shared.node_props(obj))
-                   and (props.get("media.class") or "").startswith("Audio/")
-                   and props.get("node.name")}
-    if any(node_name(defaults.get(key)) not in audio_nodes for key in ("default.audio.source", "default.audio.sink")):
+    if not live_audio_defaults(objects):
         return False
 
     # The Lua marker confirms the expected values. Verify that pw-dump can see
@@ -296,12 +307,11 @@ def clean_wp_state(roots, state, mute_root):
 
 
 def native_audio(objects):
-    values = shared.metadata(objects, "default")
     settings = shared.metadata(objects, "sm-settings")
     persistent = shared.metadata(objects, "persistent-sm-settings")
     filters_gone = not any(str(shared.node_props(obj).get("node.name", "")).startswith(("frame_mic_", shared.APP + "-"))
                            for obj in objects)
-    return (values is not None and settings is not None and persistent is not None and filters_gone
+    return (live_audio_defaults(objects) and settings is not None and persistent is not None and filters_gone
             and not SETTINGS.intersection(settings) and not SETTINGS.intersection(persistent))
 
 
@@ -314,7 +324,7 @@ def restore_audio(state):
             name, before, applied, saved_key = identity, change, None, (None, None)
         if before == applied:
             continue
-        objects = shared.graph()
+        objects = shared.wait_for_graph(native_audio, "native SteamOS audio before restoring microphone mute")
         node = shared.microphone(objects, name)
         if node is None or (saved_key[0] and mute_state_key(objects, node) != saved_key):
             if identity not in state.get("saved_mutes_restored", []):
@@ -333,23 +343,38 @@ def restore_audio(state):
                 raise
             shared.log(f"Microphone {name} disconnected during recovery: {exc}")
 
-    saved_vad = state["vad"]
-    if saved_vad is not None:
-        objects = shared.wait_for_graph(lambda objects: shared.vad_params(objects)[1] is not None,
-                                 "SteamOS noise suppression controls")
-        device, values = shared.vad_params(objects)
-        def same_vad(values):
-            return values is not None and all(math.isclose(actual, saved, abs_tol=0.001)
-                                              for actual, saved in zip(values, saved_vad))
+    restore_vad(state["vad"])
 
-        if not same_vad(values):
-            controls = " ".join(f'"{key}" {float(value)!r}' for key, value in zip(shared.VAD_CONTROLS, saved_vad))
-            shared.run("pw-cli", "set-param", str(device), "Props", "{ params = [ " + controls + " ] }")
-        shared.wait_for_graph(lambda objects: same_vad(shared.vad_params(objects)[1]),
-                       "restored SteamOS noise suppression controls")
-        shared.log(f"Verified noise suppression sensitivity {saved_vad[0]}% and hold {saved_vad[1]} ms")
-    else:
+
+def restore_vad(saved_vad):
+    if saved_vad is None:
         shared.log("No pre-install noise suppression readings. The audio restart loads SteamOS defaults.")
+        return
+
+    try:
+        objects = shared.wait_for_graph(lambda objects: shared.vad_params(objects)[1] is not None,
+                                       "SteamOS noise suppression controls")
+    except shared.OperationError:
+        objects = shared.graph()
+        if not native_audio(objects):
+            raise
+        if shared.vad_params(objects)[1] is None:
+            shared.log("The running SteamOS audio graph does not expose the saved noise suppression controls. "
+                       "Keeping the current SteamOS noise suppression settings.")
+            return
+
+    device, values = shared.vad_params(objects)
+
+    def same_vad(values):
+        return values is not None and all(math.isclose(actual, saved, abs_tol=0.001)
+                                          for actual, saved in zip(values, saved_vad))
+
+    if not same_vad(values):
+        controls = " ".join(f'"{key}" {float(value)!r}' for key, value in zip(shared.VAD_CONTROLS, saved_vad))
+        shared.run("pw-cli", "set-param", str(device), "Props", "{ params = [ " + controls + " ] }")
+        shared.wait_for_graph(lambda objects: same_vad(shared.vad_params(objects)[1]),
+                              "restored SteamOS noise suppression controls")
+    shared.log(f"Verified noise suppression sensitivity {saved_vad[0]}% and hold {saved_vad[1]} ms")
 
 
 def collected_paths(home, roots):
