@@ -23,6 +23,7 @@ FILTER = f"{APP}-denoise.service"
 FILTER_CONFIG = "frame-mic-denoise.conf"
 FILTER_COMPAT_CONFIG = "frame-mic-denoise-compat.conf"
 NOISE_MODE_KEY = "frame-mic.noise-mode"
+NOISE_TRIAL_KEY = "frame-mic.noise-trial"
 DENOISE_PLUGINS = {
     "frame-mic-denoise.so": ("@PLUGIN_PATH@", "frame_mic_denoise_capture"),
     "frame-mic-fft-v2.so": ("@FFT_V2_PATH@", "frame_mic_fft_v2_capture"),

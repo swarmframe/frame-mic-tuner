@@ -10,6 +10,7 @@ import re
 import signal
 import stat
 import sys
+import tempfile
 import time
 
 if __name__ == "__main__":
@@ -22,7 +23,7 @@ UNITS = (shared.PANEL, shared.FILTER, shared.UPDATE)
 PIPEWIRE = "pipewire.service"
 PIPEWIRE_PULSE = "pipewire-pulse.service"
 LEGACY_SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
-SETTINGS = LEGACY_SETTINGS | {shared.NOISE_MODE_KEY}
+SETTINGS = LEGACY_SETTINGS | {shared.NOISE_MODE_KEY, shared.NOISE_TRIAL_KEY}
 STREAM_STATE_FILES = ("stream-properties", "stream-props", "stream-target")
 
 
@@ -152,6 +153,33 @@ def tracker_start_ready(objects, pid):
 
     if not live_audio_defaults(objects):
         return False
+    # A recorder can appear after Lua published its startup marker.
+    mic = shared.microphone(objects, shared.FRAME_MIC)
+    mic_targets = {shared.FRAME_MIC, str(mic["id"]), str(shared.node_props(mic).get("object.serial", ""))}
+    mic_targets.discard("")
+    mic_targets.add(shared.FRAME_MIC.removeprefix("alsa_loopback_device."))
+    active_inputs = set()
+    linked_inputs = set()
+    for obj in objects:
+        if obj.get("type") != "PipeWire:Interface:Link":
+            continue
+        link = obj.get("info") or {}
+        if link.get("state") in ("active", "paused"):
+            linked_inputs.add(link.get("input-node-id"))
+        if link.get("state") == "active":
+            active_inputs.add(link.get("input-node-id"))
+    using_frame = node_name(shared.metadata(objects, "default").get("default.audio.source")) == shared.FRAME_MIC
+    for obj in objects:
+        props = shared.node_props(obj)
+        if props.get("media.class") != "Stream/Input/Audio" or props.get("node.virtual") in (True, "true"):
+            continue
+        target = props.get("target.object")
+        if str(target) in mic_targets or (using_frame and target is None):
+            if (obj.get("info") or {}).get("state") == "running":
+                if obj.get("id") not in active_inputs:
+                    return False
+            elif target is not None and obj.get("id") not in linked_inputs:
+                return False
 
     # The Lua marker confirms the expected values. Verify that pw-dump can see
     # the boolean entries for the current node IDs, including newly added nodes.
@@ -167,6 +195,39 @@ def check_tracker_start(fragment):
     pid = os.environ.get("MAINPID")
     shared.wait_for_graph(lambda objects: tracker_start_ready(objects, pid),
                    "the Frame Mic Tuner tracker at WirePlumber startup", timeout=8)
+
+
+def stage_native_config(fragment, runtime):
+    """Give the next WirePlumber start a writable view without the failing fragment."""
+    wp_config = fragment.parent.parent
+    override = os.environ.get("WIREPLUMBER_CONFIG_DIR")
+    if override:
+        dirs = override.split(os.pathsep)
+        matches = [i for i, path in enumerate(dirs) if path and Path(path).resolve() == wp_config]
+        if not matches:
+            raise shared.OperationError(f"Cannot isolate {fragment} in WIREPLUMBER_CONFIG_DIR.")
+        source, key = wp_config, "WIREPLUMBER_CONFIG_DIR"
+    else:
+        source, key = shared.locations(os.environ, Path.home())["config"], "XDG_CONFIG_HOME"
+    relative = fragment.relative_to(source)
+    shadow = Path(tempfile.mkdtemp(prefix="native-config-", dir=runtime))
+    output = shadow
+    for name in relative.parts:
+        for entry in source.iterdir():
+            if entry.name != name:
+                (output / entry.name).symlink_to(entry)
+        source /= name
+        output /= name
+        if source != fragment:
+            output.mkdir()
+
+    if override:
+        for index in matches:
+            dirs[index] = str(shadow)
+        value = os.pathsep.join(dirs)
+    else:
+        value = str(shadow)
+    shared.atomic_write(runtime / "native.env", f"{key}={json.dumps(value, ensure_ascii=False)}\n")
 
 
 def unit_status(unit):
@@ -631,6 +692,8 @@ def main():
     modes.add_argument("--set-mute", choices=("0", "1"), help=argparse.SUPPRESS)
     modes.add_argument("--record-config", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-started", type=Path, help=argparse.SUPPRESS)
+    modes.add_argument("--tracker-native", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--stage-native-config", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-active", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--run-filters", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -643,6 +706,13 @@ def main():
         except (shared.OperationError, ValueError) as error:
             shared.log(f"Tracker startup check failed: {error}")
             return 1
+    if args.tracker_native:
+        shared.wait_for_graph(native_audio, "SteamOS audio after the tracker startup fallback", timeout=8)
+        shared.log("SteamOS audio is ready after tracker fallback.")
+        return 0
+    if args.stage_native_config:
+        stage_native_config(*args.stage_native_config)
+        return 0
     if args.tracker_active:
         try:
             return 0 if shared.tracker_ready(shared.graph()) else 1

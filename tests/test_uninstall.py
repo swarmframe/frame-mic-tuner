@@ -16,6 +16,14 @@ import uninstall as removal
 
 
 class UninstallTests(unittest.TestCase):
+    def test_tracker_fallbacks_and_trial_expiry(self):
+        lua = shutil.which("lua5.4") or shutil.which("lua")
+        if not lua:
+            self.skipTest("Lua interpreter is unavailable")
+        root = Path(removal.__file__).parent
+        subprocess.run([lua, str(root / "tests/test_tracker.lua"),
+                        str(root / "contrib/wireplumber/frame-mic-tracker.lua")], check=True)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -164,6 +172,14 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(removal.tracker_start_ready(graph, "999"))
         self.assertFalse(removal.tracker_start_ready([obj for obj in graph if obj is not speaker], "123"))
         self.assertTrue(removal.tracker_start_ready(graph, "123"))
+        recorder = node(13, "recorder", "Stream/Input/Audio", **{"target.object": shared.FRAME_MIC})
+        self.assertFalse(removal.tracker_start_ready([*graph, recorder], "123"))
+        parked = {"type": "PipeWire:Interface:Link", "info": {"input-node-id": 13, "state": "paused"}}
+        self.assertTrue(removal.tracker_start_ready([*graph, recorder, parked], "123"))
+        recorder["info"]["state"] = "running"
+        self.assertFalse(removal.tracker_start_ready([*graph, recorder, parked], "123"))
+        parked["info"]["state"] = "active"
+        self.assertTrue(removal.tracker_start_ready([*graph, recorder, parked], "123"))
 
     def test_runtime_crash_keeps_override_but_failed_startup_restores_native_tracker(self):
         guard = Path(removal.__file__).parent / "contrib/wireplumber" / Path(shared.TRACKER_GUARD).name
@@ -198,6 +214,10 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue(self.dropin.exists())
         self.assertEqual(hook("ExecStopPost", "second", "exit-code"), 0)
         self.assertFalse(self.dropin.exists())
+        self.assertTrue((runtime / "native-pending").exists())
+        self.assertEqual(hook("ExecStartPre", "native"), 0)
+        self.assertEqual(hook("ExecStartPost", "native"), 0)
+        self.assertFalse((runtime / "native-pending").exists())
 
         self.write(self.dropin, "another application's policy\n")
         self.assertEqual(hook("ExecStartPre", "third"), 0)
@@ -217,6 +237,39 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(hook("ExecStopPost", "fifth", "exit-code"), 0)
         self.assertFalse(self.dropin.exists())
 
+    def test_startup_guard_can_bypass_a_fragment_in_a_read_only_config(self):
+        runtime = self.home / "run"
+        runtime.mkdir()
+        user_conf = self.paths["config"]
+        other = self.write(self.dropin.with_name("80-other.conf"), "other WirePlumber rules\n")
+        client = self.write(user_conf / "pipewire/client.conf", "client rules\n")
+        guard = Path(removal.__file__).parent / "contrib/wireplumber" / Path(shared.TRACKER_GUARD).name
+        helper = self.write(self.home / "startup.py", f"import sys\nsys.path.insert(0, {str(Path(removal.__file__).parent)!r})\n"
+                            "from pathlib import Path\nfrom uninstall import stage_native_config\n"
+                            "stage_native_config(*map(Path, sys.argv[2:]))\n")
+        (runtime / "test").touch()
+        line = next(line for line in guard.read_text().splitlines() if line.startswith("ExecStopPost="))
+        argv = [arg.replace("@FRAGMENT@", str(self.dropin))
+                .replace("%t/frame-mic-tuner-wireplumber", str(runtime))
+                .replace("%h/.local/bin/frame-mic-tuner-uninstall", str(helper))
+                for arg in shlex.split(line.split(":", 1)[1])]
+        no_unlink = self.write(self.home / "simulate-rm", '#!/bin/sh\ncase "$3" in *.conf) exit 1;; esac\nexec rm "$@"\n')
+        no_unlink.chmod(0o755)
+        argv[0] = shutil.which("bash")
+        for name, path in (("rm", str(no_unlink)), ("python3", sys.executable), ("touch", shutil.which("touch")),
+                           ("grep", shutil.which("grep"))):
+            argv[2] = argv[2].replace(f"/usr/bin/{name}", shlex.quote(path))
+        env = {**os.environ, "XDG_CONFIG_HOME": str(user_conf), "WIREPLUMBER_CONFIG_DIR": "",
+               "INVOCATION_ID": "test", "SERVICE_RESULT": "exit-code", "PYTHONDONTWRITEBYTECODE": "1"}
+        result = subprocess.run(argv, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.dropin.exists())
+        self.assertTrue((runtime / "native-pending").exists())
+        shadow = Path(json.loads((runtime / "native.env").read_text().removeprefix("XDG_CONFIG_HOME=")))
+        self.assertFalse(shared.wp_dropin(shadow).exists())
+        self.assertEqual((shared.wp_dropin(shadow).parent / other.name).resolve(), other)
+        self.assertEqual((shadow / "pipewire/client.conf").resolve(), client)
+
     def test_override_is_enabled_only_after_all_startup_guard_hooks_are_loaded(self):
         source = Path(removal.__file__).parent / "contrib/wireplumber"
         native_tracker = self.write(self.home / "valve.lua", "Valve tracker\n")
@@ -228,7 +281,7 @@ class UninstallTests(unittest.TestCase):
             return "\n".join(f"{phase}={{ path=/usr/bin/bash ; argv[]=/usr/bin/bash -c script {guard_id} arg ; }}"
                              for phase in phases)
 
-        guard_id = f"frame-mic-guard-v2-{os.fsencode(fragment).hex()}"
+        guard_id = f"frame-mic-guard-v3-{os.fsencode(fragment).hex()}"
         old_guard = f"frame-mic-guard-v2-{os.fsencode(self.dropin).hex()}"
 
         with patch.object(installer, "VALVE_TRACKER", native_tracker):

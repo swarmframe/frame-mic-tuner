@@ -32,24 +32,24 @@ local BUILTIN_SOURCE_LOOPBACK = "alsa_loopback_device." .. BUILTIN_SOURCE
 local BUILTIN_CAPTURE_LOOPBACK = "alsa_loopback_stream." .. BUILTIN_SOURCE
 -- 「一定の雑音を消す」のノードと smart filter の名前（contrib/denoise/frame-mic-denoise.conf）
 local NS_FILTERS = {
-  [3] = { source = "frame_mic_denoise_source", name = "frame-mic-tuner-denoise" },
+  [3] = { source = "frame_mic_denoise_source", capture = "frame_mic_denoise_capture", name = "frame-mic-tuner-denoise" },
   [4] = { source = "frame_mic_fft_v2_source", capture = "frame_mic_fft_v2_capture", name = "frame-mic-tuner-fft-v2" },
   [5] = { source = "frame_mic_xiphrnn_source", capture = "frame_mic_xiphrnn_capture", name = "frame-mic-tuner-xiphrnn" },
 }
 local ns_modes = {}
 local own_filters = {}
-local watched_ns_nodes = {}
+local watched_nodes = {}
 for mode, filter in pairs (NS_FILTERS) do
   ns_modes[filter.source] = mode
   own_filters[filter.name] = true
-  if filter.capture then
-    watched_ns_nodes[filter.capture] = true
-    watched_ns_nodes[filter.source] = true
-  end
+  watched_nodes[filter.capture] = true
+  watched_nodes[filter.source] = true
 end
 
+local NOISE_KEY = "frame-mic.noise-mode"
+local TRIAL_KEY = "frame-mic.noise-trial"
 local function noise_mode ()
-  local mode = Settings.get_int ("frame-mic.noise-mode")
+  local mode = Settings.get_int (NOISE_KEY)
   if mode > 0 then return mode end
   if Settings.get_boolean ("frame-mic.steady-noise") then return 3 end
   return Settings.get_boolean ("frame-mic.noise-suppression") and 2 or 1
@@ -57,6 +57,11 @@ end
 -- 自動音量調整なしのエコー除去のノードと、マイク側の smart filter の名前（同じファイル）
 local OWN_EC_SOURCE = "frame_mic_ec_source"
 local OWN_EC_SINK = "frame_mic_ec_sink"
+local OWN_EC_PLAYBACK = "frame_mic_ec_filter_chain_playback"
+local OWN_EC_NODES = { OWN_EC_SOURCE, OWN_EC_SINK, "frame_mic_ec_capture", OWN_EC_PLAYBACK }
+for _, name in ipairs (OWN_EC_NODES) do
+  watched_nodes[name] = true
+end
 local OWN_EC_FILTER = "frame-mic-tuner-ec-source"
 local ECHO_KEY = "frame-mic.echo-cancel"
 local GAIN_KEY = "frame-mic.auto-gain"
@@ -66,10 +71,19 @@ local state = {
   source = "",  -- 既定のマイク（default.audio.source の名前）
 }
 local tracker_ready = false
+local managers_ready = false
+local route_ready = false
+local route_timer = false
+local route_plan = nil
+local route_failures = 0
+local bypass_filters = false
+local ec_pair = nil
+local ec_fallback = false
 local noise_pair = nil
 local noise_fallback = false
-local noise_timer = false
-local noise_failed_checks = 0
+local trial_mode, trial_base, trial_generation = 0, 0, 0
+local frame_recorders = {}
+local selected_ec, selected_ns
 
 -- フィルターのノード（Valve の設定で steamos.mic_filter = true が付いているもの）
 local filters_om = ObjectManager {
@@ -102,17 +116,12 @@ end
 
 -- エコー除去に、自動音量調整なしの方（frame_mic_ec_*）を使うか: 自動音量調整がオフで、そのノードがあるとき
 -- （frame-mic-tuner-denoise.service が止まっていれば、Valve の本体のまま）。設定が無いとき（nil）はオンとして扱う
-local function own_ec_wanted ()
-  return Settings.get_boolean (GAIN_KEY) == false
-      and filters_om:lookup { Constraint { "node.name", "=", OWN_EC_SOURCE } } ~= nil
-end
-
 local function valve_ec_use ()
-  return builtin_source () and not own_ec_wanted ()
+  return builtin_source () and not selected_ec
 end
 
 local function own_ec_use ()
-  return builtin_source () and own_ec_wanted ()
+  return builtin_source () and selected_ec
 end
 
 -- 予備があるときの段ごとの決まり。use = 今の既定のマイクでこの段を入れるか、key = 切れる設定。
@@ -129,10 +138,10 @@ local RULES = {
 -- 戻り値: 設定のキー（nil なら常にマイクの使用状況だけで決める。EQ など）と、ほかに要る条件（nil なら無し）
 local function legacy_rule_for (name)
   if name == OWN_EC_SOURCE or name == OWN_EC_SINK then
-    return ECHO_KEY, own_ec_wanted
+    return ECHO_KEY, function () return selected_ec end
   end
   if name:find ("^echo_cancel") then
-    return ECHO_KEY, function () return not own_ec_wanted () end
+    return ECHO_KEY, function () return not selected_ec end
   end
   return nil, nil
 end
@@ -205,7 +214,7 @@ end
 
 -- 1 つのフィルターを今の状態に合わせる
 local function node_enabled (name, mode, fallback)
-  if state.stream_count == 0 then return false end
+  if state.stream_count == 0 or bypass_filters then return false end
   if ns_modes[name] then
     return builtin_source () and mode == ns_modes[name]
   end
@@ -242,27 +251,32 @@ local function frame_route_source (name)
   return name and (name == BUILTIN_SOURCE or capture_for_source (name))
 end
 
-local function noise_nodes_ready (filter)
-  local capture = audio_nodes:lookup { Constraint { "node.name", "=", filter.capture } }
-  local source = filters_om:lookup { Constraint { "node.name", "=", filter.source } }
-  if capture and source and capture:get_state () ~= "error" and source:get_state () ~= "error" then
-    return capture.properties ["object.id"] .. ":" .. source.properties ["object.id"]
+local function node_generation (names)
+  local ids = {}
+  for i, name in ipairs (names) do
+    local node = audio_nodes:lookup { Constraint { "node.name", "=", name } }
+    if not node or node:get_state () == "error" then return nil end
+    ids[i] = node.properties ["object.serial"] or node.properties ["object.id"]
   end
+  return table.concat (ids, ":")
 end
 
-local function recordings_use_noise_filter (filter_source)
-  local nodes, by_name, inputs = {}, {}, {}
+local function recording_routes ()
+  local nodes, by_name, by_serial, inputs = {}, {}, {}, {}
   for node in audio_nodes:iterate () do
     local props = node.properties
     local id, name = props ["object.id"], props ["node.name"]
     if id and name then
       local entry = { name = name, group = props ["node.link-group"], id = id,
+        serial = props ["object.serial"] or id, autoconnect = props ["node.autoconnect"] ~= "false",
         recorder = props ["media.class"] == "Stream/Input/Audio" and props ["node.virtual"] ~= "true",
         target = props ["target.object"], node = node }
       nodes[id] = entry
       by_name[name] = entry
+      by_serial[entry.serial] = entry
     end
   end
+  local ec_playback_linked = false
   for link in links_om:iterate () do
     local props = link ["global-properties"]
     local input, output = props ["link.input.node"], props ["link.output.node"]
@@ -270,82 +284,128 @@ local function recordings_use_noise_filter (filter_source)
       local incoming = inputs[input] or {}
       incoming[#incoming + 1] = { source = nodes[output], active = link.state == "active" }
       inputs[input] = incoming
-    end
-  end
-
-  local through_filter
-  local function connected (incoming, filtered, depth)
-    local active = false
-    for _, link in ipairs (incoming or {}) do
-      if link.active then
-        if not link.source or not through_filter (link.source, filtered, depth) then return false end
-        active = true
+      -- The reference link is allowed to be paused while the speakers are quiet.
+      if nodes[output] and nodes[output].name == OWN_EC_PLAYBACK then
+        ec_playback_linked = ec_playback_linked or link.state == "active" or link.state == "paused"
       end
     end
-    return active
-  end
-  through_filter = function (source, filtered, depth)
-    if source.name == BUILTIN_SOURCE then return filtered end
-    if depth == 0 then return false end
-    local capture = by_name[capture_for_source (source.name)]
-    return capture and capture.group == source.group
-        and connected (inputs[capture.id], filtered or source.name == filter_source, depth - 1)
   end
 
-  local connected_frame, waiting_default = false, false
+  local monitored, current = {}, {}
   for id, node in pairs (nodes) do
     if node.recorder then
       local incoming = inputs[id]
-      if not incoming then
-        if frame_route_source (node.target) or (not node.target and node.node:get_state () == "running") then return false end
-        waiting_default = waiting_default or not node.target
-      end
+      local tracks_frame, active = false, false
       for _, link in ipairs (incoming or {}) do
+        active = active or link.active
         if link.source and frame_route_source (link.source.name) then
-          if not connected (incoming, false, 8) then return false end
-          connected_frame = true
-          break
+          tracks_frame = true
         end
+      end
+      local target = by_name[node.target] or by_serial[node.target]
+      if tracks_frame or (not incoming and (frame_recorders[node.serial] or
+          frame_route_source (target and target.name or node.target) or
+          (node.autoconnect and not node.target))) then
+        if active or node.node:get_state () == "running" or (not incoming and frame_recorders[node.serial]) then
+          current[node.serial] = true
+        end
+        if not incoming or current[node.serial] then monitored[#monitored + 1] = incoming or {} end
       end
     end
   end
-  return connected_frame or not waiting_default
+  frame_recorders = current
+
+  local function connected_recordings (filter_source)
+    local through_filter
+    local function connected (incoming, filtered, depth)
+      local active = false
+      for _, link in ipairs (incoming or {}) do
+        if link.active then
+          if not link.source or not through_filter (link.source, filtered, depth) then return false end
+          active = true
+        end
+      end
+      return active
+    end
+    through_filter = function (source, filtered, depth)
+      if source.name == BUILTIN_SOURCE then return filtered end
+      if depth == 0 then return false end
+      local capture = by_name[capture_for_source (source.name)]
+      return capture and capture.group == source.group
+          and connected (inputs[capture.id], filtered or source.name == filter_source, depth - 1)
+    end
+    for _, incoming in ipairs (monitored) do
+      if not connected (incoming, filter_source == nil, 8) then return false end
+    end
+    return true
+  end
+  return connected_recordings, ec_playback_linked or #monitored == 0
 end
 
 -- すべてのフィルターを今の状態に合わせる
-local function apply_all ()
+local apply_all
+local function watch_recording_route ()
+  if not builtin_source () or state.stream_count == 0 then
+    route_timer = false
+    return false
+  end
+  local routes, ec_playback_linked = recording_routes ()
+  local ec_ok = not selected_ec or (ec_playback_linked and routes (OWN_EC_SOURCE))
+  local ns_ok = not selected_ns or routes (selected_ns)
+  route_ready = ec_ok and ns_ok and routes ()
+  if route_ready then
+    route_failures = 0
+    if not tracker_ready then apply_all () end
+  elseif not bypass_filters then
+    route_failures = route_failures + 1
+    if route_failures == 4 then
+      if not ec_ok or not ns_ok then
+        ec_fallback = ec_fallback or not ec_ok
+        noise_fallback = noise_fallback or not ns_ok
+        Log.warning ("Frame Mic Tuner: custom microphone filter did not link; restoring the SteamOS filter")
+      else
+        bypass_filters = true
+        Log.warning ("Frame Mic Tuner: microphone path did not reconnect; bypassing filters for this recording")
+      end
+      apply_all ()
+    end
+  end
+  return true
+end
+
+apply_all = function ()
   local metadata = metadata_om:lookup { Constraint { "metadata.name", "=", "filters" } }
   if metadata == nil then
     return
   end
   read_defaults ()
+  local recording = builtin_source () and state.stream_count > 0
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
-  local mode = noise_mode ()
+  local mode = trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base and trial_mode or noise_mode ()
   local filter = NS_FILTERS[mode]
-  local check_noise = filter and filter.capture and state.stream_count > 0 and builtin_source ()
-  local pair = check_noise and noise_nodes_ready (filter) or nil
+  local ec = state.stream_count > 0 and Settings.get_boolean (ECHO_KEY) and Settings.get_boolean (GAIN_KEY) == false
+  local pair = ec and node_generation (OWN_EC_NODES)
+  if pair ~= ec_pair then ec_pair, ec_fallback = pair, false end
+  pair = recording and filter and node_generation ({ filter.source, filter.capture }) or nil
   if pair ~= noise_pair then
-    noise_pair, noise_fallback, noise_failed_checks = pair, false, 0
+    noise_pair, noise_fallback = pair, false
   end
-  if check_noise then
-    if not pair or noise_fallback then
-      mode = 2
-    elseif not noise_timer then
-      noise_timer = true
-      Core.timeout_add (250, function ()
-        if noise_pair then
-          local active = NS_FILTERS[noise_mode ()]
-          noise_failed_checks = active and recordings_use_noise_filter (active.source) and 0 or noise_failed_checks + 1
-          if noise_failed_checks < 4 then return true end
-          -- Keep the fallback for this recording session. Its own links must not trigger a new switch.
-          noise_fallback = true
-        end
-        noise_timer = false
-        apply_all ()
-        return false
-      end)
-    end
+  if not recording then
+    bypass_filters, route_ready, frame_recorders = false, false, {}
+  end
+  if recording and filter and (not noise_pair or noise_fallback) then mode = 2 end
+  selected_ec = not bypass_filters and ec_pair and not ec_fallback
+  selected_ns = not bypass_filters and NS_FILTERS[mode] and NS_FILTERS[mode].source or nil
+  local plan = table.concat ({ tostring(selected_ec and ec_pair or false),
+    tostring(selected_ns and noise_pair or false), tostring(mode), tostring(bypass_filters),
+    tostring(Settings.get_boolean (ECHO_KEY)) }, "/")
+  if plan ~= route_plan or not recording then
+    route_plan, route_failures, route_ready = plan, 0, false
+  end
+  if recording and not route_timer then
+    route_timer = true
+    Core.timeout_add (250, watch_recording_route)
   end
   local fallback = has_fallback ()
   local enable = {}
@@ -368,10 +428,10 @@ local function apply_all ()
   for _, id in ipairs (enable) do
     set_disabled (metadata, id, "false")
   end
-  if has_capture_filter then
+  if has_capture_filter and managers_ready and (not recording or route_ready) then
     -- PipeWire と同期してから、書いた値をノードごとに読み返す。
     Core.sync (function (error)
-      if error or tracker_ready then return end
+      if error or tracker_ready or (builtin_source () and state.stream_count > 0 and not route_ready) then return end
       for node_id, disabled in pairs (expected) do
         if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
       end
@@ -381,17 +441,17 @@ local function apply_all ()
   end
 end
 
-local function watch_noise_node (_, node)
+local function watch_filter_node (_, node)
   local name = node.properties ["node.name"]
-  if not watched_ns_nodes[name] then return end
+  if not watched_nodes[name] then return end
   node:connect ("state-changed", function (_, old, new)
     if old == "error" or new == "error" then apply_all () end
   end)
   apply_all ()
 end
-audio_nodes:connect ("object-added", watch_noise_node)
+audio_nodes:connect ("object-added", watch_filter_node)
 audio_nodes:connect ("object-removed", function (_, node)
-  if watched_ns_nodes[node.properties ["node.name"]] then apply_all () end
+  if watched_nodes[node.properties ["node.name"]] then apply_all () end
 end)
 
 filters_om:connect ("object-added", function ()
@@ -406,6 +466,20 @@ metadata_om:connect ("object-added", function ()
 end)
 
 local subscription = Settings.subscribe ("frame-mic.*", function ()
+  local requested = Settings.get_int (TRIAL_KEY)
+  if requested ~= trial_mode then
+    trial_mode, trial_base = requested, Settings.get_int (NOISE_KEY)
+    trial_generation = trial_generation + 1
+    if requested ~= 0 then
+      noise_pair, noise_fallback, bypass_filters = nil, false, false
+      local generation = trial_generation
+      -- The panel may exit after requesting a trial. Its saved mode stays authoritative.
+      Core.timeout_add (1500, function ()
+        if generation == trial_generation then Settings.reset (TRIAL_KEY) end
+        return false
+      end)
+    end
+  end
   apply_all ()
 end)
 assert (subscription and subscription ~= 0, "Frame Mic Tuner settings are unavailable")
@@ -445,8 +519,15 @@ local function read_streams ()
 end
 streams_om:connect ("objects-changed", read_streams)
 
-filters_om:activate ()
-metadata_om:activate ()
-streams_om:activate ()
-audio_nodes:activate ()
-links_om:activate ()
+local pending_managers = 5
+for _, manager in ipairs ({ filters_om, metadata_om, streams_om, audio_nodes, links_om }) do
+  manager:connect ("installed", function ()
+    pending_managers = pending_managers - 1
+    if pending_managers == 0 then
+      managers_ready = true
+      read_streams ()
+      apply_all ()
+    end
+  end)
+  manager:activate ()
+end

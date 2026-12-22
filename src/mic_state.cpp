@@ -25,6 +25,7 @@ constexpr const char* kXiphRnnCapture = "frame_mic_xiphrnn_capture";
 constexpr const char* kXiphRnnSource = "frame_mic_xiphrnn_source";
 constexpr const char* kFftV2Capture = "frame_mic_fft_v2_capture";
 constexpr const char* kFftV2Source = "frame_mic_fft_v2_source";
+constexpr const char* kNoiseTrialKey = "frame-mic.noise-trial";
 /** 通り道の終点（ここから既定のマイク alsa_loopback_device... になってアプリに届く）。 */
 constexpr const char* kLoopbackStreamPrefix = "alsa_loopback_stream.alsa_input.";
 /** アプリが音を取る既定のマイク。 */
@@ -441,6 +442,8 @@ Autostart parseAutostart(const std::string& text) {
 void parseSettingsList(const std::string& text, MicState& state) {
     state.noiseSelection = 0;
     state.hasNoiseSelector = parseNoiseSelection(settingEntry(text, kNoiseModeKey), state.noiseSelection);
+    int trial = 0;
+    state.hasNoiseTrial = parseNoiseSelection(settingEntry(text, kNoiseTrialKey), trial);
     state.echoKnown = parseSettingFromList(text, kEchoCancelKey, state.echo);
     state.nsKnown = parseSettingFromList(text, kNoiseSuppressionKey, state.ns);
     state.steadyKnown = parseSettingFromList(text, kSteadyNoiseKey, state.steady);
@@ -505,7 +508,13 @@ MicState readMicState(bool withAutostart) {
         state.steadyParams = readSteadyParams(state.noiseMode());
     }
     // 自動音量調整なしのエコー除去は、使いたいとき（自動音量オフ・エコー除去オン）だけ確かめる
-    if (state.gainKnown && !state.gain && state.echoKnown && state.echo) state.ownEchoKnown = readOwnEchoPresent();
+    if (state.gainKnown && !state.gain && state.echoKnown && state.echo) {
+        state.ownEchoKnown = state.linksKnown && state.inUse
+            ? std::any_of(state.chain.begin(), state.chain.end(), [](const ChainStage& stage) {
+                return stage.name == kOwnEchoStagePrefix;
+            })
+            : readOwnEchoPresent();
+    }
 
     if (!withAutostart) return state;
     // is-enabled は「無効」「見つからない」でも 0 以外の終了コードを返すので、出力で見分ける
@@ -539,7 +548,8 @@ bool sameMicState(const MicState& a, const MicState& b) {
     const bool sameGain = a.gainKnown == b.gainKnown && a.gain == b.gain && a.gainMissing == b.gainMissing &&
                           a.ownEchoKnown == b.ownEchoKnown;
     return a.loaded == b.loaded && a.echoKnown == b.echoKnown && a.echo == b.echo && a.nsKnown == b.nsKnown &&
-           a.ns == b.ns && a.hasNoiseSelector == b.hasNoiseSelector && a.noiseSelection == b.noiseSelection &&
+           a.ns == b.ns && a.hasNoiseSelector == b.hasNoiseSelector && a.hasNoiseTrial == b.hasNoiseTrial &&
+           a.noiseSelection == b.noiseSelection &&
            a.noiseRoute == b.noiseRoute && a.pendingNoiseOutput == b.pendingNoiseOutput &&
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
@@ -656,17 +666,28 @@ bool parseNodePresent(const std::string& text, const char* nodeName) {
 namespace {
 
 /**
- * 自動音量調整なしのエコー除去のノードがあるかを読む（pw-dump frame_mic_ec_source）。
- * @return あれば true（読めないときも false。そのとき tracker も Valve の方を使っているとみなす）
+ * Check whether all streams of the custom echo canceller are available while the mic is idle.
  */
 bool readOwnEchoPresent() {
-    const std::vector<std::string> argv = {"pw-dump", kOwnEchoNodeName};
-    const CommandResult result = runCommand(argv);
+    const std::vector<std::string> argv = {"pw-dump"};
+    const CommandResult result = runCommand(argv, 300);
     if (!result.ok()) {
         std::fprintf(stderr, "[エコー除去] 自動音量調整なしの方を読めません: %s\n", describeCommand(argv, result).c_str());
         return false;
     }
-    return parseNodePresent(result.out, kOwnEchoNodeName);
+    JsonValue root;
+    std::string error;
+    if (!parseJson(result.out, root, error) || root.type != JsonValue::Type::Array) return false;
+    std::set<std::string> available;
+    for (const JsonValue& object : root.items) {
+        const JsonValue* info = object.get("info");
+        const JsonValue* props = info ? info->get("props") : nullptr;
+        const JsonValue* name = props ? props->get("node.name") : nullptr;
+        const JsonValue* state = info ? info->get("state") : nullptr;
+        if (name && name->isString() && (!state || state->text != "error")) available.insert(name->text);
+    }
+    return available.count(kOwnEchoNodeName) && available.count("frame_mic_ec_sink") &&
+           available.count("frame_mic_ec_capture") && available.count("frame_mic_ec_filter_chain_playback");
 }
 
 }  // namespace
@@ -833,8 +854,8 @@ struct NoiseSelection {
     std::optional<int> saved;
 };
 
-std::optional<NoiseSelection> readNoiseSelection() {
-    const CommandResult result = runCommand({"wpctl", "settings", kNoiseModeKey});
+std::optional<NoiseSelection> readNoiseSelection(const char* key = kNoiseModeKey) {
+    const CommandResult result = runCommand({"wpctl", "settings", key});
     int current = 0;
     if (!result.ok() || !parseNoiseSelection(result.out, current)) return std::nullopt;
     const size_t pos = result.out.find("Saved: ");
@@ -873,7 +894,7 @@ NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before) {
     return route == NoiseRoute::Unavailable || route == NoiseRoute::Unknown ? route : NoiseRoute::Unfiltered;
 }
 
-MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged) {
+MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTrial) {
     const bool xiph = mode == NoiseMode::XiphRnn;
     const auto unavailable = xiph ? MicError::WriteXiphRnnUnavailable : MicError::WriteFftV2Unavailable;
     const int selection = static_cast<int>(mode);
@@ -886,7 +907,8 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged) {
     if (onlyIfChanged && previous->current == selection && previous->saved == selection &&
         before.route != NoiseRoute::Unfiltered) return MicError::None;
 
-    const CommandResult set = setNoiseSelection(selection);
+    const CommandResult set = withTrial ? runCommand({"wpctl", "settings", kNoiseTrialKey, std::to_string(selection)})
+                                       : setNoiseSelection(selection);
     MicError routeError = MicError::WriteNs;
     if (set.ok()) {
         const NoiseRoute route = waitForNoiseRoute(mode, before);
@@ -896,6 +918,23 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged) {
     }
     auto actual = readNoiseSelection();
     if (!actual) actual = readNoiseSelection();
+    bool attemptedCommit = !withTrial;
+    if (withTrial) {
+        const auto trial = readNoiseSelection(kNoiseTrialKey);
+        const bool ownsTrial = trial && trial->current == selection;
+        if (routeError == MicError::None) {
+            if (!ownsTrial || !actual || actual->current != previous->current || actual->saved != previous->saved) {
+                routeError = MicError::WriteNs;
+            } else {
+                attemptedCommit = true;
+                setNoiseSelection(selection);
+                actual = readNoiseSelection();
+                if (!actual) actual = readNoiseSelection();
+            }
+        }
+        if (ownsTrial) runCommand({"wpctl", "settings", kNoiseTrialKey, "0"});
+        if (!attemptedCommit) return routeError;
+    }
     if (routeError == MicError::None && actual && actual->current == selection) {
         if (actual->saved == selection) return MicError::None;
         // Check both values even if wpctl timed out after sending the save.
@@ -922,7 +961,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged) {
 
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip) {
     if (before.hasNoiseSelector) {
-        if (checksNoiseRoute(mode)) return writeVerifiedNoiseMode(mode, skip);
+        if (checksNoiseRoute(mode)) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial);
         const int selection = static_cast<int>(mode);
         if (skip && before.noiseMode() == mode) return MicError::None;
         const CommandResult result = setNoiseSelection(selection);

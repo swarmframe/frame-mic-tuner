@@ -53,7 +53,7 @@ def stage_tracker(source, paths):
     escaped = json.dumps(str(fragment), ensure_ascii=False)[1:-1].replace("%", "%%")
     # systemctl show joins the hook arguments with spaces. Use one token to
     # identify the guard version and its exact fragment, including paths with spaces.
-    guard_id = f"frame-mic-guard-v2-{os.fsencode(fragment).hex()}"
+    guard_id = f"frame-mic-guard-v3-{os.fsencode(fragment).hex()}"
     guard_text = (source / guard.name).read_text(encoding="utf-8").replace("@GUARD_ID@", guard_id).replace(
         "@FRAGMENT@", escaped)
     script = paths["data"] / "wireplumber/scripts/frame-mic-tracker.lua"

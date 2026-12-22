@@ -2,7 +2,7 @@ FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     binutils ca-certificates ccache cmake fonts-noto-cjk g++ git libcairo2-dev libfontconfig1-dev \
-    libfreetype-dev libpipewire-0.3-dev libvulkan-dev ninja-build pkg-config python3 \
+    libfreetype-dev libpipewire-0.3-dev libvulkan-dev lua5.4 ninja-build pkg-config python3 \
     && rm -rf /var/lib/apt/lists/*
 
 # Build the SDK matching third_party/openvr/openvr.h (v2.15.6) for linking and tests.

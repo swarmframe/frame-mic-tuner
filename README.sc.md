@@ -146,9 +146,9 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 - **面板显示「设置不可用，请重新安装并重启 Frame」**：WirePlumber 脚本还没加载。运行 `./install.sh`，然后重启头显。
 - **自启动按钮是灰色的**：systemd 单元还没安装。运行 `./install.sh`。
 - **新降噪模式是灰色的**。重启头显以加载安装后的 WirePlumber 配置。
-- **显示「降噪暂不可用」**。可用 `systemctl --user status frame-mic-tuner-denoise.service` 查看服务。选中的降噪插件不可用时，麦克风仍可收音。
+- **显示「降噪暂不可用」**。可用 `systemctl --user status frame-mic-tuner-denoise.service` 查看服务。录音时，自定义降噪不可用会回退到 SteamOS 自带 RNN。如果麦克风链路仍接不通，WirePlumber 会在本次录音期间绕过滤镜。
 - **自动增益是灰色的（「重启 Frame 后可切换自动增益」）**：安装后重启一次头显。
-- **显示「自动增益仍开启」**：同一个服务没有运行（见上）。在它运行之前，会使用 SteamOS 自带的回声消除（带自动增益），所以回声消除仍然有效。
+- **显示「自动增益仍开启」**。自定义回声消除或其音频链路不可用。WirePlumber 会尝试切回带自动增益的 SteamOS 回声消除，通话中的麦克风音量可能变化。
 - **录音没有声音，或者对方完全听不到你**：检查头显混音器里的麦克风音量（只读，是安全的）：
   ```sh
   amixer -c 0 cget name='VA_DEC0 Volume'

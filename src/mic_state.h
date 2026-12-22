@@ -164,6 +164,7 @@ struct MicState {
     /// 0.4.0 から更新して再起動する前（steadyMissing の扱い）だが、WirePlumber には frame-mic.steady-noise が true で残っている
     bool steadyLeftOn = false;
     bool hasNoiseSelector = false;   ///< The running tracker supports all five modes
+    bool hasNoiseTrial = false;      ///< The tracker can expire an uncommitted filter switch
     int noiseSelection = 0;
     NoiseRoute noiseRoute = NoiseRoute::Unknown;
     std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.
