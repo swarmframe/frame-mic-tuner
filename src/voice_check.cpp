@@ -1,6 +1,7 @@
 // 声のチェックの実装。
 #include "voice_check.h"
 #include "diagnostics.h"
+#include "noise_route.h"
 #include "voice_export.h"
 
 #include <pipewire/pipewire.h>
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace {
 
@@ -74,12 +76,136 @@ void buildWave(VoiceClip& clip) {
 
 }  // namespace
 
+// Watch the live graph on the recording stream's control loop. Registry
+// callbacks and snapshots share the thread-loop lock with stream teardown.
+class VoiceCheck::RecordingNoiseRoute {
+public:
+    ~RecordingNoiseRoute() {
+        links_.clear();
+        if (registry_ != nullptr) {
+            spa_hook_remove(&registryListener_);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_));
+        }
+    }
+
+    void attach(pw_stream* stream) {
+        auto* core = pw_stream_get_core(stream);
+        if (core == nullptr) return;
+        registry_ = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+        if (registry_ == nullptr) return;
+        static const pw_registry_events events = [] {
+            pw_registry_events e {};
+            e.version = PW_VERSION_REGISTRY_EVENTS;
+            e.global = [](void* data, uint32_t id, uint32_t, const char* type, uint32_t version,
+                          const spa_dict* props) {
+                auto& self = *static_cast<RecordingNoiseRoute*>(data);
+                if (!self.valid_) return;
+                try {
+                    if (std::strcmp(type, PW_TYPE_INTERFACE_Node) == 0 && props != nullptr) {
+                        self.addNode(id, props);
+                    } else if (std::strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
+                        self.addLink(id, version);
+                    }
+                } catch (const std::bad_alloc&) {
+                    self.valid_ = false;
+                }
+            };
+            e.global_remove = [](void* data, uint32_t id) {
+                auto& self = *static_cast<RecordingNoiseRoute*>(data);
+                self.links_.erase(id);
+                self.nodes_.erase(std::to_string(id));
+            };
+            return e;
+        }();
+        if (pw_registry_add_listener(registry_, &registryListener_, &events, this) < 0) {
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_));
+            registry_ = nullptr;
+        }
+    }
+
+    std::optional<NoiseMode> mode(uint32_t recorderId) const {
+        if (!valid_ || recorderId == PW_ID_ANY) return std::nullopt;
+        try {
+            std::vector<NoiseRouteLink> links;
+            links.reserve(links_.size());
+            for (const auto& [id, link] : links_) {
+                if (link.input != PW_ID_ANY) {
+                    links.push_back({std::to_string(link.output), std::to_string(link.input), link.active});
+                }
+            }
+            return traceRecordingNoise(nodes_, links, std::to_string(recorderId));
+        } catch (const std::bad_alloc&) {
+            return std::nullopt;
+        }
+    }
+
+private:
+    struct Link {
+        pw_link* proxy = nullptr;
+        spa_hook listener {};
+        uint32_t output = PW_ID_ANY;
+        uint32_t input = PW_ID_ANY;
+        bool active = false;
+
+        ~Link() {
+            if (proxy == nullptr) return;
+            spa_hook_remove(&listener);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(proxy));
+        }
+    };
+
+    void addNode(uint32_t id, const spa_dict* props) {
+        const char* name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+        if (name == nullptr) return;
+        const char* group = spa_dict_lookup(props, "node.link-group");
+        const char* mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+        const char* virtualNode = spa_dict_lookup(props, PW_KEY_NODE_VIRTUAL);
+        auto& node = nodes_[std::to_string(id)];
+        node.name = name;
+        node.group = group != nullptr ? group : "";
+        node.recorder = mediaClass != nullptr && std::strcmp(mediaClass, "Stream/Input/Audio") == 0 &&
+                        (virtualNode == nullptr || std::strcmp(virtualNode, "true") != 0);
+    }
+
+    void addLink(uint32_t id, uint32_t version) {
+        const auto [it, inserted] = links_.try_emplace(id);
+        if (!inserted) return;
+        auto& link = it->second;
+        link.proxy = static_cast<pw_link*>(
+            pw_registry_bind(registry_, id, PW_TYPE_INTERFACE_Link, std::min(version, uint32_t{PW_VERSION_LINK}), 0));
+        if (link.proxy == nullptr) {
+            links_.erase(it);
+            return;
+        }
+        static const pw_link_events events = [] {
+            pw_link_events e {};
+            e.version = PW_VERSION_LINK_EVENTS;
+            e.info = [](void* data, const pw_link_info* info) {
+                auto& link = *static_cast<Link*>(data);
+                link.output = info->output_node_id;
+                link.input = info->input_node_id;
+                link.active = info->state == PW_LINK_STATE_ACTIVE;
+            };
+            return e;
+        }();
+        if (pw_link_add_listener(link.proxy, &link.listener, &events, &link) < 0) links_.erase(it);
+    }
+
+    pw_registry* registry_ = nullptr;
+    spa_hook registryListener_ {};
+    NoiseRouteNodes nodes_;
+    std::map<uint32_t, Link> links_;
+    bool valid_ = true;
+};
+
 float peakToDb(float peak) {
     if (peak <= 1e-6f) return -120.0f;
     // double の log10 で計算する。glibc 2.43 の見出しでは float の log10f が新しい版（GLIBC_2.43）につながり、
     // 安定版 SteamOS（glibc 2.39）で起動しなくなるため
     return static_cast<float>(20.0 * std::log10(static_cast<double>(peak)));
 }
+
+VoiceCheck::VoiceCheck() = default;
 
 VoiceCheck::~VoiceCheck() {
     shutdown();
@@ -129,24 +255,45 @@ const pw_stream_events& VoiceCheck::recordEvents() {
             if (buffer == nullptr) return;
             if (buffer->buffer->n_datas > 0) {
                 const spa_data& d = buffer->buffer->datas[0];
-                if (d.data == nullptr || d.chunk == nullptr) {
+                if (d.data == nullptr || d.chunk == nullptr || d.maxsize == 0) {
                     pw_stream_queue_buffer(self->recordStream_, buffer);
                     return;
                 }
-                const uint32_t offset = std::min(d.chunk->offset, d.maxsize);
-                const uint32_t size = std::min(d.chunk->size, d.maxsize - offset);
-                const auto* samples = reinterpret_cast<const int16_t*>(static_cast<const uint8_t*>(d.data) + offset);
-                const size_t count = size / sizeof(int16_t);
-                if (count > 0) self->recordProgressAt_ = nowSeconds();
-                for (size_t i = 0; i < count; ++i) {
-                    const float value = std::abs(static_cast<int>(samples[i])) / 32768.0f;
-                    self->levelPeak_ = std::max(self->levelPeak_, value);
-                    if (self->recordSkip_ > 0) {
-                        --self->recordSkip_;
-                        continue;
+                constexpr size_t kSampleBytes = sizeof(int16_t);
+                const auto* bytes = static_cast<const uint8_t*>(d.data);
+                const size_t offset = d.chunk->offset % d.maxsize;
+                const size_t count = std::min(d.chunk->size, d.maxsize) / kSampleBytes;
+                const auto consume = [self](const uint8_t* data, size_t samples) {
+                    const size_t skip = std::min(samples, self->recordSkip_);
+                    const size_t store = std::min(samples - skip, self->recordBuffer_.size() - self->recordCount_);
+                    int peak = 0;
+                    for (size_t i = 0; i < skip + store; ++i) {
+                        int16_t sample;
+                        std::memcpy(&sample, data + i * sizeof(sample), sizeof(sample));
+                        peak = std::max(peak, std::abs(static_cast<int>(sample)));
                     }
-                    if (self->recordCount_ >= self->recordBuffer_.size()) break;
-                    self->recordBuffer_[self->recordCount_++] = samples[i];
+                    self->levelPeak_ = std::max(self->levelPeak_, peak / 32768.0f);
+                    self->recordSkip_ -= skip;
+                    if (store > 0) {
+                        std::memcpy(self->recordBuffer_.data() + self->recordCount_, data + skip * kSampleBytes,
+                                    store * kSampleBytes);
+                        self->recordCount_ += store;
+                    }
+                };
+                if (count > 0) {
+                    self->recordProgressAt_ = nowSeconds();
+                    const size_t tail = d.maxsize - offset;
+                    const size_t first = std::min(count, tail / kSampleBytes);
+                    consume(bytes + offset, first);
+                    if (first < count) {
+                        // The buffer boundary can split an S16 sample.
+                        const size_t split = tail % kSampleBytes;
+                        if (split != 0) {
+                            const uint8_t sample[] = {bytes[d.maxsize - 1], bytes[0]};
+                            consume(sample, 1);
+                        }
+                        consume(bytes + split, count - first - split);
+                    }
                 }
             }
             pw_stream_queue_buffer(self->recordStream_, buffer);
@@ -303,6 +450,10 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
             recordStream_ = nullptr;
         }
     }
+    if (recordStream_ != nullptr && !pending_.externalMic) {
+        recordRoute_.reset(new (std::nothrow) RecordingNoiseRoute);
+        if (recordRoute_) recordRoute_->attach(recordStream_);
+    }
     pw_thread_loop_unlock(loop_);
     if (cancelled) {
         recordBuffer_.clear();
@@ -326,13 +477,6 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     return true;
 }
 
-std::optional<NoiseMode> VoiceCheck::recordingNoiseMode() {
-    pw_thread_loop_lock(loop_);
-    const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
-    pw_thread_loop_unlock(loop_);
-    return nodeId == PW_ID_ANY ? std::nullopt : readRecordingNoiseMode(nodeId);
-}
-
 void VoiceCheck::stopRecording() {
     finishRecording("user_stop", false);
 }
@@ -342,21 +486,18 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     pw_thread_loop_lock(loop_);
     const size_t count = recordCount_;
     const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
-    pw_thread_loop_unlock(loop_);
-    std::optional<NoiseMode> endMode;
-    if (count >= static_cast<size_t>(kMinClipSec * kVoiceRate) && !pending_.externalMic) {
-        endMode = recordingNoiseMode();
-        if (endMode && (!recordNoiseChecked_ || endMode == recordStartMode_)) {
-            pending_.steadyDbKnown = pending_.steadyDbKnown && *endMode == pending_.noiseMode;
-            pending_.noiseMode = *endMode;
-            pending_.noiseKnown = true;
-        }
-    }
-    pw_thread_loop_lock(loop_);
     const StreamFailure failure = recordFailure_;
+    const auto endMode = recordRoute_ && !failure.reason && count >= static_cast<size_t>(kMinClipSec * kVoiceRate)
+        ? recordRoute_->mode(nodeId) : std::nullopt;
+    recordRoute_.reset();
     pw_stream_destroy(recordStream_);
     recordStream_ = nullptr;
     pw_thread_loop_unlock(loop_);
+    if (endMode && (!recordNoiseChecked_ || endMode == recordStartMode_)) {
+        pending_.steadyDbKnown = pending_.steadyDbKnown && *endMode == pending_.noiseMode;
+        pending_.noiseMode = *endMode;
+        pending_.noiseKnown = true;
+    }
     if (failure.reason) reason = failure.reason;
     if (failed || failure.reason) {
         diagnosticLog(LOG_WARNING, "event=voice.record_interrupted clip=%llu reason=%s detail=%s",
@@ -453,7 +594,6 @@ bool VoiceCheck::update() {
     if (loop_ == nullptr) return false;
     bool full = false;
     const char* recordFailure = nullptr;
-    bool checkRecordingNoise = false;
     bool playDone = false;
     const char* playFailure = nullptr;
     pw_thread_loop_lock(loop_);
@@ -467,7 +607,10 @@ bool VoiceCheck::update() {
                     ? "no_initial_frames" : "no_frame_progress";
             if (!recordFailure && now >= recordDeadline_) recordFailure = "deadline";
         }
-        checkRecordingNoise = recordCount_ > 0 && !recordNoiseChecked_ && !pending_.externalMic;
+        if (recordCount_ > 0 && !recordNoiseChecked_ && recordRoute_ && !full && !recordFailure) {
+            recordNoiseChecked_ = true;
+            recordStartMode_ = recordRoute_->mode(pw_stream_get_node_id(recordStream_));
+        }
     }
     if (playStream_ != nullptr) {
         playDone = playDrained_;
@@ -480,11 +623,6 @@ bool VoiceCheck::update() {
         }
     }
     pw_thread_loop_unlock(loop_);
-
-    if (checkRecordingNoise && !full && !recordFailure) {
-        recordNoiseChecked_ = true;
-        recordStartMode_ = recordingNoiseMode();
-    }
 
     bool changed = false;
     if (full || recordFailure) {

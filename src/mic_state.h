@@ -123,7 +123,6 @@ enum class MicError {
 enum class NoiseRoute { Unknown, Unavailable, Idle, Active, Unfiltered };
 NoiseRoute parseNoiseRoute(NoiseMode mode, const std::string& dump);
 std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32_t recorderId);
-std::optional<NoiseMode> readRecordingNoiseMode(uint32_t recorderId);
 
 inline bool checksNoiseRoute(NoiseMode mode) {
     return mode == NoiseMode::FftV2 || mode == NoiseMode::XiphRnn;

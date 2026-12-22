@@ -12,10 +12,11 @@
 
 ```text
 model version: 0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37
-weights_blob.bin sha256: 1b99898350e75656c77d068162fea402afe51eff15dc751989b1e9f53b98bf91
+上游完整权重 SHA-256: 1b99898350e75656c77d068162fea402afe51eff15dc751989b1e9f53b98bf91
+内置 INT8 权重包 SHA-256: 1ad07b428be34c74d9678d05b3c387b73ccf0e6203a1a5f9ce58689b30b303c8
 ```
 
-`weights_blob.bin` 由官方 `src/write_weights.c` 使用该模型包的 `src/rnnoise_data.c` 生成。源码和模型在构建时编入静态产物，运行时不下载模型，也不依赖外部 RNNoise 动态库。
+上游完整权重由官方 `src/write_weights.c` 使用该模型包的 `src/rnnoise_data.c` 生成。内置的 `weights_blob.bin` 删除了已有同名 `_weights_int8` 对应项的 7 个 `_weights_float` 记录。其余记录按原顺序保留，包括仅提供浮点权重的首层和输出层、偏置及量化比例。源码和模型在构建时嵌入 LADSPA 插件，运行时不下载模型，也不依赖外部 RNNoise 动态库。
 
 Echoless 对该快照保留一处生命周期修补：`rnnoise_model_from_buffer()` 会把
 `RNNModel.file` 显式初始化为 `NULL`。上游函数没有初始化该字段，而
@@ -27,4 +28,4 @@ Echoless 对该快照保留一处生命周期修补：`rnnoise_model_from_buffer
 许可见同目录 `COPYING`（BSD-3-Clause）。
 
 Frame Mic Tuner 从 Echoless 提交 `0b7a77cf152af0b545cdeb16849ec812c2511418` 取用该快照。
-仅在模型初始化路径补充内存分配失败处理，推理代码与模型权重保持一致。
+模型初始化路径补充了内存分配失败处理。推理使用上游实现与上游提供的 INT8 权重。

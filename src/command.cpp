@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -31,17 +32,19 @@ long long nowMs() {
  */
 bool drain(int fd, std::string& text) {
     char buffer[4096];
-    while (true) {
+    constexpr size_t kOutputLimit = 1024 * 1024;
+    // Give the other pipe and the deadline a turn even during continuous output.
+    for (int reads = 0; reads < 16; ++reads) {
         const ssize_t n = ::read(fd, buffer, sizeof(buffer));
         if (n > 0) {
-            // 何かの間違いで出力が巨大でも、メモリを食い尽くさないよう上限を設ける
-            if (text.size() < 1024 * 1024) text.append(buffer, static_cast<size_t>(n));
+            text.append(buffer, std::min(static_cast<size_t>(n), kOutputLimit - text.size()));
             continue;
         }
         if (n == 0) return false;
         if (errno == EINTR) continue;
         return errno == EAGAIN || errno == EWOULDBLOCK;
     }
+    return true;
 }
 
 /**
@@ -81,6 +84,13 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
         closePipe(errPipe);
         return result;
     }
+    if (::fcntl(outPipe[0], F_SETFL, O_NONBLOCK) < 0 ||
+        ::fcntl(errPipe[0], F_SETFL, O_NONBLOCK) < 0) {
+        result.err = std::string("fcntl: ") + std::strerror(errno);
+        closePipe(outPipe);
+        closePipe(errPipe);
+        return result;
+    }
     const int devNull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
 
     const pid_t pid = ::fork();
@@ -110,23 +120,37 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
     outPipe[1] = -1;
     errPipe[1] = -1;
     if (devNull >= 0) ::close(devNull);
-    ::fcntl(outPipe[0], F_SETFL, O_NONBLOCK);
-    ::fcntl(errPipe[0], F_SETFL, O_NONBLOCK);
-
     const long long deadline = nowMs() + timeoutMs;
     bool outOpen = true;
     bool errOpen = true;
     bool timedOut = false;
-    while (outOpen || errOpen) {
+    int status = 0;
+    bool childExited = false;
+    bool waitFailed = false;
+    while (outOpen || errOpen || !childExited) {
         const long long left = deadline - nowMs();
         if (left <= 0) {
             timedOut = true;
             break;
         }
+        if (!childExited) {
+            const pid_t waited = ::waitpid(pid, &status, WNOHANG);
+            if (waited < 0) {
+                if (errno == EINTR) continue;
+                waitFailed = true;
+                break;
+            }
+            childExited = waited == pid;
+        }
+        if (!outOpen && !errOpen && childExited) break;
+
         pollfd fds[2] = {{outPipe[0], POLLIN, 0}, {errPipe[0], POLLIN, 0}};
         if (!outOpen) fds[0].fd = -1;  // 閉じたほうは poll で見ない
         if (!errOpen) fds[1].fd = -1;
-        const int ready = ::poll(fds, 2, static_cast<int>(left));
+        // EOF does not imply that the child exited. With no pipes left,
+        // periodically reap it without waiting past the original deadline.
+        const int waitMs = static_cast<int>(outOpen || errOpen ? left : std::min(left, 2LL));
+        const int ready = ::poll(fds, 2, waitMs);
         if (ready < 0) {
             if (errno == EINTR) continue;
             timedOut = true;  // poll が使えないときも、待ち続けずに止める
@@ -135,16 +159,16 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
         if (outOpen && fds[0].revents != 0) outOpen = drain(outPipe[0], result.out);
         if (errOpen && fds[1].revents != 0) errOpen = drain(errPipe[0], result.err);
     }
-    if (timedOut) ::kill(pid, SIGKILL);
     closePipe(outPipe);
     closePipe(errPipe);
-
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    if (timedOut && !childExited) {
+        ::kill(pid, SIGKILL);
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
     }
     if (timedOut) {
         result.status = CommandResult::Status::Timeout;
-    } else if (WIFEXITED(status)) {
+    } else if (!waitFailed && WIFEXITED(status)) {
         result.exitCode = WEXITSTATUS(status);
         result.status = result.exitCode == 0 ? CommandResult::Status::Ok : CommandResult::Status::Failed;
         if (result.exitCode == 127 && result.out.empty() && result.err.empty()) {

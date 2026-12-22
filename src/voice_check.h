@@ -79,7 +79,7 @@ struct VoiceView {
  */
 class VoiceCheck {
 public:
-    VoiceCheck() = default;
+    VoiceCheck();
     ~VoiceCheck();
     VoiceCheck(const VoiceCheck&) = delete;
     VoiceCheck& operator=(const VoiceCheck&) = delete;
@@ -140,6 +140,7 @@ public:
     const std::deque<std::shared_ptr<const VoiceClip>>& clips() const { return clips_; }
 
 private:
+    class RecordingNoiseRoute;
     struct StreamFailure {
         const char* reason = nullptr;
         char detail[160] = {};
@@ -160,6 +161,7 @@ private:
     double recordDeadline_ = 0.0;
     bool recordNoiseChecked_ = false;
     std::optional<NoiseMode> recordStartMode_;
+    std::unique_ptr<RecordingNoiseRoute> recordRoute_;
     float levelPeak_ = 0.0f;    ///< 前回の写しから今までのピーク（0〜1）
     VoiceClip pending_;          ///< 録っている 1 件の設定と時刻
 
@@ -182,7 +184,6 @@ private:
 
     void finishRecording(const char* reason, bool failed);
     void finishPlayback(const char* reason, bool failed);
-    std::optional<NoiseMode> recordingNoiseMode();
 
     /**
      * 録音のストリームのイベント（process・状態の変化。PipeWire のスレッドで呼ばれる）。

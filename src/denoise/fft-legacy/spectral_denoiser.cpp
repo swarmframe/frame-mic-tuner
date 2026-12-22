@@ -36,18 +36,16 @@ constexpr float kSilencePower = 1e-10f;
 
 }  // namespace
 
-SpectralDenoiser::SpectralDenoiser(double sampleRate) : sampleRate_(sampleRate) {
+SpectralDenoiser::SpectralDenoiser(double sampleRate) noexcept : sampleRate_(sampleRate) {
     constexpr double kPi = 3.14159265358979323846;
     for (int i = 0; i < kFrame; ++i) {
         // 周期的なハン窓の平方根: 分析と合成の両方にかけると、50% 重ねて足したときにちょうど 1 になる
         window_[i] = static_cast<float>(std::sqrt(0.5 - 0.5 * std::cos(2.0 * kPi * i / kFrame)));
     }
-    twiddle_.resize(kFrame / 2);
     for (int i = 0; i < kFrame / 2; ++i) {
         const double angle = -2.0 * kPi * i / kFrame;
         twiddle_[i] = {static_cast<float>(std::cos(angle)), static_cast<float>(std::sin(angle))};
     }
-    bitReverse_.resize(kFrame);
     int bits = 0;
     while ((1 << bits) < kFrame) ++bits;
     for (int i = 0; i < kFrame; ++i) {

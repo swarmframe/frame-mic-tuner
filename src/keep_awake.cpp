@@ -98,8 +98,17 @@ const pw_stream_events& KeepAwake::events() {
             auto* self = static_cast<KeepAwake*>(data);
             pw_buffer* buffer = pw_stream_dequeue_buffer(self->stream_);
             if (buffer == nullptr) return;
+            if (buffer->buffer->n_datas == 0) {
+                pw_stream_queue_buffer(self->stream_, buffer);
+                return;
+            }
             spa_data& d = buffer->buffer->datas[0];
-            if (d.data == nullptr || d.chunk == nullptr) {
+            if (d.chunk == nullptr) {
+                pw_stream_queue_buffer(self->stream_, buffer);
+                return;
+            }
+            d.chunk->size = 0;
+            if (d.data == nullptr || reinterpret_cast<uintptr_t>(d.data) % alignof(float) != 0) {
                 pw_stream_queue_buffer(self->stream_, buffer);
                 return;
             }

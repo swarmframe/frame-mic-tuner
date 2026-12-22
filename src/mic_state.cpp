@@ -1,5 +1,6 @@
 // マイクの状態の読み書きの実装。
 #include "mic_state.h"
+#include "noise_route.h"
 
 #include "command.h"
 #include "diagnostics.h"
@@ -261,54 +262,22 @@ NoiseMode filterMode(const std::string& name) {
     return NoiseMode::Off;
 }
 
-NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::string& recorderId = {}) {
+NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<NoiseRouteLink>& links,
+                              NoiseMode mode, const std::string& recorderId) {
     NoiseGraph graph;
-    JsonValue root;
-    std::string error;
-    if (!parseJson(dump, root, error) || root.type != JsonValue::Type::Array) return graph;
-
-    struct Node {
-        std::string name;
-        std::string group;
-        std::string identity;
-        std::string target;
-        bool recorder;
-        bool running;
-        bool available;
-    };
     struct Link {
-        const Node* source;
+        const NoiseRouteNode* source;
         bool active;
     };
-    std::map<std::string, Node> nodes;
     std::multimap<std::string, std::string> idsByName;
     bool hasCapture = false;
     bool hasSource = false;
-    for (const JsonValue& object : root.items) {
-        const JsonValue* id = object.get("id");
-        const JsonValue* type = object.get("type");
-        const JsonValue* info = object.get("info");
-        if (!id || !id->isNumber() || !type || type->text != "PipeWire:Interface:Node" || !info) continue;
-        const JsonValue* props = info->get("props");
-        const JsonValue* name = props ? props->get("node.name") : nullptr;
-        if (!name || !name->isString()) continue;
-        const JsonValue* mediaClass = props->get("media.class");
-        const JsonValue* virtualNode = props->get("node.virtual");
-        const JsonValue* group = props->get("node.link-group");
-        const JsonValue* serial = props->get("object.serial");
-        const JsonValue* target = props->get("target.object");
-        const JsonValue* state = info->get("state");
-        const bool recorder = mediaClass && mediaClass->text == "Stream/Input/Audio" &&
-                              !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
-        const std::string identity = serial ? "serial:" + serial->text : id->text;
-        const bool available = !state || state->text != "error";
-        nodes.emplace(id->text, Node{name->text, group ? group->text : "", identity, target ? target->text : "", recorder,
-                                    state && state->text == "running", available});
-        idsByName.emplace(name->text, id->text);
-        if (recorder) graph.recorders.insert(identity);
-        if (available) {
-            hasCapture |= name->text == noisePluginNode(mode);
-            hasSource |= filterMode(name->text) == mode && endsWith(name->text, "_source");
+    for (const auto& [id, node] : nodes) {
+        idsByName.emplace(node.name, id);
+        if (node.recorder) graph.recorders.insert(node.identity);
+        if (node.available) {
+            hasCapture |= node.name == noisePluginNode(mode);
+            hasSource |= filterMode(node.name) == mode && endsWith(node.name, "_source");
         }
     }
     if (recorderId.empty() && (!hasCapture || !hasSource)) {
@@ -317,16 +286,9 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     }
 
     std::map<std::string, std::vector<Link>> inputs;
-    for (const JsonValue& object : root.items) {
-        const JsonValue* type = object.get("type");
-        const JsonValue* info = object.get("info");
-        if (!type || type->text != "PipeWire:Interface:Link" || !info) continue;
-        const JsonValue* state = info->get("state");
-        const JsonValue* input = info->get("input-node-id");
-        const JsonValue* output = info->get("output-node-id");
-        if (!state || !input || !output) continue;
-        const auto from = nodes.find(output->text);
-        inputs[input->text].push_back({from == nodes.end() ? nullptr : &from->second, state->text == "active"});
+    for (const auto& link : links) {
+        const auto from = nodes.find(link.output);
+        inputs[link.input].push_back({from == nodes.end() ? nullptr : &from->second, link.active});
     }
 
     // PipeWire links end at stream boundaries. Follow each filter's matching capture stream upstream.
@@ -335,7 +297,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         std::optional<NoiseMode> modeOnPath;
         for (const Link& link : incoming) {
             if (!link.active) continue;
-            const Node* source = link.source;
+            const NoiseRouteNode* source = link.source;
             if (!source || !source->available) return std::nullopt;
             auto modeOnLink = downstream;
             if (source->name != kMicSource) {
@@ -348,7 +310,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
                 const auto [begin, end] = idsByName.equal_range(captureForSource(source->name));
                 const std::vector<Link>* upstream = nullptr;
                 for (auto it = begin; it != end; ++it) {
-                    const Node& capture = nodes.at(it->second);
+                    const NoiseRouteNode& capture = nodes.at(it->second);
                     if (!capture.available || capture.group != source->group) continue;
                     const auto found = inputs.find(it->second);
                     if (found == inputs.end()) continue;
@@ -399,9 +361,52 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     return graph;
 }
 
-NoiseGraph readNoiseGraph(NoiseMode mode, const std::string& recorderId = {}) {
+NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::string& recorderId = {}) {
+    JsonValue root;
+    std::string error;
+    if (!parseJson(dump, root, error) || root.type != JsonValue::Type::Array) return {};
+
+    NoiseRouteNodes nodes;
+    for (const JsonValue& object : root.items) {
+        const JsonValue* id = object.get("id");
+        const JsonValue* type = object.get("type");
+        const JsonValue* info = object.get("info");
+        if (!id || !id->isNumber() || !type || type->text != "PipeWire:Interface:Node" || !info) continue;
+        const JsonValue* props = info->get("props");
+        const JsonValue* name = props ? props->get("node.name") : nullptr;
+        if (!name || !name->isString()) continue;
+        const JsonValue* mediaClass = props->get("media.class");
+        const JsonValue* virtualNode = props->get("node.virtual");
+        const JsonValue* group = props->get("node.link-group");
+        const JsonValue* serial = props->get("object.serial");
+        const JsonValue* target = props->get("target.object");
+        const JsonValue* state = info->get("state");
+        const bool recorder = mediaClass && mediaClass->text == "Stream/Input/Audio" &&
+                              !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
+        const std::string identity = serial ? "serial:" + serial->text : id->text;
+        const bool available = !state || state->text != "error";
+        nodes.emplace(id->text, NoiseRouteNode{name->text, group ? group->text : "", identity,
+                                               target ? target->text : "", recorder,
+                                               state && state->text == "running", available});
+    }
+
+    std::vector<NoiseRouteLink> links;
+    for (const JsonValue& object : root.items) {
+        const JsonValue* type = object.get("type");
+        const JsonValue* info = object.get("info");
+        if (!type || type->text != "PipeWire:Interface:Link" || !info) continue;
+        const JsonValue* state = info->get("state");
+        const JsonValue* input = info->get("input-node-id");
+        const JsonValue* output = info->get("output-node-id");
+        if (!state || !input || !output) continue;
+        links.push_back({output->text, input->text, state->text == "active"});
+    }
+    return classifyNoiseGraph(nodes, links, mode, recorderId);
+}
+
+NoiseGraph readNoiseGraph(NoiseMode mode) {
     const CommandResult graph = runCommand({"pw-dump"}, 300);
-    return graph.ok() ? parseNoiseGraph(graph.out, mode, recorderId) : NoiseGraph{};
+    return graph.ok() ? parseNoiseGraph(graph.out, mode) : NoiseGraph{};
 }
 }  // namespace
 
@@ -411,8 +416,10 @@ std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32
     return parseNoiseGraph(dump, NoiseMode::Off, std::to_string(recorderId)).recordingNoise;
 }
 
-std::optional<NoiseMode> readRecordingNoiseMode(uint32_t recorderId) {
-    return readNoiseGraph(NoiseMode::Off, std::to_string(recorderId)).recordingNoise;
+std::optional<NoiseMode> traceRecordingNoise(const NoiseRouteNodes& nodes,
+                                             const std::vector<NoiseRouteLink>& links,
+                                             const std::string& recorderId) {
+    return classifyNoiseGraph(nodes, links, NoiseMode::Off, recorderId).recordingNoise;
 }
 
 bool parseMute(const std::string& text, bool& muted) {

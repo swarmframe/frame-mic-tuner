@@ -5,7 +5,6 @@
 #include <array>
 #include <complex>
 #include <cstddef>
-#include <vector>
 
 /**
  * 一定の雑音を引くノイズ除去（1ch）。
@@ -26,7 +25,7 @@ public:
     /**
      * @param sampleRate サンプリング周波数（Hz）
      */
-    explicit SpectralDenoiser(double sampleRate);
+    explicit SpectralDenoiser(double sampleRate) noexcept;
 
     /** 雑音の見積もりや途中のデータを捨てて、最初の状態に戻す。 */
     void reset();
@@ -78,8 +77,8 @@ private:
     bool first_ = true;
 
     // FFT の作業用
-    std::vector<std::complex<float>> twiddle_;
-    std::vector<int> bitReverse_;
+    std::array<std::complex<float>, kHop> twiddle_;
+    std::array<int, kFrame> bitReverse_;
     std::array<std::complex<float>, kFrame> spectrum_ {};
 
     /** その場で FFT する（inverse なら逆変換。1/N はかけない）。 */
