@@ -191,7 +191,7 @@ struct MicState {
     AudioDevices devices;       ///< 音の出口とマイクの一覧と、今の既定
     MicError readError = MicError::None;   ///< 直近の読み取りの失敗
     MicError writeError = MicError::None;  ///< 直近の書き込みの失敗（次に成功するまで残す）
-    uint64_t writesDone = 0;    ///< この状態を覚えたときに終わっていた書き込みの数（受付番号と比べる。描き直しの判定には使わない）
+    uint64_t writesDone = 0;    ///< Ticket of the last completed write in this snapshot.
     uint64_t lastSkippedWrite = 0;  ///< 既定の出口が合わず見送った最後の書き込みの受付番号
     uint64_t lastSkippedProfile = 0;  ///< Last automatic profile write skipped by the output check.
     std::string rawLinks;       ///< pw-link -l の出力のうちマイクに関わる行（--print 用）

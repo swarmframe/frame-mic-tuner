@@ -50,6 +50,7 @@ class UninstallTests(unittest.TestCase):
         self.pulse_active = False
         self.filter_active = False
         self.install_graph = []
+        self.wait_for_graph = shared.wait_for_graph
         for module, name, fake in (
                 (shared, "systemctl", self.fake_systemctl),
                 (removal, "stop_unit", lambda unit: self.system_calls.append(("stop", unit))),
@@ -674,6 +675,29 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(state["releases"], [str(entry.parent)])
         self.assertIn(icon, shared.release_files(entry.parent))
 
+    def test_fresh_install_enable_failure_removes_published_links(self):
+        for path in (self.binary, self.installed, self.denoise, self.dropin):
+            path.unlink()
+        entry = self.fake_release(self.home / "new", "new version")
+        destinations = shared.release_destinations(self.home, self.paths)
+        store = self.state_path.parent / "installations"
+
+        def fail_enable(*args, **kwargs):
+            if args == ("enable", shared.FILTER):
+                raise shared.OperationError("filter enable failed")
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", fail_enable), self.assertRaisesRegex(
+                shared.OperationError, "filter enable failed"):
+            self.install_package(entry)
+
+        self.assertFalse(any(shared.present(path) for path in destinations.values()))
+        self.assertFalse(shared.present(store / "current"))
+        self.assertFalse(shared.present(store / "previous"))
+        self.assertFalse(shared.present(store / "pending-activation.json"))
+        self.assertEqual(self.install_package(entry), 0)
+        self.assertEqual(self.binary.read_text(), "new version")
+
     def test_install_failure_before_commit_keeps_every_live_file_on_the_old_version(self):
         self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")
@@ -881,9 +905,12 @@ class UninstallTests(unittest.TestCase):
         old_bytes = {name: path.read_bytes() for name, path in installed_paths.items()}
         env = {"XDG_CONFIG_HOME": str(self.home / "new-config"), "XDG_DATA_HOME": str(self.home / "new-data")}
         point_to = installer.point_to
+        interrupted = False
 
         def interrupt_commit(path, target):
-            if path.name == "current" and (path.parent / "previous").readlink() == path.readlink():
+            nonlocal interrupted
+            if not interrupted and path.name == "current" and (path.parent / "previous").readlink() == path.readlink():
+                interrupted = True
                 raise KeyboardInterrupt
             point_to(path, target)
 
@@ -893,8 +920,9 @@ class UninstallTests(unittest.TestCase):
             self.assertTrue(all(path.is_file() for path in installed_paths.values()))
             self.assertEqual({name: path.read_bytes() for name, path in installed_paths.items()}, old_bytes)
 
-            self.assertEqual(self.install_package(new), 0)
             new_paths = shared.release_destinations(self.home, shared.locations(os.environ, self.home))
+            self.assertFalse(any(shared.present(path) for path in set(new_paths.values()) - set(installed_paths.values())))
+            self.assertEqual(self.install_package(new), 0)
             self.assertEqual(new_paths["frame-update.sh"].read_text(), "new version")
         self.run_uninstall()
         self.assertTrue(all(not shared.present(path) for path in new_paths.values()))
@@ -926,6 +954,8 @@ class UninstallTests(unittest.TestCase):
         for name, path in paths.items():
             if path != self.dropin:
                 self.write(path, f"old {name}")
+        self.binary.write_bytes(b"\x7fELF\xff")
+        self.binary.chmod(0o751)
         old_bytes = {name: path.read_bytes() for name, path in paths.items()}
         point_to = installer.point_to
 
@@ -937,9 +967,10 @@ class UninstallTests(unittest.TestCase):
         with patch.object(installer, "point_to", interrupt_migration), self.assertRaises(KeyboardInterrupt):
             self.install_package(entry)
 
-        self.assertTrue(self.binary.is_symlink())
+        self.assertFalse(self.binary.is_symlink())
         self.assertFalse(self.installed.is_symlink())
         self.assertEqual({name: path.read_bytes() for name, path in paths.items()}, old_bytes)
+        self.assertEqual(self.binary.stat().st_mode & 0o777, 0o751)
         self.assertEqual(self.install_package(entry), 0)
         self.assertEqual(self.binary.read_text(), "new version")
 
@@ -1007,6 +1038,23 @@ class UninstallTests(unittest.TestCase):
             self.assertFalse(removal.native_audio(objects))
             objects[1]["metadata"].append(saved_setting)
             self.assertEqual(removal.main(), 1)
+
+    def test_filter_start_retries_graph_read_and_skips_native_tracker(self):
+        tracker = {"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}}
+        with patch.object(sys, "argv", [str(self.script), "--tracker-active"]), \
+                patch.object(shared, "user_paths", return_value=(self.home, self.paths, self.state_path)), \
+                patch.object(shared, "wait_for_graph", self.wait_for_graph), \
+                patch.object(shared.time, "sleep"), \
+                patch.object(shared, "graph", side_effect=[shared.OperationError("timeout"), [tracker], []]) as graph:
+            self.assertEqual(removal.main(), 0)
+            self.assertEqual(graph.call_count, 2)
+            self.assertEqual(removal.main(), 1)
+            self.assertEqual(graph.call_count, 3)
+
+        with patch.object(sys, "argv", [str(self.script), "--tracker-active"]), \
+                patch.object(shared, "user_paths", return_value=(self.home, self.paths, self.state_path)), \
+                patch.object(shared, "wait_for_graph", side_effect=shared.OperationError("timeout")):
+            self.assertEqual(removal.main(), 255)
 
     def test_uninstall_removes_plugins_and_unit_without_persistent_settings_metadata(self):
         objects = [obj for obj in self.native_audio_graph()

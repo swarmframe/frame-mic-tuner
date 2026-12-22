@@ -718,11 +718,14 @@ def main():
         return 0
     if args.tracker_active:
         try:
-            if shared.tracker_ready(shared.graph()):
-                return 0
-            shared.log("frame-mic-diag level=warning event=filters.skipped reason=tracker_not_ready")
+            objects = shared.wait_for_graph(lambda _: True, "the PipeWire graph before starting filters", timeout=8)
         except (shared.OperationError, ValueError) as error:
-            shared.log(f"frame-mic-diag level=warning event=filters.skipped reason=graph_unreadable detail={error}")
+            shared.log(f"frame-mic-diag level=warning event=filters.start_failed reason=graph_unreadable detail={error}")
+            # ExecCondition treats 255 as a failure, so systemd can retry the service.
+            return 255
+        if shared.tracker_ready(objects):
+            return 0
+        shared.log("frame-mic-diag level=warning event=filters.skipped reason=tracker_not_ready")
         return 1
 
     if args.run_filters:

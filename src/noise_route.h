@@ -26,12 +26,15 @@ struct NoiseRouteLink {
 
 using NoiseRouteNodes = std::map<std::string, NoiseRouteNode>;
 
+enum class RecordingEchoMode { Off, Valve, NoAutoGain };
+
 struct RecordingRoute {
     std::optional<NoiseMode> noiseMode;
     std::string externalSource;
+    std::optional<RecordingEchoMode> echoMode;
 
     bool operator==(const RecordingRoute& other) const {
-        return noiseMode == other.noiseMode && externalSource == other.externalSource;
+        return noiseMode == other.noiseMode && externalSource == other.externalSource && echoMode == other.echoMode;
     }
 };
 
@@ -40,8 +43,15 @@ public:
     void observe(std::optional<RecordingRoute> route) noexcept {
         if (!consistent_) return;
         // A later match cannot verify the samples already recorded on another or unknown route.
-        consistent_ = route && (!first_ || *route == *first_);
-        if (!first_) first_ = std::move(route);
+        if (!route) {
+            consistent_ = false;
+        } else if (!first_) {
+            first_ = std::move(route);
+        } else {
+            consistent_ = first_->noiseMode == route->noiseMode && first_->externalSource == route->externalSource;
+            // A change in echo cancellation still leaves the input and noise filter known.
+            if (first_->echoMode != route->echoMode) first_->echoMode.reset();
+        }
     }
 
     const std::optional<RecordingRoute>& first() const { return first_; }

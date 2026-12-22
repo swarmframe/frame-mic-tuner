@@ -27,7 +27,7 @@ constexpr int kWaveBins = 160;             ///< 小さい波形の本数
 struct VoiceClip {
     uint64_t id = 0;
     std::time_t recordedAt = 0;   ///< 録り始めた時刻
-    bool echoKnown = false;       ///< 録ったときの設定
+    bool echoKnown = false;       ///< Echo cancellation and auto gain verified on the recording path.
     bool echo = false;
     bool gain = true;             ///< 録ったときにエコー除去の自動音量調整がかかっていたか（オフでも、自動音量調整なしの方が動いていなければ true）
     NoiseMode noiseMode = NoiseMode::Off;

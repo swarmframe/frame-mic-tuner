@@ -295,20 +295,32 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     }
 
     // PipeWire links end at stream boundaries. Follow each filter's matching capture stream upstream.
-    const auto traceInputs = [&](const auto& trace, const std::vector<Link>& incoming, NoiseMode downstream,
-                                 int depth) -> std::optional<NoiseMode> {
-        std::optional<NoiseMode> modeOnPath;
+    struct FilterPath {
+        NoiseMode noise = NoiseMode::Off;
+        std::optional<RecordingEchoMode> echo = RecordingEchoMode::Off;
+    };
+    const auto traceInputs = [&](const auto& trace, const std::vector<Link>& incoming, FilterPath downstream,
+                                 int depth) -> std::optional<FilterPath> {
+        std::optional<FilterPath> commonPath;
         for (const Link& link : incoming) {
             if (!link.active) continue;
             const NoiseRouteNode* source = link.source;
             if (!source || !source->available) return std::nullopt;
-            auto modeOnLink = downstream;
+            auto path = downstream;
             if (source->name != kMicSource) {
                 if (depth == 0) return std::nullopt;
                 const NoiseMode filter = filterMode(source->name);
                 if (filter != NoiseMode::Off) {
-                    if (modeOnLink != NoiseMode::Off) return std::nullopt;
-                    modeOnLink = filter;
+                    if (path.noise != NoiseMode::Off) return std::nullopt;
+                    path.noise = filter;
+                }
+                const bool customEcho = source->name == kOwnEchoNodeName;
+                if (customEcho || startsWith(source->name, "echo_cancel")) {
+                    if (path.echo == RecordingEchoMode::Off) {
+                        path.echo = customEcho ? RecordingEchoMode::NoAutoGain : RecordingEchoMode::Valve;
+                    } else {
+                        path.echo.reset();
+                    }
                 }
                 const auto [begin, end] = idsByName.equal_range(captureForSource(source->name));
                 const std::vector<Link>* upstream = nullptr;
@@ -321,22 +333,26 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
                     upstream = &found->second;
                 }
                 if (!upstream) return std::nullopt;
-                const auto traced = trace(trace, *upstream, modeOnLink, depth - 1);
+                const auto traced = trace(trace, *upstream, path, depth - 1);
                 if (!traced) return std::nullopt;
-                modeOnLink = *traced;
+                path = *traced;
             }
-            if (modeOnPath && *modeOnPath != modeOnLink) return std::nullopt;
-            modeOnPath = modeOnLink;
+            if (!commonPath) {
+                commonPath = path;
+            } else {
+                if (commonPath->noise != path.noise) return std::nullopt;
+                if (commonPath->echo != path.echo) commonPath->echo.reset();
+            }
         }
-        return modeOnPath;
+        return commonPath;
     };
 
     if (!recorderId.empty()) {
         const auto recorder = nodes.find(recorderId);
         const auto input = inputs.find(recorderId);
         if (recorder == nodes.end() || !recorder->second.recorder || input == inputs.end()) return graph;
-        if (const auto noise = traceInputs(traceInputs, input->second, NoiseMode::Off, kMaxStages)) {
-            graph.recordingRoute = RecordingRoute{noise, {}};
+        if (const auto path = traceInputs(traceInputs, input->second, {}, kMaxStages)) {
+            graph.recordingRoute = RecordingRoute{path->noise, {}, path->echo};
             return graph;
         }
         // Accept bypass only when all active channels come directly from the same external source.
@@ -347,7 +363,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
                 frameRouteSource(link.source->name) || (external && external != link.source)) return graph;
             external = link.source;
         }
-        if (external) graph.recordingRoute = RecordingRoute{std::nullopt, external->name};
+        if (external) graph.recordingRoute = RecordingRoute{std::nullopt, external->name, std::nullopt};
         return graph;
     }
 
@@ -382,7 +398,8 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         });
         if (!recordsFrame) continue;
         graph.frameRecorders.insert(recorder.identity);
-        if (traceInputs(traceInputs, links, NoiseMode::Off, kMaxStages) != mode) graph.route = NoiseRoute::Unfiltered;
+        const auto path = traceInputs(traceInputs, links, {}, kMaxStages);
+        if (!path || path->noise != mode) graph.route = NoiseRoute::Unfiltered;
         else if (graph.route == NoiseRoute::Idle) graph.route = NoiseRoute::Active;
     }
     return graph;

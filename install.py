@@ -176,15 +176,32 @@ def link_live_paths(store, destinations, known_destinations):
             point_to(path, current / name)
 
 
-def saved_path(path):
+def saved_path(path, backup=None):
     if path.is_symlink():
         return {"target": os.readlink(path)}
     if shared.present(path):
         mode = path.stat().st_mode
         if not stat.S_ISREG(mode):
             raise shared.OperationError(f"Unexpected installation path type: {path}")
+        if backup is not None:
+            shutil.copy2(path, backup)
+            return {"backup": str(backup)}
         return {"text": path.read_bytes().decode("utf-8"), "mode": stat.S_IMODE(mode)}
     return None
+
+
+def restore_file(path, backup):
+    shared.durable_mkdir(path.parent)
+    staging = shared.install_tmp(path)
+    staging.unlink(missing_ok=True)
+    try:
+        shutil.copy2(backup, staging)
+        with staging.open("rb") as file:
+            os.fsync(file.fileno())
+        staging.replace(path)
+        shared.sync_dir(path.parent)
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def restore_activation(journal):
@@ -192,12 +209,22 @@ def restore_activation(journal):
         return
     rollback = shared.read_state(journal)
     current = journal.parent / "current"
-    if not rollback["filter_may_have_changed"] and saved_path(current) != rollback["paths"][str(current)]:
+    previous_current = rollback["paths"][str(current)]
+    installed_current = saved_path(current)
+    # Older journals were written after migration, so any change to current
+    # meant activation had started. New journals also cover the migration.
+    activated = (installed_current == {"target": rollback["release"]} if "release" in rollback
+                 else installed_current != previous_current)
+    if not rollback["filter_may_have_changed"] and activated:
         rollback["filter_may_have_changed"] = True
         shared.write_state(journal, rollback)
     shared.log("Restoring the installation before the interrupted or failed activation.")
     for name, before in rollback["paths"].items():
         path = Path(name)
+        shared.install_tmp(path).unlink(missing_ok=True)
+        if before is not None and "backup" in before:
+            restore_file(path, before["backup"])
+            continue
         if saved_path(path) == before:
             continue
         if before is None:
@@ -234,7 +261,7 @@ def filters_ready(objects):
                for _, capture in required)
 
 
-def activate_release(home, paths, release, source, autostart, denoise_changed, journal):
+def activate_release(home, paths, release, source, autostart, denoise_changed, journal, destinations, known_destinations):
     store = release.parent
     current = store / "current"
     previous = store / "previous"
@@ -259,13 +286,28 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
         raise shared.OperationError(f"Could not check {shared.FILTER}: {detail}")
     rollback = {
         "version": 1,
+        "release": release.name,
         "paths": {str(path): saved_path(path) for path in
                   (current, previous, guard, unit_dir / shared.PANEL, unit_dir / shared.FILTER, *enable_links)},
         "filter_was_active": active.returncode == 0,
         "filter_may_have_changed": False,
     }
+    # A first install can publish links whose targets only exist after activation.
+    # Record every changed destination before migrating any of them.
+    changed = {name: path for name, path in destinations.items() if not points_to(path, current / name)}
+    backup_dir = None
+    for name, path in changed.items():
+        backup = None
+        if not path.is_symlink() and path.is_file():
+            if backup_dir is None:
+                backup_dir = Path(tempfile.mkdtemp(prefix="release-", dir=store))
+            backup = backup_dir / name
+        rollback["paths"][str(path)] = saved_path(path, backup)
+    if backup_dir is not None:
+        sync_release(backup_dir)
     shared.write_state(journal, rollback)
     try:
+        link_live_paths(store, destinations, known_destinations)
         policy = stage_tracker(contrib / "wireplumber", paths)
         (release / "90-frame-mic.conf").write_text(policy, encoding="utf-8")
         sync_release(release)
@@ -377,10 +419,9 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
     known_destinations = [shared.release_destinations(home, {key: Path(value) for key, value in root.items()})
                           for root in state["roots"]]
     shared.check_tracker_fragment(shared.wp_dropin(paths["config"]))
-    link_live_paths(store, destinations, known_destinations)
     # Older panel updaters may pass the original install arguments.
     previous, policy = activate_release(home, paths, release, source, autostart and not panel_update,
-                                        denoise_changed, journal)
+                                        denoise_changed, journal, destinations, known_destinations)
     try:
         for old in store.glob("release-*"):
             if old.name not in (previous.name, release.name):

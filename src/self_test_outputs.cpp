@@ -233,13 +233,43 @@ void outputSelfTests(const Expect& expect) {
         sync.noteWrite(++worker.ticket);
         config.outputs.at(kBuiltinSpeakerKey).echo = false;
         state.writesDone = state.lastSkippedWrite = worker.ticket;
+        state.devices.defaultsKnown = false;
         sync.update(state, config, "2026-10-10");
+        state.devices.defaultsKnown = true;
         state.devices.defaultSinkName = kAb13xKey;
         state.devices.defaultOutputKey = kAb13xKey;
         sync.update(state, config, "2026-10-10");
         expect("出口が変わったとき、見送った操作の保存値を実機の古い値で上書きしない",
                !config.outputs.at(kBuiltinSpeakerKey).echo && worker.commands.size() == 2 &&
                    worker.commands.back().outputKey == kAb13xKey);
+    }
+    {
+        FakeWorker worker;
+        OutputSync sync(worker.request());
+        Config config;
+        config.outputsSaved = true;
+        MicState state = stateWith(frame, true, false);
+        sync.update(state, config, "2026-10-10");
+
+        sync.noteWrite(++worker.ticket);
+        config.outputs.at(kBuiltinSpeakerKey).echo = false;
+        state.writesDone = state.lastSkippedWrite = worker.ticket;
+        state.devices.defaultsKnown = false;
+        sync.update(state, config, "2026-10-10");
+        expect("A skipped panel write waits for a fresh default output", worker.commands.size() == 1);
+
+        state.devices.defaultsKnown = true;
+        sync.update(state, config, "2026-10-10");
+        expect("A recovered output retries the saved settings after a panel write was skipped",
+               worker.commands.size() == 2 && worker.commands.back().outputKey == kBuiltinSpeakerKey &&
+                   !worker.commands.back().value);
+        state.writesDone = worker.ticket;
+        state.echo = false;
+        sync.update(state, config, "2026-10-10");
+        state.echo = true;
+        expect("External changes are adopted after the retry completes",
+               sync.update(state, config, "2026-10-10") && config.outputs.at(kBuiltinSpeakerKey).echo &&
+                   worker.commands.size() == 2);
     }
     {
         FakeWorker worker;

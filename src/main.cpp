@@ -1549,6 +1549,24 @@ int runSelfTest() {
         const NoiseRouteLink frameLink{"frame", "recorder", true};
         const auto external = traceRecordingRoute(liveNodes, {usbLink}, "recorder");
         const auto builtin = traceRecordingRoute(liveNodes, {frameLink}, "recorder");
+        liveNodes["valve-capture"].name = "echo_cancel_capture";
+        liveNodes["valve-source"].name = "echo_cancel_source";
+        liveNodes["custom-capture"].name = "frame_mic_ec_capture";
+        liveNodes["custom-source"].name = "frame_mic_ec_source";
+        const auto valve = traceRecordingRoute(liveNodes,
+            {{"frame", "valve-capture", true}, {"valve-source", "recorder", true}}, "recorder");
+        const auto custom = traceRecordingRoute(liveNodes,
+            {{"frame", "custom-capture", true}, {"custom-source", "recorder", true}}, "recorder");
+        expect("Voice Check: echo and auto gain come from the linked echo canceller",
+               builtin && builtin->echoMode == RecordingEchoMode::Off &&
+                   valve && valve->echoMode == RecordingEchoMode::Valve &&
+                   custom && custom->echoMode == RecordingEchoMode::NoAutoGain);
+        RecordingRouteHistory echoFallback;
+        echoFallback.observe(custom);
+        echoFallback.observe(valve);
+        const auto mixedEcho = echoFallback.takeVerified();
+        expect("Voice Check: falling back to Valve mid-clip leaves echo unknown and preserves verified noise mode",
+               mixedEcho && !mixedEcho->echoMode && mixedEcho->noiseMode == NoiseMode::Off);
         RecordingRouteHistory history;
         history.observe(external);
         history.observe(builtin);

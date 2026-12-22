@@ -172,7 +172,7 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 ## 隐私
 
-- 收音测试的录音默认只保存在内存中，退出应用后消失。手动导出的 48 kHz 单声道 WAV 存在 `~/.local/share/frame-mic-tuner/recordings/`。文件名包含录音开始时的输出设备和能确认的设置。如果录音中途更换了输入设备或降噪模式，或者有一段路由无法验证，文件名会标记为 `mic-unknown` 和 `ns-unknown`。头显保留最近导出的 20 条，卸载时会一起清理。
+- 收音测试的录音默认只保存在内存中，退出应用后消失。手动导出的 48 kHz 单声道 WAV 存在 `~/.local/share/frame-mic-tuner/recordings/`。文件名包含录音开始时的输出设备，以及从实际录音链路确认的音频处理。如果录音中途更换了输入设备或降噪模式，或者有一段路由无法验证，文件名会标记为 `mic-unknown` 和 `ns-unknown`。如果只有回声消除发生变化或无法确认，文件名会标记为 `ec-unknown` 和 `agc-unknown`。头显保留最近导出的 20 条，卸载时会一起清理。
 - 录音时面板显示「● 录音中」。关掉面板，录音会马上停止。
 - 麦克风可能会录到周围人的声音。录音前请注意。
 - 为了决定初始语言，启动时会读一次 Steam 的 `~/.steam/registry.vdf` 里的 `language` 行（只读）。

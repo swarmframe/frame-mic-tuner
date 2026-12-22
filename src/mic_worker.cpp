@@ -614,7 +614,7 @@ void MicWorker::run() {
             fresh.writeError == MicError::None) {
             desiredSteadyDb_ = clampSteadyDb(fresh.steadyParams.db);
         }
-        if (!sameMicState(fresh, state_)) ++version_;
+        if (fresh.writesDone != state_.writesDone || !sameMicState(fresh, state_)) ++version_;
         state_ = fresh;
     };
     /**
@@ -751,13 +751,11 @@ void MicWorker::run() {
                                   noiseModeName(command.mode));
                 lastSkippedWrite_ = completed_ = pending.ticket;
                 MicState fresh = state_;
+                // Keep later writes and OutputSync from using this unverified output.
+                fresh.devices.defaultsKnown = false;
+                nextDefaultPoll = after(kDefaultPollSec);
                 if (command.kind == MicCommand::Kind::ApplySettings && command.onlyIfChanged) {
-                    // Refresh the default before OutputSync retries this profile.
                     lastSkippedProfile = pending.ticket;
-                    fresh.devices.defaultsKnown = false;
-                    nextDefaultPoll = after(kDefaultPollSec);
-                } else {
-                    checkDefaults = true;
                 }
                 store(std::move(fresh));
                 continue;

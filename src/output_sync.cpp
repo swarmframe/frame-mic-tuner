@@ -201,7 +201,9 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
     // 同じ出口: 外から変わった値（ほかのツール・aux ボタン・wpctl settings）と、パネルのバーを動かしている途中の値
     // （離すまで保存しない）を覚える
     OutputProfile& profile = ensureProfile(config, key, state.devices, changed);
-    if (profileSkipped && liveKnown) apply(key, profile, true);
+    // Retry the saved settings only after the default output has been refreshed.
+    // A real output change is handled above, preserving the old output's profile.
+    if ((skipped || profileSkipped) && liveKnown) apply(key, profile, true);
     if (liveKnown && settled) {
         OutputProfile live = liveProfile(state, profile);
         if (state.pendingNoiseOutput == key) live.setNoiseMode(profile.noiseMode());

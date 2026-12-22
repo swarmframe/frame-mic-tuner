@@ -469,10 +469,6 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     }
     pending_ = VoiceClip();
     pending_.recordedAt = std::time(nullptr);
-    pending_.echoKnown = settings.echoKnown;
-    pending_.echo = settings.echo;
-    // 自動音量調整なしの方は frame-mic-tuner-denoise.service のプロセスにある（そのプロセスが動いていなければ Valve のまま）
-    pending_.gain = !(settings.gainKnown && !settings.gain && settings.echoKnown && settings.echo && settings.ownEchoKnown);
     pending_.noiseMode = settings.noiseMode();
     pending_.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
     pending_.nsVad = settings.nsParams.vad;
@@ -571,7 +567,11 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
         const bool expectedBuiltin = pending_.inputKnown && !pending_.externalMic;
         pending_.inputKnown = true;
         pending_.externalMic = false;
-        pending_.echoKnown &= expectedBuiltin;
+        if (const auto echoMode = verifiedRoute->echoMode) {
+            pending_.echoKnown = true;
+            pending_.echo = *echoMode != RecordingEchoMode::Off;
+            pending_.gain = *echoMode == RecordingEchoMode::Valve;
+        }
         pending_.steadyDbKnown &= expectedBuiltin && *verifiedRoute->noiseMode == pending_.noiseMode;
         pending_.noiseMode = *verifiedRoute->noiseMode;
         pending_.noiseKnown = true;
@@ -580,7 +580,6 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
             !recordSourceName_.empty() && recordSourceName_ == verifiedRoute->externalSource;
         pending_.inputKnown = verifiedBypass;
         pending_.externalMic = verifiedBypass;
-        pending_.echoKnown = false;
     }
     if (failure.reason) reason = failure.reason;
     if (failed || failure.reason) {
