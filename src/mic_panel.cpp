@@ -1,6 +1,7 @@
 // マイクのパネルの実装。配置は見本（1200×788）を横に広げた 1400×788。部品は frame-ui、色は theme.h（frame-ui と同じ）だけを使う。
 #include "mic_panel.h"
 
+#include "app_icon_png.h"
 #include "draw.h"
 #include "i18n.h"
 #include "outputs.h"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <functional>
 #include <initializer_list>
@@ -38,6 +40,7 @@ constexpr double kRightW = kContentRight - kRightX; ///< 右の列の幅（668�
 constexpr Rect kChipRect {140, 28, 168, 44};
 constexpr Rect kMuteRect {324, 22, 220, 56};
 constexpr Rect kUpdatesRect {kContentRight - 208, 22, 208, 56};  ///< 右端は中身の右端（1164, 22）
+constexpr int kAppIconSize = 64;
 // ---- マイクの設定 ----
 constexpr Rect kMicSelect {kPadX + kLeftW - 216, 92, 216, 60};          ///< 「マイク」の欄（472。右端は左の列の右端）
 constexpr Rect kOutputSelect {kPadX, 92, kMicSelect.x - 12 - kPadX, 60};  ///< 「音の出口」の欄（幅 432）
@@ -881,57 +884,40 @@ std::string outputDisplayName(const std::string& key, const std::string& name, c
 
 namespace {
 
-/**
- * サムネイル（マイクの絵と「Mic」）を描く（renderThumbnail と、更新の画面のアイコンで共通）。
- * @param cr cairo（一辺 size の画像）
- * @param fonts フォント
- * @param size 一辺
- */
-void drawThumbnail(cairo_t* cr, const FontSet& fonts, int size) {
-    const Pen pen {cr, &fonts};
-    const double s = size / 256.0;
+cairo_status_t readAppIcon(void* closure, unsigned char* bytes, unsigned int count) {
+    auto& offset = *static_cast<size_t*>(closure);
+    if (count > sizeof(kAppIconPng) - offset) return CAIRO_STATUS_READ_ERROR;
+    std::memcpy(bytes, kAppIconPng + offset, count);
+    offset += count;
+    return CAIRO_STATUS_SUCCESS;
+}
 
-    pen.color(kBg);
-    pen.roundedRect(8 * s, 8 * s, 240 * s, 240 * s, 48 * s);
-    cairo_fill(cr);
-    // 内側の縁（明るい 1px）
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.08);
-    cairo_set_line_width(cr, 2 * s);
-    pen.roundedRect(9 * s, 9 * s, 238 * s, 238 * s, 47 * s);
-    cairo_stroke(cr);
-
-    // マイクの頭（縦長のカプセル、イメージカラー）と、その光彩
-    for (int i = 3; i >= 1; --i) {
-        pen.color(kAccent, 0.07);
-        pen.roundedRect((100 - i * 5) * s, (30 - i * 5) * s, (56 + i * 10) * s, (96 + i * 10) * s, (28 + i * 5) * s);
-        cairo_fill(cr);
+cairo_surface_t* createAppIcon(int size) {
+    size_t offset = 0;
+    cairo_surface_t* source = cairo_image_surface_create_from_png_stream(readAppIcon, &offset);
+    if (cairo_surface_status(source) == CAIRO_STATUS_SUCCESS && cairo_image_surface_get_width(source) == size) {
+        return source;
     }
-    pen.color(kAccent);
-    pen.roundedRect(100 * s, 30 * s, 56 * s, 96 * s, 28 * s);
-    cairo_fill(cr);
-    // 頭の網目（横線 3 本）
-    pen.color(kBg, 0.55);
-    cairo_set_line_width(cr, 5 * s);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    for (int i = 0; i < 3; ++i) {
-        const double y = (62 + i * 16) * s;
-        cairo_move_to(cr, 114 * s, y);
-        cairo_line_to(cr, 142 * s, y);
+    cairo_surface_t* icon = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    if (cairo_surface_status(source) == CAIRO_STATUS_SUCCESS) {
+        cairo_t* cr = cairo_create(icon);
+        const double scale = static_cast<double>(size) / cairo_image_surface_get_width(source);
+        cairo_scale(cr, scale, scale);
+        cairo_set_source_surface(cr, source, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
+        cairo_paint(cr);
+        cairo_destroy(cr);
     }
-    cairo_stroke(cr);
-    // 受け（U 字）・柄・台
-    pen.color(kText);
-    cairo_set_line_width(cr, 10 * s);
-    cairo_arc(cr, 128 * s, 94 * s, 48 * s, 0, M_PI);
-    cairo_stroke(cr);
-    cairo_move_to(cr, 128 * s, 142 * s);
-    cairo_line_to(cr, 128 * s, 170 * s);
-    cairo_move_to(cr, 100 * s, 172 * s);
-    cairo_line_to(cr, 156 * s, 172 * s);
-    cairo_stroke(cr);
+    cairo_surface_destroy(source);
+    return icon;
+}
 
-    const double w = pen.measure("Mic", 56 * s, true);
-    pen.text((size - w) / 2, 230 * s, "Mic", 56 * s, kText, true);
+void paintAppIcon(cairo_t* cr, cairo_surface_t* icon, double x, double y) {
+    cairo_save(cr);
+    cairo_set_source_surface(cr, icon, x, y);
+    cairo_rectangle(cr, x, y, kAppIconSize, kAppIconSize);
+    cairo_fill(cr);
+    cairo_restore(cr);
 }
 
 }  // namespace
@@ -944,11 +930,7 @@ MicPanel::MicPanel(const FontSet& fonts) : fonts_(fonts) {
     cairo_font_options_set_hint_style(options, CAIRO_HINT_STYLE_SLIGHT);
     cairo_set_font_options(cr_, options);
     cairo_font_options_destroy(options);
-    // 更新の画面のアイコン（サムネイルと同じ絵を 1 回だけ描いておく）
-    appIcon_ = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 256, 256);
-    cairo_t* iconCr = cairo_create(appIcon_);
-    drawThumbnail(iconCr, fonts_, 256);
-    cairo_destroy(iconCr);
+    appIcon_ = createAppIcon(kAppIconSize);
 }
 
 MicPanel::~MicPanel() {
@@ -1354,6 +1336,27 @@ void MicPanel::drawHeader(const frame_ui::Canvas& ui, const UiText& t, const Pan
         if (attention) fillCircle(cr, textEnd + 8 + 5, acy, 5, kAccent);
     }
     addButton({showingUpdates ? PanelAction::ShowSettings : PanelAction::ShowUpdates}, updateHit);
+
+    if (showingUpdates || overlay_ != PanelOverlay::None) return;
+
+    // Keep the edition mark between the two control groups without moving either group.
+    const double brandLeft = muteRect.right() + 16;
+    const double brandRight = updateButton.x - 16;
+    constexpr double labelSize = 20;
+    constexpr double labelGap = 8;
+    const double labelW = ui.measure(t.editionName, labelSize, true);
+    const bool showLabel = kAppIconSize + labelGap + labelW <= brandRight - brandLeft;
+    const double brandW = kAppIconSize + (showLabel ? labelGap + labelW : 0);
+    if (brandW <= brandRight - brandLeft) {
+        const double x = std::round((brandLeft + brandRight - brandW) / 2);
+        const double cy = kUpdatesRect.y + kUpdatesRect.h / 2;
+        paintAppIcon(cr, appIcon_, x, cy - kAppIconSize / 2);
+        if (showLabel) {
+            ui.text(x + kAppIconSize + labelGap,
+                    frame_ui::centerBaseline(kUpdatesRect.y, kUpdatesRect.h, labelSize),
+                    t.editionName, labelSize, rgb(kTextSoft), true);
+        }
+    }
 }
 
 // ============================================================================
@@ -2206,17 +2209,14 @@ void MicPanel::drawUpdates(const frame_ui::Canvas& ui, const UiText& t, const Co
     frame_ui::drawCard(ui, kUpdateCard);
     const double x = kUpdateCard.x + frame_ui::kCardPadX;
     const double right = kUpdateCard.right() - frame_ui::kCardPadX;
-    ui.text(x, frame_ui::centerBaseline(110, 32, frame_ui::kCardTitleSize), t.thisApp, frame_ui::kCardTitleSize, rgb(kText),
-            true);
+    const double headingW = ui.text(x, frame_ui::centerBaseline(110, 32, frame_ui::kCardTitleSize),
+                                    t.thisApp, frame_ui::kCardTitleSize, rgb(kText), true);
+    constexpr double editionSize = 20;
+    const std::string edition = ui.ellipsize(t.editionName, editionSize, right - x - headingW - 16, true);
+    ui.text(right, frame_ui::centerBaseline(110, 32, editionSize), edition, editionSize, rgb(kTextSoft), true, true);
 
     // アイコン（サムネイルと同じ絵）・名前・版・説明
-    cairo_save(cr);
-    cairo_translate(cr, x, 156);
-    cairo_scale(cr, 64.0 / 256, 64.0 / 256);
-    cairo_set_source_surface(cr, appIcon_, 0, 0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
-    cairo_paint(cr);
-    cairo_restore(cr);
+    paintAppIcon(cr, appIcon_, x, 156);
     const double infoX = x + 82;
     const double nameW = ui.text(infoX, 160 + 24, "Frame Mic Tuner", 22, rgb(kText), true);
     ui.text(infoX + nameW + 8, 160 + 24, model.update.current, 16, rgb(kTextMuted));
@@ -2724,13 +2724,9 @@ int MicPanel::height() const {
     return kHeight;
 }
 
-void renderThumbnail(const FontSet& fonts, int size, std::vector<uint8_t>& rgba, const std::string& pngPath) {
-    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
-    cairo_t* cr = cairo_create(surface);
-    drawThumbnail(cr, fonts, size);
-    cairo_surface_flush(surface);
+void renderThumbnail(int size, std::vector<uint8_t>& rgba, const std::string& pngPath) {
+    cairo_surface_t* surface = createAppIcon(size);
     surfaceToRgba(surface, rgba);
     if (!pngPath.empty()) cairo_surface_write_to_png(surface, pngPath.c_str());
-    cairo_destroy(cr);
     cairo_surface_destroy(surface);
 }

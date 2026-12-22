@@ -1,0 +1,3 @@
+#pragma once
+
+inline constexpr unsigned char kAppIconPng[] = {@app_icon_bytes@};

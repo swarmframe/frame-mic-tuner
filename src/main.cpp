@@ -1151,7 +1151,7 @@ int runDumpPng(const Options& options) {
     }
     if (!options.thumbnailPngPath.empty()) {
         std::vector<uint8_t> rgba;
-        renderThumbnail(fonts, options.thumbnailSize, rgba, options.thumbnailPngPath);
+        renderThumbnail(options.thumbnailSize, rgba, options.thumbnailPngPath);
         std::printf("サムネイルを書き出しました: %s（%dx%d）\n", options.thumbnailPngPath.c_str(), options.thumbnailSize,
                     options.thumbnailSize);
     }
@@ -2256,7 +2256,7 @@ int runOverlay(const Options& options) {
         return model;
     };
     std::vector<uint8_t> thumbnail;
-    renderThumbnail(fonts, kThumbnailSize, thumbnail);
+    renderThumbnail(kThumbnailSize, thumbnail);
     bool thumbnailPending = true;
     // 初めて開く前にも画像を用意する。転送待ちの間は CPU 側に最新の 1 枚だけを持つ。
     panel.render(config, makeModel());

@@ -72,7 +72,7 @@ wpctl settings frame-mic.echo-cancel                     # 今の値（Value: tr
 
 ## 画面
 
-SteamVR のダッシュボードの下の並びに「Mic」のアイコン（マイクの絵）が出る。選ぶとパネル（1400×788、幅約 3.27m）が開き、レーザーポインターで押して操作する。
+SteamVR のダッシュボードの下の並びに「Mic」のアイコン（防御龍の絵）が出る。選ぶとパネル（1400×788、幅約 3.27m）が開き、レーザーポインターで押して操作する。
 
 画面は **マイクの設定** と **更新** の 2 つ。マイクの設定では音の出口とマイクを選ぶ画面を重ねて表示する。描画部品は `vendor/frame-ui/` にある。
 
@@ -386,6 +386,8 @@ Frame の SteamVR ダッシュボードの「プログラムを起動」（＋�
 - `~/.local/share/icons/hicolor/{48x48,128x128,256x256}/apps/frame-mic-tuner.png`（Steam は 256x256 だけではアイコンを見つけないことがあるので 3 サイズ）
 - `~/.config/systemd/user/frame-mic-tuner.service`（置いて `systemctl --user daemon-reload` するだけ。**enable は `--autostart` を付けたときだけ**）
 - WirePlumber のスクリプトと conf（上の「切り替えの仕組み」。同じ中身なら触らない）
+
+アイコンは元のサムネイルと同じ形状（256 px 基準で外側に 8 px の透明な余白、角丸半径 48 px）。README 用は `assets/app-icon.png`。ランチャー用の 256 px PNG を実行ファイルにも埋め込み、SteamVR のサムネイルとパネルで共用する。
 
 ＋から起動したときの動き:
 

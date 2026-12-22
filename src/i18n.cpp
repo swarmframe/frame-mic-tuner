@@ -56,6 +56,7 @@ Language detectSystemLanguage() {
 const UiText kEnglish = {
     // Header
     "Mic", "In use", "Not in use", "Muted", "Loading…", "Unknown", "Mute", "Unmute", "Updates", "Mic settings",
+    "Defender Dragon Edition",
     // Output and mic buttons
     "Output", "Mic", "%d", "Frame speakers", "Speaker", "Frame built-in mic", "Built-in", "%s mic",
     // Tabs
@@ -137,6 +138,7 @@ const UiText kEnglish = {
 const UiText kSimplifiedChinese = {
     // 标题
     "麦克风", "使用中", "未使用", "静音中", "加载中…", "状态未知", "静音", "取消静音", "更新", "麦克风设置",
+    "防御龙版",
     // 声音输出与麦克风
     "声音输出", "麦克风", "%d 个", "Frame 扬声器", "扬声器", "Frame 内置麦克风", "Frame 内置", "%s 的麦克风",
     // 标签页

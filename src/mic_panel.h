@@ -352,7 +352,7 @@ private:
     const FontSet& fonts_;
     cairo_surface_t* surface_ = nullptr;
     cairo_t* cr_ = nullptr;
-    cairo_surface_t* appIcon_ = nullptr;  ///< このアプリのアイコン（サムネイルと同じ絵。更新の画面）
+    cairo_surface_t* appIcon_ = nullptr;  ///< 見出しと更新画面で使い回すアイコン
     std::vector<uint8_t> rgba_;
     std::vector<Button> buttons_;  ///< 最後に描いたときの配置
     std::vector<Track> tracks_;    ///< 最後に描いたときのバーの溝
@@ -513,11 +513,9 @@ frame_ui::Lang uiLang(Language language);
 std::string outputDisplayName(const std::string& key, const std::string& name, const UiText& t);
 
 /**
- * ダッシュボードの下に並ぶサムネイル（アイコン）を描く。言語によらず同じ（マイクの絵と「Mic」の文字）。
- * ＋（プログラムを起動）のアイコン（contrib/icons）と、更新の画面のアイコンも同じ絵。
- * @param fonts 使うフォント
+ * ＋のランチャーやパネルと同じアイコンを、ダッシュボードのサムネイル用に描く。
  * @param size 一辺の px
  * @param rgba 非乗算済み RGBA の書き込み先
  * @param pngPath 空でなければ PNG にも保存する
  */
-void renderThumbnail(const FontSet& fonts, int size, std::vector<uint8_t>& rgba, const std::string& pngPath = "");
+void renderThumbnail(int size, std::vector<uint8_t>& rgba, const std::string& pngPath = "");

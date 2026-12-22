@@ -38,6 +38,7 @@ struct UiText {
     const char* unmute;            ///< 「ミュートを解除」
     const char* updatesButton;        ///< 「更新」
     const char* backToSettings;    ///< 「← マイクの設定へ」（矢印は絵）
+    const char* editionName;       ///< アプリのエディション名
     // ---- 音の出口・マイクの欄 ----
     const char* outputLabel;       ///< 欄の小さな見出し（音の出口）
     const char* micLabel;          ///< 欄の小さな見出し（マイク）

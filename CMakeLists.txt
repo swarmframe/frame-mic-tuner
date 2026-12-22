@@ -23,6 +23,13 @@ pkg_check_modules(VULKAN REQUIRED IMPORTED_TARGET vulkan)
 # 声のチェックの録音・再生（pw_stream）
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
+# Embed the launcher PNG so previews and the VR panel work without installed assets.
+set(app_icon "${CMAKE_CURRENT_SOURCE_DIR}/contrib/icons/frame-mic-tuner-256.png")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${app_icon}")
+file(READ "${app_icon}" app_icon_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," app_icon_bytes "${app_icon_hex}")
+configure_file(src/app_icon_png.h.in app_icon_png.h @ONLY)
+
 add_executable(frame-mic-tuner
   src/main.cpp
   src/config.cpp
@@ -46,7 +53,8 @@ add_executable(frame-mic-tuner
   # 共通の UI 部品（色・寸法・切り替え・ボタン・カード・一番下の行）
   vendor/frame-ui/cpp/frame_ui.cpp
 )
-target_include_directories(frame-mic-tuner PRIVATE third_party/openvr vendor/frame-updater/cpp vendor/frame-ui/cpp)
+target_include_directories(frame-mic-tuner PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" third_party/openvr vendor/frame-updater/cpp vendor/frame-ui/cpp)
 target_compile_options(frame-mic-tuner PRIVATE -Wall -Wextra)
 # Keep Release's normal speed optimization while dropping unused code/data and
 # allowing cross-file optimization. Do not change audio floating-point semantics.

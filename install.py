@@ -355,7 +355,7 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
     shared.log(f"Installed {binary} (start with SteamVR: {autostart_state or 'unknown'}).")
     if policy != shared.NATIVE_POLICY:
         shared.log("Restart the headset to apply the guarded microphone configuration.")
-    shared.log("Open it from the SteamVR dashboard: + (launch a program) > Frame Mic Tuner, then the Mic icon.")
+    shared.log("Open it from the SteamVR dashboard: + (launch a program) > Dragon Mic, then the dragon icon.")
     if panel_running:
         shared.log("Quit the running panel or restart SteamVR to use the new version.")
 
