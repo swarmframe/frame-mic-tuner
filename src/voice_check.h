@@ -145,8 +145,9 @@ private:
     std::vector<int16_t> recordBuffer_;  ///< 上限ぶんを先に確保しておく（PipeWire のスレッドで確保しない）
     size_t recordCount_ = 0;
     size_t recordSkip_ = 0;     ///< つないだ直後に捨てる残り（フィルターが入るまでの切り替わり）
-    bool recordFull_ = false;
     bool recordFailed_ = false;
+    double recordProgressAt_ = 0.0;
+    double recordDeadline_ = 0.0;
     float levelPeak_ = 0.0f;    ///< 前回の写しから今までのピーク（0〜1）
     VoiceClip pending_;          ///< 録っている 1 件の設定と時刻
 
@@ -157,6 +158,8 @@ private:
     bool playFlushed_ = false;
     bool playDrained_ = false;
     bool playFailed_ = false;
+    double playProgressAt_ = 0.0;
+    double playDeadline_ = 0.0;
     double playFlushedAt_ = 0.0;
 
     /**

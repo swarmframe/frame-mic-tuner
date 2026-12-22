@@ -185,14 +185,14 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
   - **收到什么**：最新发布的版本号、发布页，以及文件名和链接。回答保存在 `~/.cache/frame-mic-tuner/update-check.json`。
   - **只有在按下更新并确认之后**，才会从 `github.com` / `*.githubusercontent.com` 下载该发布的安装包和 `SHA256SUMS`。
 - **检查新版本** 打开时，还会从 `frame.sasaken1102s.net` 获取作者的其他 Steam Frame 应用列表和图标（最多每小时一次，保存在 `~/.cache/frame-mic-tuner/`）。这是一条不附加任何内容的 HTTPS GET（`curl -q --proto =https --max-redirs 0`）：和 GitHub 一样，`frame.sasaken1102s.net` 能看到你的 IP 地址和 `curl` 的 User-Agent，除此之外什么都不发送。关掉 **检查新版本** 后这也停止，面板会显示上次取到的列表或内置列表。从 **应用与更新** 安装其他应用时，会打开 Konsole 并运行确认画面上的安装命令，在 Konsole 里连接 `frame.sasaken1102s.net` 和 GitHub。
-- 文件包括 `~/.config/frame-mic-tuner/config.json` 和 `install-args`、`~/.cache/frame-mic-tuner/` 中的应用列表与更新数据，以及 `$XDG_RUNTIME_DIR` 中的进程锁。`~/.local/state/frame-mic-tuner/restore.json` 保存卸载所需的本地音频恢复记录。更新时也会改写已安装的文件。
+- 文件包括 `~/.config/frame-mic-tuner/config.json`、`~/.cache/frame-mic-tuner/` 中的应用列表与更新数据，以及 `$XDG_RUNTIME_DIR` 中的进程锁。`~/.local/state/frame-mic-tuner/restore.json` 保存卸载所需的本地音频恢复记录。当前版本和上一版本的安装文件保存在 `~/.local/state/frame-mic-tuner/installations/`。
 
 ## 免责声明
 
 - 请自行承担使用风险。本项目使用 AI 模型 Claude Opus 5.5 制作。我在自己的 Steam Frame 上测试过，但不能对你的设备上发生的事情负责。运行之前请自己阅读并检查代码。本软件不提供任何保证（见 [LICENSE](LICENSE)）。
 - 它会改动：WirePlumber 的四项设置 `frame-mic.echo-cancel`、`frame-mic.auto-gain`、`frame-mic.noise-suppression` 和 `frame-mic.steady-noise`（通过 `wpctl settings`），降噪正在使用的两个参数「VAD Threshold (%)」和「VAD Grace Period (ms)」以及消除持续噪声的「Strength (dB)」（通过 `pw-cli set-param`；音频或该服务重新启动时会恢复默认），以及主文件夹里的 WirePlumber 配置（用自己的脚本替换 SteamOS 的麦克风跟踪）。安装时还会加入 systemd 用户服务 `frame-mic-tuner-denoise.service`，它一直运行一个单独的小 PipeWire 进程，加载 `~/.local/lib/frame-mic-tuner/` 里的插件和无自动增益的回声消除（`./install.sh --uninstall` 会删除）。按下 **设为默认**、**使用此麦克风** / **切回内置麦克风** 或 **静音** / **取消静音** 时，会更改默认输出、默认麦克风或其静音（通过 `wpctl set-default` / `wpctl set-mute`，与 SteamVR 的音频设置相同）。当前输出的 **防止开头漏播** 打开期间，它会向该输出播放听不见的 5 Hz 声音（名为「Frame Mic Tuner keep-awake」的音频流）。除此之外，它只会在你要求时启用或停用自己的 systemd 用户单元，在你确认安装其他应用时用 Konsole 打开安装程序，以及在从面板更新时，用一个短时的 systemd 用户单元（`frame-mic-tuner-update`）运行新发布的 `install.sh`。
 - 安装时保持 PipeWire 和 WirePlumber 运行。卸载会重新加载这两个服务，以便在同一命令中恢复原生音频处理。安装和卸载均以普通用户执行，保留 `/etc` 和 ALSA 混音器设置。
-- **更新**：通过 HTTPS 从 GitHub 下载最新发布的 `.tar.gz` 和 `SHA256SUMS`（只连接 GitHub 自己的主机），核对哈希之后才解压到 `~/.cache/frame-mic-tuner/update/`，并用与上次安装相同的选项运行其中的 `install.sh`。如果没有 `SHA256SUMS`、哈希不符，或压缩包里有绝对路径、`..`、链接或特殊文件，它会拒绝并什么都不改。下载的文件结束后会删除。`SHA256SUMS` 是同一发布里的校验和，不是签名：能发现损坏或未下完的文件，但不能防止 GitHub 上的发布本身被替换。正在运行的应用不会重启：要使用新版本，请退出后再启动。具体步骤见 [frame-update.sh 的说明](vendor/frame-updater/frame-update.sh)。
+- **更新**：通过 HTTPS 从 GitHub 下载最新发布的 `.tar.gz` 和 `SHA256SUMS`（只连接 GitHub 自己的主机），核对哈希之后才解压到 `~/.cache/frame-mic-tuner/update/`，并运行其中的 `install.sh`。更新会保留当前的 SteamVR 自启设置，等整版文件准备好再一起切换，并保留上一版本。如果没有 `SHA256SUMS`、哈希不符，或压缩包里有绝对路径、`..`、链接或特殊文件，它会拒绝并什么都不改。下载的文件结束后会删除。`SHA256SUMS` 是同一发布里的校验和，不是签名：能发现损坏或未下完的文件，但不能防止 GitHub 上的发布本身被替换。正在运行的应用不会重启：要使用新版本，请退出后再启动。具体步骤见 [frame-update.sh 的说明](vendor/frame-updater/frame-update.sh)。
 - SteamOS 更新可能改变麦克风滤波器的构成。那时在本项目跟进之前，切换可能失效。因为切换脚本是 WirePlumber 的必要部分，脚本无法加载时也可能让头显完全没有声音（见「出问题时」）。`./uninstall.py` 会移除覆盖配置并重新加载 SteamOS 的原生音频处理。
 - 这是非官方项目，与 Valve Corporation 没有关系，也未获其认可。Steam、Steam Frame、SteamOS、SteamVR 和 Steam Link 是 Valve Corporation 在美国和/或其他国家的商标和/或注册商标。这里使用这些名称只是为了说明本软件配合什么使用。
 

@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import install as installer
+import install_shared as shared
 import uninstall as removal
 
 
@@ -18,15 +20,15 @@ class UninstallTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name).resolve()
-        self.paths = removal.locations({"XDG_RUNTIME_DIR": str(self.home / "run")}, self.home)
+        self.paths = shared.locations({"XDG_RUNTIME_DIR": str(self.home / "run")}, self.home)
         self.state_path = self.home / ".local/state/frame-mic-tuner/restore.json"
         self.script = self.home / "uninstall.py"
         self.installed = self.home / ".local/bin/frame-mic-tuner-uninstall"
         self.binary = self.home / ".local/bin/frame-mic-tuner"
-        self.config = self.paths["config"] / removal.APP / "config.json"
-        self.dropin = removal.wp_dropin(self.paths["config"])
-        self.denoise = self.paths["data"] / removal.APP / "frame-mic-denoise.conf"
-        self.cache = self.paths["cache"] / removal.APP / "update.log"
+        self.config = self.paths["config"] / shared.APP / "config.json"
+        self.dropin = shared.wp_dropin(self.paths["config"])
+        self.denoise = self.paths["data"] / shared.APP / "frame-mic-denoise.conf"
+        self.cache = self.paths["cache"] / shared.APP / "update.log"
         self.catalog = self.cache.parent / "apps.json"
         self.icon = self.cache.parent / "icons/companion.png"
         for file in (self.script, self.installed, self.binary, self.config, self.denoise, self.cache,
@@ -37,14 +39,17 @@ class UninstallTests(unittest.TestCase):
         self.write(self.shared, "shared cache\n")
         self.system_calls = []
         self.pulse_active = False
-        for name, fake in (
-                ("systemctl", self.fake_systemctl), ("stop_unit", lambda unit: self.system_calls.append(("stop", unit))),
-                ("disable_unit", lambda unit: self.system_calls.append(("disable", unit))),
-                ("stop_processes", lambda *_: None), ("app_processes", lambda *_: iter(())),
-                ("verify_units", lambda: self.system_calls.append(("verify",))),
-                ("refresh_desktop", lambda *_: None), ("wait_for_graph", lambda *_, **__: []),
-                ("log", lambda *_: None)):
-            mock = patch.object(removal, name, fake)
+        for module, name, fake in (
+                (shared, "systemctl", self.fake_systemctl),
+                (removal, "stop_unit", lambda unit: self.system_calls.append(("stop", unit))),
+                (removal, "disable_unit", lambda unit: self.system_calls.append(("disable", unit))),
+                (removal, "stop_processes", lambda *_: None),
+                (removal, "app_processes", lambda *_: iter(())),
+                (removal, "verify_units", lambda: self.system_calls.append(("verify",))),
+                (shared, "refresh_desktop", lambda *_: None),
+                (shared, "wait_for_graph", lambda *_, **__: []),
+                (shared, "log", lambda *_: None)):
+            mock = patch.object(module, name, fake)
             mock.start()
             self.addCleanup(mock.stop)
         collect = removal.collected_paths
@@ -72,9 +77,9 @@ class UninstallTests(unittest.TestCase):
         removal.uninstall(self.home, self.state_path, self.paths, self.script)
 
     def test_legacy_cleanup_preserves_unrelated_audio_and_shared_cache(self):
-        guard = self.write(self.paths["config"] / removal.TRACKER_GUARD, "application startup guard\n")
+        guard = self.write(self.paths["config"] / shared.TRACKER_GUARD, "application startup guard\n")
         unrelated_guard = self.write(guard.with_name("50-other-settings.conf"), "unrelated settings\n")
-        marker = self.write(self.paths["runtime"] / f"{removal.APP}-wireplumber" / "last-start", "")
+        marker = self.write(self.paths["runtime"] / f"{shared.APP}-wireplumber" / "last-start", "")
         settings = self.write(self.paths["wp_state"] / "sm-settings",
                               "[sm-settings]\nframe-mic.echo-cancel=true\nbluetooth.autoswitch=true\n")
         streams = self.write(self.paths["wp_state"] / "stream-props",
@@ -92,7 +97,7 @@ class UninstallTests(unittest.TestCase):
         for path in (self.script, self.installed, self.binary, self.config, self.dropin, self.denoise, self.cache,
                      self.catalog, self.icon, self.state_path):
             self.assertFalse(path.exists(), str(path))
-        self.assertLess(self.system_calls.index(("stop", removal.UPDATE)),
+        self.assertLess(self.system_calls.index(("stop", shared.UPDATE)),
                         self.system_calls.index(("restart", removal.PIPEWIRE)))
         self.assertIn(("verify",), self.system_calls)
 
@@ -106,16 +111,16 @@ class UninstallTests(unittest.TestCase):
         filters = [microphone_filter(name) for name in ("eq_source", "echo_cancel_source",
                                                       "echo_cancel_sink", "ns_source")]
         metadata = [{"props": {"metadata.name": name}} for name in ("default", "filters")]
-        builtin = node(removal.FRAME_MIC, **{"media.class": "Audio/Source"})
+        builtin = node(shared.FRAME_MIC, **{"media.class": "Audio/Source"})
         legacy = [builtin, *metadata, *filters]
         fallback = microphone_filter("echo_cancel_fallback_source")
-        self.assertTrue(removal.tracker_graph_compatible(legacy))
-        self.assertTrue(removal.tracker_graph_compatible([*legacy, fallback,
+        self.assertTrue(shared.tracker_graph_compatible(legacy))
+        self.assertTrue(shared.tracker_graph_compatible([*legacy, fallback,
                                                         microphone_filter("echo_cancel_fallback_sink")]))
-        self.assertTrue(removal.tracker_graph_compatible([builtin, *metadata, microphone_filter("dsp_source")]))
-        self.assertFalse(removal.tracker_graph_compatible([*legacy, fallback]))
-        self.assertFalse(removal.tracker_graph_compatible(legacy[1:]))
-        self.assertFalse(removal.tracker_graph_compatible(legacy[:-1]))
+        self.assertTrue(shared.tracker_graph_compatible([builtin, *metadata, microphone_filter("dsp_source")]))
+        self.assertFalse(shared.tracker_graph_compatible([*legacy, fallback]))
+        self.assertFalse(shared.tracker_graph_compatible(legacy[1:]))
+        self.assertFalse(shared.tracker_graph_compatible(legacy[:-1]))
 
     def test_tracker_start_requires_observed_filter_values_and_live_defaults(self):
         def node(node_id, name, media_class, **props):
@@ -125,16 +130,16 @@ class UninstallTests(unittest.TestCase):
             return {"props": {"metadata.name": name},
                     "metadata": [{"subject": 0, "key": key, "value": value} for key, value in values.items()]}
 
-        mic = node(10, removal.FRAME_MIC, "Audio/Source")
+        mic = node(10, shared.FRAME_MIC, "Audio/Source")
         speaker = node(11, "speaker", "Audio/Sink")
         filtered = [node(12, "dsp_source", "Audio/Source",
                          **{"steamos.mic_filter": True, "filter.smart": True})]
-        defaults = metadata("default", **{"default.audio.source": {"name": removal.FRAME_MIC},
+        defaults = metadata("default", **{"default.audio.source": {"name": shared.FRAME_MIC},
                                           "default.audio.sink": {"name": "speaker"}})
         filters = metadata("filters")
         settings = metadata("sm-settings", **dict.fromkeys(removal.SETTINGS, True))
         client = {"type": "PipeWire:Interface:Client",
-                  "info": {"props": {removal.TRACKER_READY: True, "application.process.id": 123}}}
+                  "info": {"props": {shared.TRACKER_READY: True, "application.process.id": 123}}}
         graph = [mic, speaker, *filtered, defaults, filters, settings, client]
 
         self.assertFalse(removal.tracker_start_ready(graph, "123"))
@@ -149,7 +154,7 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue(removal.tracker_start_ready(graph, "123"))
 
     def test_runtime_crash_keeps_override_but_failed_startup_restores_native_tracker(self):
-        guard = Path(removal.__file__).parent / "contrib/wireplumber" / Path(removal.TRACKER_GUARD).name
+        guard = Path(removal.__file__).parent / "contrib/wireplumber" / Path(shared.TRACKER_GUARD).name
         runtime = self.home / "wireplumber-runtime"
         runtime.mkdir()
         helper = self.write(self.home / "startup-check.py", "import os\nraise SystemExit(int(os.environ['CHECK_RESULT']))\n")
@@ -194,59 +199,79 @@ class UninstallTests(unittest.TestCase):
                       "ExecStopPost={ argv[]=frame-mic-guard }\n")
         guard_hooks = "ExecStartPre={ argv[]=frame-mic-guard }\n" + post_hooks
 
-        with patch.object(removal, "VALVE_TRACKER", native_tracker):
-            with patch.object(removal, "systemctl", return_value=SimpleNamespace(stdout=post_hooks)):
-                removal.configure_tracker(source, self.paths)
-            self.assertFalse(self.dropin.exists())
+        with patch.object(installer, "VALVE_TRACKER", native_tracker):
+            with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=post_hooks)):
+                self.assertEqual(installer.stage_tracker(source, self.paths), shared.NATIVE_POLICY)
 
-            with patch.object(removal, "systemctl", return_value=SimpleNamespace(stdout=guard_hooks)):
-                removal.configure_tracker(source, self.paths)
-            self.assertIn(removal.TRACKER_FEATURE, self.dropin.read_text(encoding="utf-8"))
+            with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=guard_hooks)):
+                self.assertIn(shared.TRACKER_FEATURE, installer.stage_tracker(source, self.paths))
 
-            with patch.object(removal, "wait_for_graph", side_effect=removal.UninstallError("Incompatible")):
-                removal.configure_tracker(source, self.paths)
-            self.assertFalse(self.dropin.exists())
+            with patch.object(shared, "wait_for_graph", side_effect=shared.OperationError("Incompatible")):
+                self.assertEqual(installer.stage_tracker(source, self.paths), shared.NATIVE_POLICY)
+            self.assertEqual(self.dropin.read_text(), "custom.frame-mic-tracker\n")
 
     def test_failed_audio_reload_preserves_recovery_and_retries(self):
         def fails_first(*args, **kwargs):
             if args == ("restart", removal.PIPEWIRE):
-                raise removal.UninstallError("service failed")
+                raise shared.OperationError("service failed")
             return self.fake_systemctl(*args, **kwargs)
 
-        with patch.object(removal, "systemctl", fails_first):
-            with self.assertRaisesRegex(removal.UninstallError, "service failed"):
+        with patch.object(shared, "systemctl", fails_first):
+            with self.assertRaisesRegex(shared.OperationError, "service failed"):
                 self.run_uninstall()
         for path in (self.script, self.installed, self.state_path):
             self.assertTrue(path.is_file())
-        self.assertIn(("start", removal.WIREPLUMBER), self.system_calls)
-        self.assertFalse(removal.read_state(self.state_path)["audio_reloaded"])
+        self.assertIn(("start", shared.WIREPLUMBER), self.system_calls)
+        self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
         self.run_uninstall()
         self.assertFalse(self.installed.exists())
 
+    def test_failed_final_verification_preserves_installed_uninstall_entry_for_retry(self):
+        entry = self.fake_release(self.home / "package", "new version")
+        self.assertEqual(self.install_package(entry), 0)
+        with patch.object(removal, "verify_units", side_effect=shared.OperationError("verification failed")):
+            with self.assertRaisesRegex(shared.OperationError, "verification failed"):
+                removal.uninstall(self.home, self.state_path, self.paths, self.installed)
+
+        self.assertTrue(self.installed.is_file())
+        self.assertTrue((self.installed.resolve().parent / shared.SHARED_MODULE).is_file())
+        self.assertTrue(shared.read_state(self.state_path)["audio_reloaded"])
+        removal.uninstall(self.home, self.state_path, self.paths, self.installed)
+        self.assertFalse(shared.present(self.installed))
+        self.assertFalse(self.state_path.exists())
+
+    def test_foreign_tracker_fragment_is_detected_before_uninstall_changes_services(self):
+        self.dropin.write_text("another application's policy\n", encoding="utf-8")
+        with self.assertRaisesRegex(shared.OperationError, "belongs to another configuration"):
+            self.run_uninstall()
+        self.assertTrue(self.binary.is_file())
+        self.assertFalse(self.state_path.exists())
+        self.assertFalse(any(call[0] in ("stop", "disable") for call in self.system_calls))
+
     def test_failure_to_stop_service_leaves_application_intact(self):
         def fail_stop(unit):
-            if unit == removal.FILTER:
-                raise removal.UninstallError("filter is still running")
+            if unit == shared.FILTER:
+                raise shared.OperationError("filter is still running")
 
         with patch.object(removal, "stop_unit", fail_stop):
-            with self.assertRaisesRegex(removal.UninstallError, "filter is still running"):
+            with self.assertRaisesRegex(shared.OperationError, "filter is still running"):
                 self.run_uninstall()
         self.assertTrue(self.script.is_file())
         self.assertTrue(self.binary.is_file())
         self.assertTrue(self.dropin.is_file())
 
     def test_offline_microphone_restores_only_exact_saved_mute(self):
-        state = removal.make_state(False)
+        state = shared.make_state(False)
         key = "alsa_card.usb-mic:input:analog-input"
         state["mutes"] = {"mic-route": {"name": "usb-mic", "file": "default-routes", "key": key,
                                         "before": False, "applied": True}}
-        removal.write_state(self.state_path, state)
+        shared.write_state(self.state_path, state)
         other_route = "alsa_card.usb-mic:input:other"
         output_route = "alsa_card.usb-mic:output:headphones"
         routes = self.write(self.paths["wp_state"] / "default-routes",
                             f'[default-routes]\n{key}={{"mute":true,"volume":0.4}}\n'
                             f'{other_route}={{"mute":true}}\n{output_route}={{"mute":true}}\n')
-        with patch.object(removal, "graph", return_value=[]), patch.object(removal, "run") as run:
+        with patch.object(shared, "graph", return_value=[]), patch.object(shared, "run") as run:
             self.run_uninstall()
         run.assert_not_called()
         self.assertEqual(routes.read_text(),
@@ -257,11 +282,11 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(self.system_calls.count(("restart", removal.PIPEWIRE)), 1)
 
     def test_offline_unmatched_microphone_does_not_block_uninstall(self):
-        state = removal.make_state(False)
+        state = shared.make_state(False)
         state["mutes"] = {"unknown": {"name": "usb-mic", "file": None, "key": None,
                                       "before": False, "applied": True}}
-        removal.write_state(self.state_path, state)
-        with patch.object(removal, "graph", return_value=[]), patch.object(removal, "log") as log:
+        shared.write_state(self.state_path, state)
+        with patch.object(shared, "graph", return_value=[]), patch.object(shared, "log") as log:
             self.run_uninstall()
         self.assertFalse(self.installed.exists())
         self.assertFalse(self.state_path.exists())
@@ -276,30 +301,36 @@ class UninstallTests(unittest.TestCase):
         new_audio_state = self.write(self.paths["wp_state"] / "0.6/default-streams",
                                      "[default-streams]\ndefault.configured.audio.sink=usb\n")
         originals = [file.read_bytes() for file in (audio_state, new_audio_state)]
-        state = removal.make_state(False)
+        state = shared.make_state(False)
         state["defaults"] = {"sink": "speakers", "source": None}
         state["default_history"] = {str(audio_state): {"sink": ["default.configured.audio.sink=speakers"]}}
-        removal.write_state(self.state_path, state)
-        with patch.object(removal, "run") as run:
+        shared.write_state(self.state_path, state)
+        with patch.object(shared, "run") as run:
             self.run_uninstall()
         self.assertEqual(originals, [file.read_bytes() for file in (audio_state, new_audio_state)])
         run.assert_not_called()
 
     def test_release_cleanup_only_removes_packaged_files(self):
         release = self.home / "extracted"
-        owned = ["install.sh", "uninstall.py", removal.APP, "contrib/icons/frame-mic-tuner-48.png"]
+        owned = ["install.sh", "install.py", "uninstall.py", shared.SHARED_MODULE, shared.APP,
+                 "contrib/icons/frame-mic-tuner-48.png"]
         for name in owned:
             self.write(release / name, "owned\n")
-        self.write(release / removal.RELEASE_MANIFEST, "\n".join(owned) + "\n")
+        self.write(release / shared.RELEASE_MANIFEST, "\n".join(owned) + "\n")
         extra = self.write(release / "contrib/icons/personal.txt", "keep me\n")
-        self.assertEqual(removal.remove_release(release), release / "uninstall.py")
+        helpers = removal.remove_release(release)
+        self.assertEqual(helpers, {release / "uninstall.py", release / shared.SHARED_MODULE})
         self.assertTrue(extra.is_file())
         self.assertTrue((release / "uninstall.py").is_file())
+        self.assertTrue((release / shared.SHARED_MODULE).is_file())
         self.assertFalse((release / "install.sh").exists())
+        removal.finish_uninstall(release / "uninstall.py", self.installed, self.state_path, helpers)
+        self.assertTrue(extra.is_file())
+        self.assertFalse((release / shared.SHARED_MODULE).exists())
 
     def test_mute_record_identifies_route_before_mutation(self):
-        config = removal.make_state(False)
-        removal.write_state(self.state_path, config)
+        config = shared.make_state(False)
+        shared.write_state(self.state_path, config)
         objects = [
             {"props": {"metadata.name": "default"}, "metadata": [
                 {"subject": 0, "key": "default.audio.source", "value": {"name": "usb-mic"}}]},
@@ -316,18 +347,18 @@ class UninstallTests(unittest.TestCase):
         ]
 
         def set_mute(*args, **kwargs):
-            records = removal.read_state(self.state_path)["mutes"]
+            records = shared.read_state(self.state_path)["mutes"]
             self.assertEqual(records, {"default-routes:alsa_card.usb-mic:input:mic-input": {
                 "name": "usb-mic", "file": "default-routes", "key": "alsa_card.usb-mic:input:mic-input",
                 "before": False, "applied": True}})
             self.assertEqual(args, ("wpctl", "set-mute", "27", "1"))
 
-        with patch.object(removal, "graph", return_value=objects), \
-                patch.object(removal, "mute_value", return_value=False), patch.object(removal, "run", set_mute):
+        with patch.object(shared, "graph", return_value=objects), \
+                patch.object(removal, "mute_value", return_value=False), patch.object(shared, "run", set_mute):
             removal.change_mute(self.state_path, True)
 
     def test_native_stream_state_cleanup_preserves_other_properties(self):
-        state = removal.make_state(False)
+        state = shared.make_state(False)
         identity = "stream-props:Audio/Source:node.name:virtual-mic"
         state["mutes"][identity] = {"name": "virtual-mic", "file": "stream-props",
                                     "key": "Audio/Source:node.name:virtual-mic", "before": True, "applied": False}
@@ -348,33 +379,184 @@ class UninstallTests(unittest.TestCase):
         self.run_uninstall()
         self.assertLess(self.system_calls.index(("stop", removal.PIPEWIRE_PULSE)),
                         self.system_calls.index(("restart", removal.PIPEWIRE)))
-        self.assertLess(self.system_calls.index(("start", removal.WIREPLUMBER)),
+        self.assertLess(self.system_calls.index(("start", shared.WIREPLUMBER)),
                         self.system_calls.index(("restart", removal.PIPEWIRE_PULSE)))
 
     def test_connected_microphone_restores_previous_mute_only_for_that_node(self):
-        state = removal.make_state(False)
+        state = shared.make_state(False)
         state["mutes"]["source"] = {"name": "usb-mic", "file": None, "key": None,
                                     "before": True, "applied": False}
         nodes = [
             {"id": 11, "info": {"props": {"node.name": "other-mic", "media.class": "Audio/Source"}}},
             {"id": 27, "info": {"props": {"node.name": "usb-mic", "media.class": "Audio/Source"}}},
         ]
-        with patch.object(removal, "graph", return_value=nodes), \
+        with patch.object(shared, "graph", return_value=nodes), \
                 patch.object(removal, "mute_value", side_effect=[False, True]), \
-                patch.object(removal, "wait_for_graph", side_effect=lambda predicate, *_args, **_kwargs: predicate(nodes)), \
-                patch.object(removal, "run") as run:
+                patch.object(shared, "wait_for_graph", side_effect=lambda predicate, *_args, **_kwargs: predicate(nodes)), \
+                patch.object(shared, "run") as run:
             removal.restore_audio(state)
         run.assert_called_once_with("wpctl", "set-mute", "27", "1")
 
-    def test_install_wrapper_preserves_autostart_option(self):
-        installer = self.home / "install.sh"
-        with patch.object(sys, "platform", "linux"), patch.object(sys, "argv", [
-                "uninstall.py", "--install", str(installer), "--", "--autostart"]), \
-                patch.object(removal.Path, "home", return_value=self.home), \
-                patch.object(removal, "prepare_install"), patch.object(removal.subprocess, "run") as run:
-            run.return_value.returncode = 0
-            self.assertEqual(removal.main(), 0)
-            self.assertEqual(run.call_args.args[0], [str(installer), "--audio-backup-ready", "--autostart"])
+    def fake_release(self, path, version):
+        repo = Path(__file__).resolve().parents[1]
+        shutil.copytree(repo / "contrib", path / "contrib")
+        for name in ("install.py", "uninstall.py", shared.SHARED_MODULE):
+            shutil.copyfile(repo / name, path / name)
+        self.write(path / shared.APP, version)
+        self.write(path / "frame-mic-denoise.so", version)
+        self.write(path / "vendor/frame-updater/frame-update.sh", version)
+        return path / "install.py"
+
+    def install_package(self, entry, *args):
+        with patch.object(sys, "platform", "linux"), \
+                patch.object(sys, "argv", [str(entry), *args]), \
+                patch.object(installer, "__file__", str(entry)), \
+                patch.object(installer, "check_requirements"), \
+                patch.object(Path, "home", return_value=self.home), \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.paths["cache"])}), \
+                patch.object(shared, "graph", return_value=[]):
+            return installer.main()
+
+    def test_panel_update_preserves_disabled_autostart_and_snapshots_flat_install(self):
+        entry = self.fake_release(self.cache.parent / "update/2/files", "new version")
+        old_app = self.binary.read_bytes()
+        historical_args = self.write(self.config.parent / "install-args", "--autostart\n")
+
+        self.assertEqual(self.install_package(entry, "--autostart"), 0)
+
+        self.assertNotIn(("enable", shared.PANEL), self.system_calls)
+        self.assertIn(("is-enabled", shared.PANEL), self.system_calls)
+        self.assertFalse(historical_args.exists())
+        store = self.state_path.parent / "installations"
+        self.assertEqual((store / "previous" / shared.APP).read_bytes(), old_app)
+        self.assertEqual(self.binary.read_text(), "new version")
+        self.assertEqual(self.dropin.read_text(), shared.NATIVE_POLICY)
+        self.run_uninstall()
+        self.assertFalse(store.exists())
+        self.assertFalse(os.path.lexists(self.binary))
+
+    def test_fresh_install_backs_up_audio_after_default_metadata_is_ready(self):
+        self.dropin.unlink()
+        entry = self.fake_release(self.home / "new", "new version")
+        defaults = [{"props": {"metadata.name": "default"}}]
+
+        def wait_for_defaults(predicate, _description):
+            self.assertFalse(predicate([]))
+            self.assertTrue(predicate(defaults))
+            return defaults
+
+        with patch.object(shared, "wait_for_graph", side_effect=wait_for_defaults):
+            self.assertEqual(self.install_package(entry), 0)
+        self.assertFalse(shared.read_state(self.state_path)["legacy"])
+
+    def test_install_failure_before_commit_keeps_every_live_file_on_the_old_version(self):
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old, "--autostart"), 0)
+        self.assertIn(("enable", shared.PANEL), self.system_calls)
+        paths = shared.release_destinations(self.home, self.paths)
+        old_bytes = {name: path.read_bytes() for name, path in paths.items()}
+        current = self.state_path.parent / "installations/current"
+        old_target = current.readlink()
+        point_to = installer.point_to
+
+        def interrupt_commit(path, target):
+            if path == current:
+                raise KeyboardInterrupt
+            point_to(path, target)
+
+        with patch.object(installer, "point_to", interrupt_commit), self.assertRaises(KeyboardInterrupt):
+            self.install_package(new)
+
+        self.assertEqual(current.readlink(), old_target)
+        self.assertEqual({name: path.read_bytes() for name, path in paths.items()}, old_bytes)
+        self.assertEqual(self.install_package(new), 0)
+        self.assertEqual(self.binary.read_text(), "new version")
+        self.assertEqual((self.denoise.parent / "frame-update.sh").read_text(), "new version")
+        self.assertEqual(len(list(current.parent.glob("release-*"))), 2)
+
+    def test_interrupted_update_with_new_xdg_paths_keeps_old_installation_usable(self):
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        installed_paths = shared.release_destinations(self.home, self.paths)
+        old_bytes = {name: path.read_bytes() for name, path in installed_paths.items()}
+        env = {"XDG_CONFIG_HOME": str(self.home / "new-config"), "XDG_DATA_HOME": str(self.home / "new-data")}
+        point_to = installer.point_to
+
+        def interrupt_commit(path, target):
+            if path.name == "current" and (path.parent / "previous").readlink() == path.readlink():
+                raise KeyboardInterrupt
+            point_to(path, target)
+
+        with patch.dict(os.environ, env):
+            with patch.object(installer, "point_to", interrupt_commit), self.assertRaises(KeyboardInterrupt):
+                self.install_package(new)
+            self.assertTrue(all(path.is_file() for path in installed_paths.values()))
+            self.assertEqual({name: path.read_bytes() for name, path in installed_paths.items()}, old_bytes)
+
+            self.assertEqual(self.install_package(new), 0)
+            new_paths = shared.release_destinations(self.home, shared.locations(os.environ, self.home))
+            self.assertEqual(new_paths["frame-update.sh"].read_text(), "new version")
+        self.run_uninstall()
+        self.assertTrue(all(not shared.present(path) for path in new_paths.values()))
+
+    def test_installed_uninstall_helper_can_import_from_current_and_previous_release(self):
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        # The WirePlumber guard may have unlinked the policy before the next update.
+        # This forces a new rollback snapshot from the current installation.
+        self.dropin.unlink()
+        self.assertEqual(self.install_package(new), 0)
+
+        store = self.state_path.parent / "installations"
+        previous = store / "previous" / self.installed.name
+        env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+        for entry in (self.installed, previous):
+            help_result = subprocess.run([sys.executable, entry, "--help"], cwd=self.home, env=env,
+                                         capture_output=True, text=True, check=True)
+            self.assertIn("Remove Frame Mic Tuner", help_result.stdout)
+            self.assertFalse((entry.resolve().parent / "__pycache__").exists())
+        self.assertFalse((self.installed.parent / shared.SHARED_MODULE).exists())
+
+    def test_interrupted_flat_install_migration_preserves_old_bytes(self):
+        entry = self.fake_release(self.home / "new", "new version")
+        paths = shared.release_destinations(self.home, self.paths)
+        for name, path in paths.items():
+            if path != self.dropin:
+                self.write(path, f"old {name}")
+        old_bytes = {name: path.read_bytes() for name, path in paths.items()}
+        point_to = installer.point_to
+
+        def interrupt_migration(path, target):
+            if path == self.installed:
+                raise KeyboardInterrupt
+            point_to(path, target)
+
+        with patch.object(installer, "point_to", interrupt_migration), self.assertRaises(KeyboardInterrupt):
+            self.install_package(entry)
+
+        self.assertTrue(self.binary.is_symlink())
+        self.assertFalse(self.installed.is_symlink())
+        self.assertEqual({name: path.read_bytes() for name, path in paths.items()}, old_bytes)
+        self.assertEqual(self.install_package(entry), 0)
+        self.assertEqual(self.binary.read_text(), "new version")
+
+    def test_late_panel_update_cannot_reinstall_a_removed_application(self):
+        self.binary.unlink()
+        entry = self.fake_release(self.cache.parent / "update/2/files", "new version")
+        with self.assertRaisesRegex(shared.OperationError, "removed before the update"):
+            self.install_package(entry)
+        self.assertFalse(self.binary.exists())
+        self.assertFalse(self.state_path.exists())
+
+    def test_uninstall_waits_for_install_lock_before_stopping_services(self):
+        lock = shared.operation_lock
+        with lock(self.home), patch.object(shared, "operation_lock", side_effect=lambda home, **_: lock(home)):
+            with self.assertRaisesRegex(shared.OperationError, "Another install"):
+                self.run_uninstall()
+        self.assertFalse(any(call[0] == "stop" for call in self.system_calls))
 
     def test_native_audio_check_rejects_own_settings_and_filters(self):
         objects = [

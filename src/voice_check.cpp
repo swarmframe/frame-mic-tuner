@@ -7,9 +7,9 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <time.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -23,14 +23,23 @@ constexpr double kWarmupSec = 0.3;
 constexpr double kMinClipSec = 0.2;
 /** 再生を出し切ってから drained が来なくても片付けるまでの秒数。 */
 constexpr double kDrainTimeoutSec = 2.0;
+/** 接続待ちや、音声データが来なくなったときに待つ長さ（秒）。 */
+constexpr double kNoProgressSec = 3.0;
 
 /**
  * 単調増加の時計で今の時刻を秒で返す。
  * @return 秒
  */
 double nowSeconds() {
-    using namespace std::chrono;
-    return duration<double>(steady_clock::now().time_since_epoch()).count();
+    // サスペンド中も進む単調時計。復帰後に切れたストリームをそのまま待たない。
+    timespec now {};
+    clock_gettime(CLOCK_BOOTTIME, &now);
+    return now.tv_sec + now.tv_nsec / 1e9;
+}
+
+bool streamFailed(pw_stream_state previous, pw_stream_state state) {
+    return state == PW_STREAM_STATE_ERROR ||
+           (state == PW_STREAM_STATE_UNCONNECTED && previous != PW_STREAM_STATE_UNCONNECTED);
 }
 
 /**
@@ -104,21 +113,26 @@ const pw_stream_events& VoiceCheck::recordEvents() {
     static const pw_stream_events events = [] {
         pw_stream_events e {};
         e.version = PW_VERSION_STREAM_EVENTS;
-        e.state_changed = [](void* data, pw_stream_state, pw_stream_state state, const char* error) {
-            if (state != PW_STREAM_STATE_ERROR) return;
-            std::fprintf(stderr, "[声] 録音のストリームが失敗しました: %s\n", error != nullptr ? error : "?");
+        e.state_changed = [](void* data, pw_stream_state previous, pw_stream_state state, const char* error) {
+            if (!streamFailed(previous, state)) return;
+            if (error != nullptr) std::fprintf(stderr, "[声] 録音のストリームが失敗しました: %s\n", error);
             static_cast<VoiceCheck*>(data)->recordFailed_ = true;
         };
         e.process = [](void* data) {
             auto* self = static_cast<VoiceCheck*>(data);
             pw_buffer* buffer = pw_stream_dequeue_buffer(self->recordStream_);
             if (buffer == nullptr) return;
-            const spa_data& d = buffer->buffer->datas[0];
-            if (d.data != nullptr && d.chunk != nullptr) {
+            if (buffer->buffer->n_datas > 0) {
+                const spa_data& d = buffer->buffer->datas[0];
+                if (d.data == nullptr || d.chunk == nullptr) {
+                    pw_stream_queue_buffer(self->recordStream_, buffer);
+                    return;
+                }
                 const uint32_t offset = std::min(d.chunk->offset, d.maxsize);
                 const uint32_t size = std::min(d.chunk->size, d.maxsize - offset);
                 const auto* samples = reinterpret_cast<const int16_t*>(static_cast<const uint8_t*>(d.data) + offset);
                 const size_t count = size / sizeof(int16_t);
+                if (count > 0) self->recordProgressAt_ = nowSeconds();
                 for (size_t i = 0; i < count; ++i) {
                     const float value = std::abs(static_cast<int>(samples[i])) / 32768.0f;
                     self->levelPeak_ = std::max(self->levelPeak_, value);
@@ -126,10 +140,7 @@ const pw_stream_events& VoiceCheck::recordEvents() {
                         --self->recordSkip_;
                         continue;
                     }
-                    if (self->recordCount_ >= self->recordBuffer_.size()) {
-                        self->recordFull_ = true;  // 10 秒に達した。止めるのはメインスレッド
-                        break;
-                    }
+                    if (self->recordCount_ >= self->recordBuffer_.size()) break;
                     self->recordBuffer_[self->recordCount_++] = samples[i];
                 }
             }
@@ -144,17 +155,21 @@ const pw_stream_events& VoiceCheck::playEvents() {
     static const pw_stream_events events = [] {
         pw_stream_events e {};
         e.version = PW_VERSION_STREAM_EVENTS;
-        e.state_changed = [](void* data, pw_stream_state, pw_stream_state state, const char* error) {
-            if (state != PW_STREAM_STATE_ERROR) return;
-            std::fprintf(stderr, "[声] 再生のストリームが失敗しました: %s\n", error != nullptr ? error : "?");
+        e.state_changed = [](void* data, pw_stream_state previous, pw_stream_state state, const char* error) {
+            if (!streamFailed(previous, state)) return;
+            if (error != nullptr) std::fprintf(stderr, "[声] 再生のストリームが失敗しました: %s\n", error);
             static_cast<VoiceCheck*>(data)->playFailed_ = true;
         };
         e.process = [](void* data) {
             auto* self = static_cast<VoiceCheck*>(data);
             pw_buffer* buffer = pw_stream_dequeue_buffer(self->playStream_);
             if (buffer == nullptr) return;
+            if (buffer->buffer->n_datas == 0 || !self->playClip_) {
+                pw_stream_queue_buffer(self->playStream_, buffer);
+                return;
+            }
             spa_data& d = buffer->buffer->datas[0];
-            if (d.data == nullptr || !self->playClip_) {
+            if (d.data == nullptr || d.chunk == nullptr) {
                 pw_stream_queue_buffer(self->playStream_, buffer);
                 return;
             }
@@ -163,7 +178,10 @@ const pw_stream_events& VoiceCheck::playEvents() {
             const std::vector<int16_t>& samples = self->playClip_->samples;
             const size_t left = samples.size() - std::min(self->playPos_, samples.size());
             const size_t count = std::min<size_t>(left, frames);
-            if (count > 0) std::memcpy(d.data, samples.data() + self->playPos_, count * sizeof(int16_t));
+            if (count > 0) {
+                std::memcpy(d.data, samples.data() + self->playPos_, count * sizeof(int16_t));
+                self->playProgressAt_ = nowSeconds();
+            }
             self->playPos_ += count;
             d.chunk->offset = 0;
             d.chunk->stride = sizeof(int16_t);
@@ -259,8 +277,9 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     recordBuffer_.assign(static_cast<size_t>(kVoiceMaxSec * kVoiceRate), 0);
     recordCount_ = 0;
     recordSkip_ = static_cast<size_t>(kWarmupSec * kVoiceRate);
-    recordFull_ = false;
     recordFailed_ = false;
+    recordProgressAt_ = nowSeconds();
+    recordDeadline_ = recordProgressAt_ + kWarmupSec + kVoiceMaxSec + kNoProgressSec;
     levelPeak_ = 0.0f;
 
     // Connect inactive. Recheck visibility around activation with the loop locked
@@ -336,6 +355,8 @@ bool VoiceCheck::play(uint64_t id) {
     playFlushed_ = false;
     playDrained_ = false;
     playFailed_ = false;
+    playProgressAt_ = nowSeconds();
+    playDeadline_ = playProgressAt_ + clip->seconds() + kNoProgressSec + kDrainTimeoutSec;
     pw_thread_loop_lock(loop_);
     playStream_ = connectStream("frame-mic-tuner-play", false);
     pw_thread_loop_unlock(loop_);
@@ -374,24 +395,36 @@ bool VoiceCheck::update() {
     bool playDone = false;
     bool playFailed = false;
     pw_thread_loop_lock(loop_);
-    full = recordStream_ != nullptr && recordFull_;
-    recordFailed = recordStream_ != nullptr && recordFailed_;
+    const double now = nowSeconds();
+    if (recordStream_ != nullptr) {
+        full = recordCount_ == recordBuffer_.size();
+        recordFailed = !full && (recordFailed_ || now >= recordDeadline_ ||
+                                 now - recordProgressAt_ >= kNoProgressSec);
+    }
     if (playStream_ != nullptr) {
-        playDone = playDrained_ || (playFlushed_ && nowSeconds() - playFlushedAt_ > kDrainTimeoutSec);
-        playFailed = playFailed_;
+        playDone = playDrained_;
+        const bool stalled = playFlushed_ ? now - playFlushedAt_ >= kDrainTimeoutSec
+                                          : now - playProgressAt_ >= kNoProgressSec;
+        playFailed = !playDone && (playFailed_ || stalled || now >= playDeadline_);
     }
     pw_thread_loop_unlock(loop_);
 
     bool changed = false;
     if (full || recordFailed) {
         stopRecording();
-        if (recordFailed) error_ = VoiceError::Record;
+        if (recordFailed) {
+            std::fprintf(stderr, "[声] 録音が中断されました\n");
+            error_ = VoiceError::Record;
+        }
         changed = true;
     }
     if (playDone || playFailed) {
         if (playDone) std::fprintf(stderr, "[声] 再生が終わりました\n");
         stopPlayback();
-        if (playFailed) error_ = VoiceError::Play;
+        if (playFailed) {
+            std::fprintf(stderr, "[声] 再生が中断されました\n");
+            error_ = VoiceError::Play;
+        }
         changed = true;
     }
     return changed;
