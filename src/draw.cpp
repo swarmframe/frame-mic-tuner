@@ -4,66 +4,181 @@
 #include <cairo-ft.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include <fontconfig/fontconfig.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
+#include <memory>
+#include <unordered_map>
 
 namespace {
 
-/**
- * cairo の決まりに沿って、フォントが要らなくなったら FT_Face を閉じるための後始末。
- * @param face FT_Face
- */
-void destroyFtFace(void* face) {
-    FT_Done_Face(static_cast<FT_Face>(face));
+using FontPattern = std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)>;
+using CairoFace = std::unique_ptr<cairo_font_face_t, decltype(&cairo_font_face_destroy)>;
+using ScaledFont = std::unique_ptr<cairo_scaled_font_t, decltype(&cairo_scaled_font_destroy)>;
+
+FontPattern fontRequest(const char* family, const char* lang, bool bold) {
+    return {FcPatternBuild(nullptr, FC_FAMILY, FcTypeString, family, FC_LANG, FcTypeString, lang,
+                           FC_WEIGHT, FcTypeInteger, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR,
+                           FC_SCALABLE, FcTypeBool, FcTrue, nullptr),
+            FcPatternDestroy};
 }
 
-const cairo_user_data_key_t kFtFaceKey {};
+CairoFace loadFace(const std::string& path, int index, const char* family, FcPattern* request) {
+    FontPattern local {FcFreeTypeQuery(reinterpret_cast<const FcChar8*>(path.c_str()), index, nullptr, nullptr),
+                       FcPatternDestroy};
+    FcChar8* localFamily = nullptr;
+    if (local && FcPatternGetString(local.get(), FC_FAMILY, 0, &localFamily) == FcResultMatch &&
+        FcStrCmp(localFamily, reinterpret_cast<const FcChar8*>(family)) == 0) {
+        return {cairo_ft_font_face_create_for_pattern(local.get()), cairo_font_face_destroy};
+    }
+    return {cairo_ft_font_face_create_for_pattern(request), cairo_font_face_destroy};
+}
+
+// Keep one scaled font per face for cmap lookups. Drawing uses the caller's size and transform.
+ScaledFont fontForLookup(cairo_font_face_t* face) {
+    cairo_matrix_t identity;
+    cairo_matrix_init_identity(&identity);
+    cairo_font_options_t* options = cairo_font_options_create();
+    ScaledFont scaled {cairo_scaled_font_create(face, &identity, &identity, options), cairo_scaled_font_destroy};
+    cairo_font_options_destroy(options);
+    return scaled;
+}
+
+unsigned long glyphIndex(cairo_scaled_font_t* font, unsigned long codepoint) {
+    if (cairo_scaled_font_get_type(font) != CAIRO_FONT_TYPE_FT) return 0;
+    FT_Face face = cairo_ft_scaled_font_lock_face(font);
+    if (!face) return 0;
+    const FT_UInt index = FT_Get_Char_Index(face, codepoint);
+    cairo_ft_scaled_font_unlock_face(font);
+    return index;
+}
+
+struct FontGlyph {
+    cairo_font_face_t* face;
+    unsigned long index;
+};
+
+// A Cairo user font lets the shared UI measure and draw with the same fallback glyphs.
+class FallbackFont {
+public:
+    FallbackFont(const std::string& path, int index, const char* family, const char* lang, bool bold)
+        : request_(fontRequest(family, lang, bold)),
+          primary_(loadFace(path, index, family, request_.get())),
+          primaryLookup_(fontForLookup(primary_.get())) {}
+
+    cairo_font_face_t* primary() const { return primary_.get(); }
+
+    FontGlyph glyph(unsigned long codepoint) {
+        const auto known = glyphs_.find(codepoint);
+        if (known != glyphs_.end()) return known->second;
+        const FontGlyph resolved = findGlyph(codepoint);
+        glyphs_.emplace(codepoint, resolved);
+        return resolved;
+    }
+
+private:
+    FontGlyph findGlyph(unsigned long codepoint) {
+        const unsigned long index = glyphIndex(primaryLookup_.get(), codepoint);
+        if (index != 0) return {primary_.get(), index};
+
+        if (!searched_) {
+            searched_ = true;
+            FcResult result;
+            FcConfigSubstitute(nullptr, request_.get(), FcMatchPattern);
+            FcDefaultSubstitute(request_.get());
+            candidates_.reset(FcFontSort(nullptr, request_.get(), FcFalse, nullptr, &result));
+        }
+        for (int i = 0; candidates_ && i < candidates_->nfont; ++i) {
+            FcPattern* candidate = candidates_->fonts[i];
+            FcCharSet* charset = nullptr;
+            if (FcPatternGetCharSet(candidate, FC_CHARSET, 0, &charset) != FcResultMatch ||
+                !FcCharSetHasChar(charset, codepoint)) continue;
+
+            auto font = lookupFonts_.find(i);
+            if (font == lookupFonts_.end()) {
+                FontPattern match {FcFontRenderPrepare(nullptr, request_.get(), candidate), FcPatternDestroy};
+                if (!match) continue;
+                CairoFace face {cairo_ft_font_face_create_for_pattern(match.get()), cairo_font_face_destroy};
+                font = lookupFonts_.emplace(i, fontForLookup(face.get())).first;
+            }
+            const unsigned long fallback = glyphIndex(font->second.get(), codepoint);
+            if (fallback != 0) return {cairo_scaled_font_get_font_face(font->second.get()), fallback};
+        }
+        return {primary_.get(), 0};
+    }
+
+    FontPattern request_;
+    CairoFace primary_;
+    ScaledFont primaryLookup_;
+    bool searched_ = false;
+    std::unique_ptr<FcFontSet, decltype(&FcFontSetDestroy)> candidates_ {nullptr, FcFontSetDestroy};
+    std::unordered_map<int, ScaledFont> lookupFonts_;
+    std::unordered_map<unsigned long, FontGlyph> glyphs_;
+};
+
+const cairo_user_data_key_t kFallbackFontKey {};
+
+FallbackFont& fallbackFont(cairo_scaled_font_t* font) {
+    return *static_cast<FallbackFont*>(
+        cairo_font_face_get_user_data(cairo_scaled_font_get_font_face(font), &kFallbackFontKey));
+}
+
+cairo_status_t fontExtents(cairo_scaled_font_t* font, cairo_t* cr, cairo_font_extents_t* extents) {
+    cairo_set_font_face(cr, fallbackFont(font).primary());
+    cairo_font_extents(cr, extents);
+    return cairo_status(cr);
+}
+
+cairo_status_t renderGlyph(cairo_scaled_font_t* font, unsigned long codepoint, cairo_t* cr,
+                           cairo_text_extents_t* extents) {
+    const FontGlyph glyph = fallbackFont(font).glyph(codepoint);
+    cairo_set_font_face(cr, glyph.face);
+    const cairo_glyph_t atBaseline {glyph.index, 0, 0};
+    cairo_glyph_extents(cr, &atBaseline, 1, extents);
+    cairo_show_glyphs(cr, &atBaseline, 1);
+    return cairo_status(cr);
+}
+
+cairo_font_face_t* createFallbackFace(const std::string& path, int index, const char* family,
+                                      const char* lang, bool bold) {
+    auto font = std::make_unique<FallbackFont>(path, index, family, lang, bold);
+    CairoFace face {cairo_user_font_face_create(), cairo_font_face_destroy};
+    if (cairo_font_face_set_user_data(face.get(), &kFallbackFontKey, font.get(), [](void* data) {
+            delete static_cast<FallbackFont*>(data);
+        }) != CAIRO_STATUS_SUCCESS) {
+        return cairo_font_face_reference(font->primary());
+    }
+    font.release();
+    // Without a unicode_to_glyph callback, Cairo passes the Unicode code point to renderGlyph.
+    cairo_user_font_face_set_init_func(face.get(), fontExtents);
+    cairo_user_font_face_set_render_glyph_func(face.get(), renderGlyph);
+    return face.release();
+}
 
 }  // namespace
 
-FontSet::FontSet() {
-    FT_Library library = nullptr;
-    if (FT_Init_FreeType(&library) == 0) ftLibrary_ = library;
-}
-
 FontSet::~FontSet() {
     release();
-    // FT_Face は cairo が持っている間は生きている必要があるので、FT_Library は閉じない（終了時に OS が片付ける）
-}
-
-cairo_font_face_t* FontSet::createFace(const std::string& path, bool bold, long index, const char* fallback) {
-    FT_Face face = nullptr;
-    if (ftLibrary_ != nullptr && FT_New_Face(static_cast<FT_Library>(ftLibrary_), path.c_str(), index, &face) == 0) {
-        cairo_font_face_t* cairoFace = cairo_ft_font_face_create_for_ft_face(face, 0);
-        if (cairo_font_face_set_user_data(cairoFace, &kFtFaceKey, face, destroyFtFace) == CAIRO_STATUS_SUCCESS) {
-            return cairoFace;
-        }
-        cairo_font_face_destroy(cairoFace);
-        FT_Done_Face(face);
-    }
-    std::fprintf(stderr, "[描画] フォント %s（%ld 番）を読めないので %s を探して使います\n", path.c_str(), index, fallback);
-    return cairo_toy_font_face_create(fallback, CAIRO_FONT_SLANT_NORMAL,
-                                      bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
 }
 
 void FontSet::release() {
-    // cairo_t が参照を持っていれば、そちらが手放すまでフォントは生きている
-    if (regular_ != nullptr) cairo_font_face_destroy(regular_);
-    if (bold_ != nullptr) cairo_font_face_destroy(bold_);
-    if (mono_ != nullptr) cairo_font_face_destroy(mono_);
-    regular_ = nullptr;
-    bold_ = nullptr;
-    mono_ = nullptr;
+    // Cairo retains the fallback data until the face's last reference is gone.
+    for (cairo_font_face_t** face : {&regular_, &bold_, &regularSc_, &boldSc_, &mono_}) {
+        if (*face) cairo_font_face_destroy(*face);
+        *face = nullptr;
+    }
 }
 
 void FontSet::load(const std::string& regularPath, const std::string& boldPath) {
     if (regular_ != nullptr && regularPath == regularPath_ && boldPath == boldPath_) return;
     release();
-    regular_ = createFace(regularPath, false);
-    bold_ = createFace(boldPath, true);
-    mono_ = createFace(regularPath, false, 5, "Noto Sans Mono CJK JP");
+    regular_ = createFallbackFace(regularPath, 0, "Noto Sans CJK JP", "ja", false);
+    bold_ = createFallbackFace(boldPath, 0, "Noto Sans CJK JP", "ja", true);
+    regularSc_ = createFallbackFace(regularPath, 2, "Noto Sans CJK SC", "zh-cn", false);
+    boldSc_ = createFallbackFace(boldPath, 2, "Noto Sans CJK SC", "zh-cn", true);
+    const char* monoFamily = "Noto Sans Mono CJK JP";
+    mono_ = loadFace(regularPath, 5, monoFamily, fontRequest(monoFamily, "ja", false).get()).release();
     regularPath_ = regularPath;
     boldPath_ = boldPath;
 }

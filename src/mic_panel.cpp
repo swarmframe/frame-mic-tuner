@@ -2584,9 +2584,10 @@ void MicPanel::drawLanguageMenu(const frame_ui::Canvas& ui, Language current) {
         }
         // 言語の名前は閉じたボタンの名前と同じ左端（row.x + 14 = drop.x + 18）。右はチェックの分を空ける
         const char* name = languageEndonym(language);
-        const double size = ui.fit(name, 18, 13, row.w - 14 - 36, true);
-        ui.text(row.x + 14, frame_ui::centerBaseline(row.y, row.h, size), name, size,
-                rgb(selected ? kAccentText : kText), true);
+        const frame_ui::Canvas labelUi {cr, fonts_.regular(language), fonts_.bold(language), ui.pointer};
+        const double size = labelUi.fit(name, 18, 13, row.w - 14 - 36, true);
+        labelUi.text(row.x + 14, frame_ui::centerBaseline(row.y, row.h, size), name, size,
+                     rgb(selected ? kAccentText : kText), true);
         if (selected) frame_ui::drawCheck(cr, row.right() - 16, row.y + row.h / 2, 14, frame_ui::kAccent);
         addButton({PanelAction::LanguagePick, static_cast<int>(language), languageCode(language)}, row);
     }
@@ -2870,7 +2871,9 @@ void MicPanel::render(const Config& config, const PanelModel& model) {
     frame_ui::Pointer shown = pointer_;
     if (listDragging_) shown.inside = false;
     if (modal) pointer_.inside = false;  // look() と frame-ui の部品が後ろでポインターを見ないように
-    const frame_ui::Canvas back {cr_, fonts_.regular(), fonts_.bold(), modal ? frame_ui::Pointer {} : shown};
+    const auto regular = fonts_.regular(config.language);
+    const auto bold = fonts_.bold(config.language);
+    const frame_ui::Canvas back {cr_, regular, bold, modal ? frame_ui::Pointer {} : shown};
     frame_ui::drawPanelBackground(back, kWidth, kHeight);
     if (view_ == PanelView::Settings) {
         drawSettings(back, t, config, model);
@@ -2890,7 +2893,7 @@ void MicPanel::render(const Config& config, const PanelModel& model) {
         pointer_ = live;
         buttons_.clear();  // 後ろのボタンは押せない
         tracks_.clear();
-        const frame_ui::Canvas top {cr_, fonts_.regular(), fonts_.bold(), shown};
+        const frame_ui::Canvas top {cr_, regular, bold, shown};
         switch (overlay_) {
             case PanelOverlay::OutputPicker: drawOutputPicker(top, t, config, model); break;
             case PanelOverlay::MicPicker: drawMicPicker(top, t, model); break;
@@ -2898,7 +2901,7 @@ void MicPanel::render(const Config& config, const PanelModel& model) {
             case PanelOverlay::AppsConfirm:
                 if (confirmBack_ == PanelOverlay::AppsList) {
                     // 一覧の上に確認を重ねる: 一覧は押せないようにして、もう一段暗くする
-                    const frame_ui::Canvas listUi {cr_, fonts_.regular(), fonts_.bold(), frame_ui::Pointer {}};
+                    const frame_ui::Canvas listUi {cr_, regular, bold, frame_ui::Pointer {}};
                     drawAppsList(listUi, t, config, model);
                     buttons_.clear();
                 }

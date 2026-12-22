@@ -1,6 +1,8 @@
 // 描画の共通部品（色・フォント・文字や角丸の描画・OpenVR 用の画素変換）。
 #pragma once
 
+#include "i18n.h"
+
 #include <cairo.h>
 
 #include <cstdint>
@@ -15,47 +17,37 @@ struct Color {
 // 色の定数は theme.h にまとめてある（コントラスト比の確認と同じ定義を使うため）
 
 /**
- * 本文用と太字用の 2 つのフォント。一度読み込んで使い回す。
+ * 日本語と簡体字中国語の本文・太字フォント。一度読み込んで使い回す。
  */
 class FontSet {
 public:
-    FontSet();
+    FontSet() = default;
     ~FontSet();
     FontSet(const FontSet&) = delete;
     FontSet& operator=(const FontSet&) = delete;
 
     /**
-     * フォントを読み込む（前と同じパスなら何もしない）。読めなければ fontconfig の "Noto Sans CJK JP" を使う。
-     * @param regularPath 本文用フォントのパス（.ttc は 0 番 = 日本語）
+     * TTC から地域ごとのフォントを読み込む。ファイルの読み込みに失敗した場合や字形がない場合は fontconfig で探す。
+     * @param regularPath 本文用フォントのパス
      * @param boldPath 太字用フォントのパス
      */
     void load(const std::string& regularPath, const std::string& boldPath);
 
     /** @return 本文用フォント */
-    cairo_font_face_t* regular() const { return regular_; }
+    cairo_font_face_t* regular(Language lang = Language::Ja) const { return lang == Language::Sc ? regularSc_ : regular_; }
     /** @return 太字用フォント */
-    cairo_font_face_t* bold() const { return bold_; }
+    cairo_font_face_t* bold(Language lang = Language::Ja) const { return lang == Language::Sc ? boldSc_ : bold_; }
     /** @return 等幅フォント（本文用の .ttc の 5 番 = Noto Sans Mono CJK JP。インストーラーのコマンドの表示に使う） */
     cairo_font_face_t* mono() const { return mono_; }
 
 private:
-    void* ftLibrary_ = nullptr;  ///< FT_Library
     cairo_font_face_t* regular_ = nullptr;
     cairo_font_face_t* bold_ = nullptr;
+    cairo_font_face_t* regularSc_ = nullptr;
+    cairo_font_face_t* boldSc_ = nullptr;
     cairo_font_face_t* mono_ = nullptr;
     std::string regularPath_;
     std::string boldPath_;
-
-    /**
-     * フォントファイルから cairo のフォントを作る。
-     * @param path フォントファイル
-     * @param bold 代わりのフォントを太字にするか
-     * @param index .ttc の何番目か（0 = 日本語）
-     * @param fallback 読めないときに fontconfig で探す名前
-     * @return 作ったフォント
-     */
-    cairo_font_face_t* createFace(const std::string& path, bool bold, long index = 0,
-                                  const char* fallback = "Noto Sans CJK JP");
 
     /** 読み込んだフォントを手放す。 */
     void release();

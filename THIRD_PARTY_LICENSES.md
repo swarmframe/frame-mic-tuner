@@ -69,6 +69,7 @@ The build links dynamically against these libraries, which are already installed
 |---|---|---|
 | `libopenvr_api.so` | SteamVR (`/opt/steamvr/bin/linuxarm64/`), installed on the headset as part of SteamVR | Part of SteamVR, used under Valve's terms. The same library in the OpenVR SDK is BSD-3-Clause |
 | cairo | SteamOS package `cairo` 1.18.0 | LGPL-2.1-only OR MPL-1.1 |
+| Fontconfig | SteamOS package `fontconfig` | Fontconfig license (see the package's `COPYING`) |
 | FreeType | SteamOS package `freetype2` 2.13.2 | FreeType License (FTL) OR GPL-2.0-or-later (the package metadata says "GPL"; FreeType is dual-licensed, see its `LICENSE.TXT`) |
 | libpipewire-0.3 | SteamOS package `libpipewire` 1.6.8 | MIT |
 | Vulkan loader (`libvulkan.so.1`) | SteamOS package `vulkan-icd-loader` 1.4.309 | Apache-2.0 |

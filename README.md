@@ -31,7 +31,7 @@ Why this is needed: while an app uses the mic, SteamOS runs it through EQ, echo 
 ## Requirements
 
 - A Steam Frame with Developer Mode on and SSH access (Settings > System > Developer Mode, then set a password under Developer). Choose a strong password: with SSH on, anyone on your network who knows it can log in to the headset.
-- SteamVR on the headset. Building from source (see below) needs cmake, ninja, g++, pkg-config and the cairo, FreeType, PipeWire and Vulkan development files, which already come with SteamOS; a downloaded release doesn't need any of them.
+- SteamVR on the headset. Building from source (see below) needs cmake, ninja, g++, pkg-config and the cairo, FreeType, Fontconfig, PipeWire and Vulkan development files, which already come with SteamOS; a downloaded release doesn't need any of them.
 
 ## Install
 

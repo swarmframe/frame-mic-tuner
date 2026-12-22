@@ -31,7 +31,7 @@ https://github.com/user-attachments/assets/14b5e180-f417-4d90-85f5-6ba1dc573546
 ## 需要准备
 
 - 一台打开了开发者模式并能 SSH 登录的 Steam Frame（设置 > 系统 > 开发者模式，然后在开发者项里设置密码）。请用不易猜到的密码：打开 SSH 后，同一网络里知道密码的人都能登录头显。
-- 头显上的 SteamVR。从源码构建（见下文）需要 cmake、ninja、g++、pkg-config，以及 cairo、FreeType、PipeWire 和 Vulkan 的开发文件，SteamOS 里已经带了。下载的发行版一个都不需要。
+- 头显上的 SteamVR。从源码构建（见下文）需要 cmake、ninja、g++、pkg-config，以及 cairo、FreeType、Fontconfig、PipeWire 和 Vulkan 的开发文件，SteamOS 里已经带了。下载的发行版一个都不需要。
 
 ## 安装
 

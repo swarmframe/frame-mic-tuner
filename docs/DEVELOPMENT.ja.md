@@ -325,7 +325,7 @@ Valve のエコー除去（`libpipewire-module-echo-cancel` の `aec-webrtc`）�
 
 ## ビルド（Frame 上）
 
-必要なもの（SteamOS に入っている）: cmake、ninja、g++、pkg-config、cairo、freetype2、libpipewire-0.3、Vulkan のヘッダとローダー（`vulkan` の pkg-config）、SteamVR（`/opt/steamvr/bin/linuxarm64/libopenvr_api.so`）。
+必要なもの（SteamOS に入っている）: cmake、ninja、g++、pkg-config、cairo、freetype2、fontconfig、libpipewire-0.3、Vulkan のヘッダとローダー（`vulkan` の pkg-config）、SteamVR（`/opt/steamvr/bin/linuxarm64/libopenvr_api.so`）。
 `openvr.h` は `third_party/openvr/` に同梱（OpenVR SDK 2.15.6、BSD-3-Clause。[ライセンス](../third_party/openvr/LICENSE)）。
 
 ヘッドセット上で:

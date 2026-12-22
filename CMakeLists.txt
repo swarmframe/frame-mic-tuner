@@ -14,6 +14,7 @@ find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
+pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
 pkg_check_modules(VULKAN REQUIRED IMPORTED_TARGET vulkan)
 # 声のチェックの録音・再生（pw_stream）
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
@@ -66,6 +67,7 @@ target_compile_definitions(frame-mic-tuner PRIVATE FRAME_MIC_TUNER_VERSION="${PR
 target_link_libraries(frame-mic-tuner PRIVATE
   PkgConfig::CAIRO
   PkgConfig::FREETYPE
+  PkgConfig::FONTCONFIG
   PkgConfig::VULKAN
   PkgConfig::PIPEWIRE
   Threads::Threads
@@ -90,7 +92,7 @@ if(BUILD_TESTING)
   add_test(NAME self-test COMMAND frame-mic-tuner --self-test)
   add_executable(rgba-test tests/rgba_test.cpp src/draw.cpp)
   target_include_directories(rgba-test PRIVATE src)
-  target_link_libraries(rgba-test PRIVATE PkgConfig::CAIRO PkgConfig::FREETYPE)
+  target_link_libraries(rgba-test PRIVATE PkgConfig::CAIRO PkgConfig::FREETYPE PkgConfig::FONTCONFIG)
   target_compile_options(rgba-test PRIVATE -Wall -Wextra)
   if(FRAME_MIC_IPO_SUPPORTED)
     set_property(TARGET rgba-test PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
