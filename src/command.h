@@ -31,6 +31,9 @@ struct CommandResult {
  */
 CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs = 2000);
 
+/** The installed helper records previous system audio preferences before changing them. */
+std::string audioPreferencesHelper();
+
 /**
  * ログ用に、コマンドと結果を 1 行にまとめる（例: "wpctl settings ... -> 終了コード 1: エラー文"）。
  * @param argv 実行したコマンド

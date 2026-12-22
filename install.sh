@@ -4,15 +4,18 @@
 # (this builds it):
 #   ./install.sh                     build if needed, then install or update
 #   ./install.sh --autostart         same, and also start it together with SteamVR from now on
-#   ./install.sh --uninstall         remove the app and the WirePlumber script (reboot afterwards)
-#   ./install.sh --uninstall --purge also delete the app's settings and the saved frame-mic.* values
+#   ./uninstall.py                   stop, remove and verify the app and restore SteamOS audio
+#   ./install.sh --uninstall         same as ./uninstall.py (--purge is accepted for older callers)
 #
-# This script never restarts PipeWire or WirePlumber (doing that while playing leaves SteamVR and
-# Steam Link without sound), and never touches amixer, /etc or root. A new WirePlumber script takes
-# effect after the next reboot.
+# Installation does not restart system audio. A new WirePlumber script takes effect after the next reboot.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
+backup_ready=0
+if [[ ${1:-} == --audio-backup-ready ]]; then
+    backup_ready=1
+    shift
+fi
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 bin="$HOME/.local/bin/frame-mic-tuner"
@@ -59,50 +62,17 @@ if [[ $purge -eq 1 && $uninstall -eq 0 ]]; then
 fi
 
 if [[ $uninstall -eq 1 ]]; then
-    # Stop and disable the service, and quit an instance started from the dashboard (+), if any.
-    systemctl --user disable --now "$unit" 2>/dev/null || true
-    pkill -TERM -x frame-mic-tuner 2>/dev/null || true
-    # The mic filters' own PipeWire process (stopping it only takes these filters out of the mic; with auto gain
-    # off, the WirePlumber script goes back to Valve's echo canceller)
-    systemctl --user disable --now "$denoise_unit" 2>/dev/null || true
-    rm -f "$bin" "$desktop" "$unit_dir/$unit" "$wp_script" "$wp_conf" "$update_script"
-    rm -f "$unit_dir/$denoise_unit" "$denoise_plugin" "$denoise_conf"
-    rmdir "$(dirname "$denoise_plugin")" 2>/dev/null || true
-    rmdir "$(dirname "$update_script")" 2>/dev/null || true
-    for size in 48 128 256; do
-        rm -f "$icons/${size}x${size}/apps/frame-mic-tuner.png"
-    done
-    systemctl --user daemon-reload
-    if command -v update-desktop-database >/dev/null 2>&1; then
-        update-desktop-database "$(dirname "$desktop")" || true
+    if [[ -x "$here/uninstall.py" ]]; then
+        exec "$here/uninstall.py"
     fi
-    if [[ $purge -eq 1 ]]; then
-        rm -rf "$app_config"
-        # Forget the saved switch values. Only these keys; nothing else in WirePlumber changes.
-        wpctl settings --delete frame-mic.echo-cancel >/dev/null 2>&1 || true
-        wpctl settings --delete frame-mic.noise-suppression >/dev/null 2>&1 || true
-        wpctl settings --delete frame-mic.steady-noise >/dev/null 2>&1 || true
-        wpctl settings --delete frame-mic.auto-gain >/dev/null 2>&1 || true
-        echo "Removed Frame Mic Tuner, its settings and the saved frame-mic.* values."
-    else
-        echo "Removed Frame Mic Tuner. Its settings are kept in $app_config (add --purge to delete them)."
-    fi
-    cat <<EOF
-
-The WirePlumber script is removed but still loaded until the next start of WirePlumber.
-Restart the headset when you're not playing: after that, Valve's original microphone behaviour is back
-(echo cancellation, and noise suppression with the Frame's speakers, on while an app uses the mic).
-Don't restart PipeWire or WirePlumber by hand while playing: SteamVR and Steam Link lose their sound
-(restarting SteamVR brings it back).
-EOF
-    exit 0
+    exec "$HOME/.local/bin/frame-mic-tuner-uninstall"
 fi
 
 if [[ "$(uname -m)" != "aarch64" ]]; then
     echo "This is for the Steam Frame (aarch64), but this machine is $(uname -m)." >&2
     exit 1
 fi
-tools="wpctl systemctl"
+tools="wpctl pw-dump python3 systemctl"
 if [[ $from_source -eq 1 ]]; then
     tools="cmake ninja g++ pkg-config $tools"
 fi
@@ -112,6 +82,10 @@ for tool in $tools; do
         exit 1
     fi
 done
+
+if [[ $backup_ready -eq 0 ]]; then
+    exec "$here/uninstall.py" --install "$here/install.sh" -- "$@"
+fi
 
 cd "$here"
 if [[ $from_source -eq 1 ]]; then
@@ -129,6 +103,7 @@ else
 fi
 
 # The app: binary, launcher entry for the dashboard's "+" list, icons, and the systemd unit
+install -Dm755 uninstall.py "$HOME/.local/bin/frame-mic-tuner-uninstall"
 install -Dm755 "$built_bin" "$bin"
 # The shared update script (vendor/frame-updater), so the panel's update card can check and install updates
 install -Dm755 vendor/frame-updater/frame-update.sh "$update_script"
@@ -155,7 +130,9 @@ fi
 # (Valve's files in /etc stay as they are). A file is left alone when it already has the same content;
 # the "SPDX-License-Identifier" first line is ignored in that comparison.
 wp_changed=0
-tmp="$(mktemp)"
+mkdir -p "$app_config"
+tmp="$app_config/install.tmp"
+rm -f -- "$tmp"
 trap 'rm -f "$tmp"' EXIT
 
 # Print a file without its SPDX first line.
@@ -170,7 +147,8 @@ install_if_changed() {
         echo "WirePlumber: $target is already up to date."
         return
     fi
-    install -Dm644 "$source" "$target"
+    install -Dm644 "$source" "$target.frame-mic-tuner.tmp"
+    mv -fT -- "$target.frame-mic-tuner.tmp" "$target"
     echo "WirePlumber: installed $target"
     wp_changed=1
 }

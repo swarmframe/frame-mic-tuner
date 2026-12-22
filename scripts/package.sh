@@ -61,7 +61,7 @@ strip "$root/$name"
 install -m644 "$build_dir/frame-mic-denoise.so" "$root/frame-mic-denoise.so"
 strip "$root/frame-mic-denoise.so"
 install -m644 contrib/denoise/* "$root/contrib/denoise/"
-install -m755 install.sh "$root/"
+install -m755 install.sh uninstall.py "$root/"
 install -m644 LICENSE THIRD_PARTY_LICENSES.md README.md README.sc.md CHANGELOG.md "$root/"
 install -m644 "contrib/$name.service" "contrib/$name.desktop" contrib/config.example.json "$root/contrib/"
 install -m644 contrib/icons/*.png "$root/contrib/icons/"
@@ -69,6 +69,10 @@ install -m644 contrib/wireplumber/* "$root/contrib/wireplumber/"
 install -Dm644 third_party/openvr/LICENSE "$root/third_party/openvr/LICENSE"
 # install.sh が ~/.local/share/frame-mic-tuner/ に入れる更新スクリプト（cpp/*・python/* は不要。パネルにはもう埋め込み済み）
 install -m755 vendor/frame-updater/frame-update.sh "$root/vendor/frame-updater/"
+
+# List the files owned by the extracted package so uninstall can remove just those files.
+(cd "$root" && find . -type f ! -name .frame-mic-tuner-release -print | sed 's|^\./||' |
+    LC_ALL=C sort > .frame-mic-tuner-release)
 
 mkdir -p dist
 out="dist/$name-$version.tar.gz"

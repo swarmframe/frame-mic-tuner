@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -55,6 +56,13 @@ void closePipe(int fds[2]) {
 }
 
 }  // namespace
+
+std::string audioPreferencesHelper() {
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || home[0] != '/') return {};
+    const std::string path = std::string(home) + "/.local/bin/frame-mic-tuner-uninstall";
+    return ::access(path.c_str(), X_OK) == 0 ? path : std::string();
+}
 
 CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs) {
     CommandResult result;

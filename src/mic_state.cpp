@@ -594,8 +594,12 @@ bool writeSetting(const char* key, bool value) {
 }
 
 bool writeMute(bool muted) {
-    const std::vector<std::string> argv = {"wpctl", "set-mute", kDefaultSource, muted ? "1" : "0"};
-    const CommandResult result = runCommand(argv);
+    const std::string helper = audioPreferencesHelper();
+    const char* value = muted ? "1" : "0";
+    const std::vector<std::string> argv = helper.empty()
+        ? std::vector<std::string>{"wpctl", "set-mute", kDefaultSource, value}
+        : std::vector<std::string>{helper, "--set-mute", value};
+    const CommandResult result = runCommand(argv, 16000);
     std::fprintf(stderr, "[マイク] %s\n", describeCommand(argv, result).c_str());
     if (!result.ok()) return false;
     // 書いたあとに読み返して、そうなったことを確かめる

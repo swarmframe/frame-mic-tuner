@@ -1106,6 +1106,9 @@ frame_updater::UpdateStatus fakeUpdateStatus(const Options& options) {
 frame_apps::ManagerConfig makeAppsConfig() {
     frame_apps::ManagerConfig cfg;
     cfg.self = kUpdateAppName;  // "frame-mic-tuner"（一覧に自分は出さない）
+    if (!cfg.fetch.cacheDir.empty()) {
+        cfg.fetch.cacheDir = cfg.fetch.cacheDir.substr(0, cfg.fetch.cacheDir.find_last_of('/')) + "/" + kUpdateAppName;
+    }
     cfg.related = {{"frame-aux-shortcuts", uiText(Language::Ja).appsReasonAux, uiText(Language::En).appsReasonAux}};
     return cfg;
 }
@@ -2218,7 +2221,20 @@ int runOverlay(const Options& options) {
     /**
      * 設定ファイルに保存する（失敗はログだけ）。
      */
+    bool configPathRecorded = options.configPath == defaultConfigPath();
     const auto saveNow = [&]() {
+        if (!configPathRecorded) {
+            const std::string helper = audioPreferencesHelper();
+            if (!helper.empty()) {
+                const std::vector<std::string> argv = {helper, "--record-config", options.configPath};
+                const CommandResult result = runCommand(argv, 3000);
+                if (!result.ok()) {
+                    std::fprintf(stderr, "[設定] %s\n", describeCommand(argv, result).c_str());
+                    return;
+                }
+            }
+            configPathRecorded = true;
+        }
         std::string error;
         if (!saveConfig(options.configPath, config, error)) std::fprintf(stderr, "[設定] 保存に失敗: %s\n", error.c_str());
     };

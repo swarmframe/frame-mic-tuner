@@ -353,8 +353,11 @@ AudioDevices readAudioDevices() {
 
 bool writeDefaultNode(int nodeId, const std::string& nodeName, bool sink) {
     if (nodeId < 0 || nodeName.empty()) return false;
-    const std::vector<std::string> argv = {"wpctl", "set-default", std::to_string(nodeId)};
-    const CommandResult result = runCommand(argv);
+    const std::string helper = audioPreferencesHelper();
+    const std::vector<std::string> argv = helper.empty()
+        ? std::vector<std::string>{"wpctl", "set-default", std::to_string(nodeId)}
+        : std::vector<std::string>{helper, "--set-default", sink ? "sink" : "source", nodeName};
+    const CommandResult result = runCommand(argv, 11000);
     std::fprintf(stderr, "[出口] %s\n", describeCommand(argv, result).c_str());
     if (!result.ok()) return false;
     // WirePlumber が default.audio.* を書き直すまで少しかかることがあるので、最大 1.5 秒読み返す

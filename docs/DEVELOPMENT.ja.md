@@ -51,7 +51,7 @@ alsa_input.platform-sound.HiFi__Mic__source（2ch、デジタルマイク 2 個�
 - 開発者向けの DSP 版（`steamvr dspaec 1`、EQ・ノイズ除去・エコー除去が 1 つになった `dsp_source`）は、予備があるときは入れない（Valve の今の tracker も入れない）。その状態ではノイズ除去のスイッチは効かない（予備が無い SteamOS では前と同じく、ノイズ除去のスイッチで入る）
 - 0.3.3 までの `frame-mic-tracker.lua` は名前の接頭辞（`echo_cancel`）で見分けていたので、20261015 で予備も本体といっしょに入り、自動音量調整が 2 回かかっていた（話し始めの声が大きくなり、割れやすい）。0.3.4 は Valve と同じく出力で本体と予備を選んだが、上の 1 つ目の理由で、Frame のスピーカー以外の出力でエコー除去がオンだと、マイクを使うアプリがいる間その出力の音が出なかった
 - どちらもホームフォルダの中だけ。Valve の `/etc` のファイルには触らない。入れたあとは、ヘッドセットの再起動で有効になる
-- 外すと（`./install.sh --uninstall` のあと再起動）Valve の元の動きに戻る
+- `./uninstall.py` で外すと音声サービスを再起動し、Valve の元の動きに戻る
 - 作るときにはまったこと:
   - ノードの `steamos.mic_filter` は情報側のプロパティなので、`Constraint` に `type = "pw"` が要る。既定の `pw-global` だと 1 つも一致しない
   - Valve の tracker はイベントの source から ObjectManager を借りているが、設定の変更（`Settings.subscribe`）のときはイベントが無いので、自前の ObjectManager を持つ
@@ -411,7 +411,7 @@ Frame の SteamVR ダッシュボードの「プログラムを起動」（＋�
 - 常駐の見分けは `$XDG_RUNTIME_DIR/frame-mic-tuner.lock`（無ければ `/run/user/<uid>/`）のロック（flock）と、そこに書いた PID。常駐が落ちるとロックは OS が外す
 - 常駐を終わらせたいときは、ダッシュボードの「Mic」アイコンにホバーして「閉じる」、またはパネルの「終了」
 
-削除は `./install.sh --uninstall`（設定と保存した `frame-mic.*` の値も消すなら `--purge`）。
+削除は `./uninstall.py`。`./install.sh --uninstall` も同じ処理を呼ぶ。ユーザーユニット、本体、設定、専用キャッシュと `frame-mic.*` の保存値を消し、記録した音声設定を戻す。
 
 ## 自動起動（systemd ユーザーサービス）
 
