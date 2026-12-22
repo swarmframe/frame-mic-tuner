@@ -22,6 +22,7 @@ PANEL = f"{APP}.service"
 FILTER = f"{APP}-denoise.service"
 UPDATE = f"{APP}-update.service"
 WIREPLUMBER = "wireplumber.service"
+UNIT_TARGETS = {PANEL: ("steamvr.service",), FILTER: ("pipewire.service", WIREPLUMBER)}
 TRACKER_GUARD = f"systemd/user/{WIREPLUMBER}.d/90-frame-mic-guard.conf"
 TRACKER_FEATURE = "custom.frame-mic-tracker"
 TRACKER_READY = "frame-mic.tracker-ready"
@@ -53,6 +54,10 @@ def run(*args, check=True, timeout=15):
 
 def systemctl(*args, **kwargs):
     return run("systemctl", "--user", *args, **kwargs)
+
+
+def systemd_environment(text):
+    return dict(item.split("=", 1) for item in shlex.split(text) if "=" in item)
 
 
 def xdg(env, name, fallback):

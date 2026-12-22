@@ -39,6 +39,8 @@ class UninstallTests(unittest.TestCase):
         self.write(self.shared, "shared cache\n")
         self.system_calls = []
         self.pulse_active = False
+        self.filter_active = False
+        self.install_graph = []
         for module, name, fake in (
                 (shared, "systemctl", self.fake_systemctl),
                 (removal, "stop_unit", lambda unit: self.system_calls.append(("stop", unit))),
@@ -70,8 +72,17 @@ class UninstallTests(unittest.TestCase):
 
     def fake_systemctl(self, *args, **kwargs):
         self.system_calls.append(args)
-        status = 3 if args == ("is-active", "--quiet", removal.PIPEWIRE_PULSE) and not self.pulse_active else 0
-        return SimpleNamespace(stdout="", returncode=status)
+        status = 0
+        if args == ("is-active", "--quiet", removal.PIPEWIRE_PULSE) and not self.pulse_active:
+            status = 3
+        if args == ("is-active", "--quiet", shared.FILTER) and not self.filter_active:
+            status = 3
+        if args in (("start", shared.FILTER), ("restart", shared.FILTER), ("stop", shared.FILTER)):
+            self.filter_active = args[0] != "stop"
+        if status and kwargs.get("check", True):
+            raise shared.OperationError(f"{args[-1]} is inactive")
+        stdout = "enabled\n" if args[0] == "is-enabled" and kwargs.get("check", True) else ""
+        return SimpleNamespace(stdout=stdout, stderr="", returncode=status)
 
     def run_uninstall(self):
         removal.uninstall(self.home, self.state_path, self.paths, self.script)
@@ -438,7 +449,7 @@ class UninstallTests(unittest.TestCase):
                 patch.object(installer, "check_requirements"), \
                 patch.object(Path, "home", return_value=self.home), \
                 patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.paths["cache"])}), \
-                patch.object(shared, "graph", return_value=[]):
+                patch.object(shared, "graph", return_value=self.install_graph):
             return installer.main()
 
     def test_panel_update_preserves_disabled_autostart_and_snapshots_flat_install(self):
@@ -482,6 +493,11 @@ class UninstallTests(unittest.TestCase):
         old_bytes = {name: path.read_bytes() for name, path in paths.items()}
         current = self.state_path.parent / "installations/current"
         old_target = current.readlink()
+        unit_dir = self.paths["config"] / "systemd/user"
+        unit = unit_dir / shared.FILTER
+        guard = self.write(self.paths["config"] / shared.TRACKER_GUARD, "old guard\n")
+        old_unit = unit.read_bytes()
+        self.write(new.parent / "contrib/denoise" / shared.FILTER, "new filter unit\n")
         point_to = installer.point_to
 
         def interrupt_commit(path, target):
@@ -489,15 +505,128 @@ class UninstallTests(unittest.TestCase):
                 raise KeyboardInterrupt
             point_to(path, target)
 
-        with patch.object(installer, "point_to", interrupt_commit), self.assertRaises(KeyboardInterrupt):
+        def stage_tracker(*_args):
+            self.write(guard, "new guard\n")
+            return shared.NATIVE_POLICY
+
+        with patch.object(installer, "point_to", interrupt_commit), \
+                patch.object(installer, "stage_tracker", stage_tracker), self.assertRaises(KeyboardInterrupt):
             self.install_package(new)
 
         self.assertEqual(current.readlink(), old_target)
         self.assertEqual({name: path.read_bytes() for name, path in paths.items()}, old_bytes)
+        self.assertEqual(unit.read_bytes(), old_unit)
+        self.assertEqual(guard.read_text(), "old guard\n")
         self.assertEqual(self.install_package(new), 0)
         self.assertEqual(self.binary.read_text(), "new version")
         self.assertEqual((self.denoise.parent / "frame-update.sh").read_text(), "new version")
         self.assertEqual(len(list(current.parent.glob("release-*"))), 2)
+
+    def test_enable_failure_restores_units_and_partially_written_enablement_links(self):
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        units = self.paths["config"] / "systemd/user"
+        panel = units / shared.PANEL
+        old_unit = panel.read_bytes()
+        self.write(new.parent / "contrib" / shared.PANEL, "new panel unit\n")
+        manager_config = self.home / "manager config"
+        manager_units = manager_config / "systemd/user"
+        panel_link = manager_units / "steamvr.service.wants" / shared.PANEL
+        filter_link = manager_units / "pipewire.service.wants" / shared.FILTER
+        old_target = ".././" + shared.FILTER
+        filter_link.parent.mkdir(parents=True)
+        filter_link.symlink_to(old_target)
+
+        def enable_failure(*args, **kwargs):
+            if args == ("show-environment",):
+                return SimpleNamespace(stdout=f"XDG_CONFIG_HOME={shlex.quote(str(manager_config))}\n")
+            if args == ("enable", shared.FILTER):
+                filter_link.unlink()
+                filter_link.symlink_to(units / shared.FILTER)
+            if args == ("enable", shared.PANEL):
+                panel_link.parent.mkdir(parents=True)
+                panel_link.symlink_to(panel)
+                raise shared.OperationError("autostart failed after writing a link")
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", enable_failure), \
+                self.assertRaisesRegex(shared.OperationError, "autostart failed"):
+            self.install_package(new, "--autostart")
+        self.assertEqual(self.binary.read_text(), "old version")
+        self.assertEqual(panel.read_bytes(), old_unit)
+        self.assertEqual(os.readlink(filter_link), old_target)
+        self.assertFalse(shared.present(panel_link))
+
+    def test_filter_failure_rolls_back_and_does_not_report_install_success(self):
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        self.install_graph = [{"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}}]
+        current_store = self.state_path.parent / "installations"
+        old_previous = (current_store / "previous").readlink()
+        for failure in ("enable", "not-enabled", "restart", "no-node"):
+            with self.subTest(failure=failure):
+                self.filter_active = True
+                restarts = []
+
+                def filter_failure(*args, **kwargs):
+                    if args == ("enable", shared.FILTER) and failure == "enable":
+                        raise shared.OperationError("filter enable failed")
+                    if args == ("is-enabled", shared.FILTER) and failure == "not-enabled":
+                        return SimpleNamespace(stdout="static\n")
+                    if args == ("restart", shared.FILTER):
+                        restarts.append(self.binary.read_text())
+                        if restarts[-1] == "new version" and failure == "restart":
+                            raise shared.OperationError("filter restart failed")
+                    return self.fake_systemctl(*args, **kwargs)
+
+                with patch.object(shared, "systemctl", filter_failure), patch.object(shared, "log") as log, \
+                        patch.object(shared, "wait_for_graph", self.check_graph):
+                    with self.assertRaises(shared.OperationError):
+                        self.install_package(new)
+                    self.assertFalse(any(call.args[0].startswith("Installed ") for call in log.call_args_list))
+                self.assertEqual(restarts, [] if failure in ("enable", "not-enabled")
+                                 else ["new version", "old version"])
+                self.assertEqual(self.binary.read_text(), "old version")
+                self.assertEqual((current_store / "previous").readlink(), old_previous)
+                self.assertTrue(self.filter_active)
+                self.assertFalse((current_store / "pending-activation.json").exists())
+
+    def test_next_install_recovers_activation_after_abrupt_exit(self):
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        unit = self.paths["config"] / "systemd/user" / shared.FILTER
+        old_unit = unit.read_bytes()
+        self.write(new.parent / "contrib/denoise" / shared.FILTER, "new filter unit\n")
+        store = self.state_path.parent / "installations"
+
+        def abrupt_exit(*args, **kwargs):
+            if args == ("stop", shared.FILTER) and self.binary.read_text() == "new version":
+                raise SystemExit(99)
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", abrupt_exit), self.assertRaises(SystemExit):
+            self.install_package(new)
+        self.assertTrue((store / "pending-activation.json").is_file())
+
+        state = shared.read_state(self.state_path)
+        state["uninstalling"] = True
+        shared.write_state(self.state_path, state)
+        with patch.object(installer, "restore_activation") as restore, \
+                self.assertRaisesRegex(shared.OperationError, "Uninstall recovery is pending"):
+            self.install_package(new)
+        restore.assert_not_called()
+        state["uninstalling"] = False
+        shared.write_state(self.state_path, state)
+
+        (new.parent / "frame-mic-denoise.so").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.install_package(new)
+        self.assertEqual(self.binary.read_text(), "old version")
+        self.assertEqual(unit.read_bytes(), old_unit)
+        self.assertFalse((store / "pending-activation.json").exists())
 
     def test_interrupted_update_with_new_xdg_paths_keeps_old_installation_usable(self):
         old = self.fake_release(self.home / "old", "old version")

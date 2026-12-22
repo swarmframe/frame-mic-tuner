@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,7 @@ import install_shared as shared
 VALVE_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
 
 
-def prepare_install(path, paths, source, panel_update=False):
-    state = shared.read_state(path)
-    if state is not None and state["uninstalling"]:
-        raise shared.OperationError("Uninstall recovery is pending. Finish uninstalling before installing again.")
+def prepare_install(path, state, paths, source, panel_update=False):
     if state is None:
         dropin = shared.wp_dropin(paths["config"])
         legacy = shared.present(dropin)
@@ -140,12 +138,146 @@ def link_live_paths(store, destinations, known_destinations):
             point_to(path, current / name)
 
 
+def saved_path(path):
+    if path.is_symlink():
+        return {"target": os.readlink(path)}
+    if shared.present(path):
+        mode = path.stat().st_mode
+        if not stat.S_ISREG(mode):
+            raise shared.OperationError(f"Unexpected installation path type: {path}")
+        return {"text": path.read_bytes().decode("utf-8"), "mode": stat.S_IMODE(mode)}
+    return None
+
+
+def restore_activation(journal):
+    if not shared.present(journal):
+        return
+    rollback = shared.read_state(journal)
+    current = journal.parent / "current"
+    if not rollback["filter_may_have_changed"] and saved_path(current) != rollback["paths"][str(current)]:
+        rollback["filter_may_have_changed"] = True
+        shared.write_state(journal, rollback)
+    shared.log("Restoring the installation before the interrupted or failed activation.")
+    for name, before in rollback["paths"].items():
+        path = Path(name)
+        if saved_path(path) == before:
+            continue
+        if before is None:
+            shared.remove(path)
+            shared.sync_dir(path.parent)
+        elif "target" in before:
+            point_to(path, before["target"])
+        else:
+            shared.durable_mkdir(path.parent)
+            shared.atomic_write(path, before["text"], mode=before["mode"])
+    shared.systemctl("daemon-reload")
+    if rollback["filter_may_have_changed"]:
+        if rollback["filter_was_active"]:
+            shared.systemctl("restart", shared.FILTER)
+            shared.systemctl("is-active", "--quiet", shared.FILTER)
+        else:
+            status = shared.systemctl("show", "--property=LoadState,ActiveState", shared.FILTER,
+                                      check=False).stdout.splitlines()
+            if not {"LoadState=not-found", "ActiveState=inactive"}.issubset(status):
+                shared.systemctl("stop", shared.FILTER)
+    journal.unlink()
+    shared.sync_dir(journal.parent)
+    shared.log("Restored the previous installation and service configuration.")
+
+
+def activate_release(home, paths, release, source, autostart, denoise_changed, journal):
+    store = release.parent
+    current = store / "current"
+    previous = store / "previous"
+    unit_dir = paths["config"] / "systemd/user"
+    guard = paths["config"] / shared.TRACKER_GUARD
+    contrib = source / "contrib"
+    denoise = contrib / "denoise"
+    filter_conf = paths["data"] / shared.APP / "frame-mic-denoise.conf"
+    config_path = json.dumps(str(filter_conf), ensure_ascii=False)[1:-1].replace("%", "%%")
+    panel_text = (contrib / shared.PANEL).read_text(encoding="utf-8")
+    filter_text = (denoise / shared.FILTER).read_text(encoding="utf-8").replace("@CONFIG_PATH@", config_path)
+
+    manager_env = shared.systemd_environment(shared.systemctl("show-environment").stdout)
+    manager_units = shared.locations(manager_env, home)["config"] / "systemd/user"
+    enabled_units = (shared.FILTER, shared.PANEL) if autostart else (shared.FILTER,)
+    enable_links = sorted({directory / f"{target}.wants" / unit
+                           for directory in (unit_dir, manager_units) for unit in enabled_units
+                           for target in shared.UNIT_TARGETS[unit]})
+    active = shared.systemctl("is-active", "--quiet", shared.FILTER, check=False)
+    if active.returncode not in (0, 3, 4):
+        detail = active.stderr.strip() or f"exit {active.returncode}"
+        raise shared.OperationError(f"Could not check {shared.FILTER}: {detail}")
+    rollback = {
+        "version": 1,
+        "paths": {str(path): saved_path(path) for path in
+                  (current, previous, guard, unit_dir / shared.PANEL, unit_dir / shared.FILTER, *enable_links)},
+        "filter_was_active": active.returncode == 0,
+        "filter_may_have_changed": False,
+    }
+    shared.write_state(journal, rollback)
+    try:
+        policy = stage_tracker(contrib / "wireplumber", paths)
+        (release / "90-frame-mic.conf").write_text(policy, encoding="utf-8")
+        sync_release(release)
+
+        install_integration(unit_dir / shared.PANEL, panel_text)
+        unit_changed = install_integration(unit_dir / shared.FILTER, filter_text)
+        shared.systemctl("daemon-reload")
+        for unit in enabled_units:
+            shared.systemctl("enable", unit)
+            status = shared.systemctl("is-enabled", unit).stdout.strip()
+            if status != "enabled":
+                raise shared.OperationError(f"{unit} did not become enabled ({status or 'unknown'}).")
+
+        old_release = current.readlink()
+        point_to(previous, old_release)
+        point_to(current, Path(release.name))
+        rollback["filter_may_have_changed"] = True
+        shared.write_state(journal, rollback)
+        try:
+            tracker_active = shared.tracker_ready(shared.graph())
+        except (shared.OperationError, ValueError) as error:
+            shared.log(f"Could not check the running microphone tracker: {error}")
+            tracker_active = False
+        if tracker_active:
+            shared.systemctl("restart" if unit_changed or denoise_changed else "start", shared.FILTER)
+            shared.systemctl("is-active", "--quiet", shared.FILTER)
+            shared.wait_for_graph(
+                lambda objects: any(shared.node_props(obj).get("node.name") == "frame_mic_denoise_capture"
+                                    for obj in objects),
+                f"the {shared.FILTER} PipeWire node", timeout=5)
+        else:
+            shared.systemctl("stop", shared.FILTER)
+            shared.log("Noise removal will start when the custom microphone tracker is ready.")
+        journal.unlink()
+    except (Exception, KeyboardInterrupt) as error:
+        try:
+            restore_activation(journal)
+        except (Exception, KeyboardInterrupt) as recovery_error:
+            raise shared.OperationError(f"Activation failed ({error or 'interrupted'}). "
+                                        f"Recovery is pending: {recovery_error or 'interrupted'}") from error
+        raise
+
+    try:
+        shared.sync_dir(store)
+    except OSError as error:
+        shared.log(f"Could not flush the completed installation to disk: {error}")
+    return old_release, policy
+
+
 def install_release(home, state_path, paths, source, autostart, panel_update):
+    state = shared.read_state(state_path)
+    if state is not None and state["uninstalling"]:
+        raise shared.OperationError("Uninstall recovery is pending. Finish uninstalling before installing again.")
+    store = state_path.parent / "installations"
+    journal = store / "pending-activation.json"
+    restore_activation(journal)
     destinations = shared.release_destinations(home, paths)
     binary = destinations[shared.APP]
     if panel_update and not binary.is_file():
         raise shared.OperationError("Frame Mic Tuner was removed before the update could be installed.")
-    state = prepare_install(state_path, paths, source, panel_update)
+    state = prepare_install(state_path, state, paths, source, panel_update)
 
     build = source / "build"
     if (source / "CMakeLists.txt").is_file():
@@ -155,7 +287,6 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
     else:
         build = source
 
-    store = state_path.parent / "installations"
     shared.durable_mkdir(store)
     release = Path(tempfile.mkdtemp(prefix="release-", dir=store))
     contrib = source / "contrib"
@@ -186,56 +317,38 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
     (release / filter_conf).write_text((denoise / filter_conf).read_text(encoding="utf-8")
                                       .replace("@PLUGIN_PATH@", str(destinations["frame-mic-denoise.so"])),
                                       encoding="utf-8")
-    policy = stage_tracker(tracker, paths)
-    (release / "90-frame-mic.conf").write_text(policy, encoding="utf-8")
-    sync_release(release)
-
-    unit_dir = paths["config"] / "systemd/user"
-    install_integration(unit_dir / shared.PANEL, (contrib / shared.PANEL).read_text(encoding="utf-8"))
-    config_path = json.dumps(str(destinations[filter_conf]), ensure_ascii=False)[1:-1].replace("%", "%%")
-    unit_changed = install_integration(unit_dir / shared.FILTER, (denoise / shared.FILTER).read_text(encoding="utf-8")
-                                       .replace("@CONFIG_PATH@", config_path))
-    shared.systemctl("daemon-reload")
-    shared.systemctl("enable", shared.FILTER, check=False)
-
-    denoise_changed = unit_changed or any(not destinations[name].is_file() or
-                                          destinations[name].read_bytes() != (release / name).read_bytes()
-                                          for name in (filter_conf, "frame-mic-denoise.so"))
+    denoise_changed = any(not destinations[name].is_file() or
+                          destinations[name].read_bytes() != (release / name).read_bytes()
+                          for name in (filter_conf, "frame-mic-denoise.so"))
     known_destinations = [shared.release_destinations(home, {key: Path(value) for key, value in root.items()})
                           for root in state["roots"]]
+    shared.check_tracker_fragment(shared.wp_dropin(paths["config"]))
     link_live_paths(store, destinations, known_destinations)
-    current = store / "current"
-    previous = current.readlink()
-    point_to(store / "previous", previous)
-    point_to(current, Path(release.name))
-    for old in store.glob("release-*"):
-        if old.name not in (previous.name, release.name):
-            shared.remove(old, tree=True)
-
-    # Preserve the live enablement links on updates. Older copies of the updater
-    # may still pass the original install arguments on the first upgrade.
-    if autostart and not panel_update:
-        shared.systemctl("enable", shared.PANEL)
-    autostart_state = shared.systemctl("is-enabled", shared.PANEL, check=False).stdout.strip()
-    (paths["config"] / shared.APP / "install-args").unlink(missing_ok=True)
+    # Older panel updaters may pass the original install arguments.
+    previous, policy = activate_release(home, paths, release, source, autostart and not panel_update,
+                                        denoise_changed, journal)
     try:
-        tracker_active = shared.tracker_ready(shared.graph())
-    except (shared.OperationError, ValueError):
-        tracker_active = False
-    if tracker_active:
-        verb = "restart" if denoise_changed else "start"
-        shared.systemctl(verb, shared.FILTER, check=False)
-    else:
-        shared.systemctl("stop", shared.FILTER, check=False)
+        for old in store.glob("release-*"):
+            if old.name not in (previous.name, release.name):
+                shared.remove(old, tree=True)
+        (paths["config"] / shared.APP / "install-args").unlink(missing_ok=True)
+    except (shared.OperationError, OSError) as error:
+        shared.log(f"Could not clean up old installation files: {error}")
     try:
         shared.refresh_desktop({paths["data"]})
     except shared.OperationError as error:
         shared.log(f"Could not refresh the desktop caches: {error}")
+    try:
+        autostart_state = shared.systemctl("is-enabled", shared.PANEL, check=False).stdout.strip()
+        panel_running = shutil.which("pgrep") and shared.run("pgrep", "-x", shared.APP, check=False).returncode == 0
+    except shared.OperationError as error:
+        shared.log(f"Could not read panel status: {error}")
+        autostart_state, panel_running = "unknown", False
     shared.log(f"Installed {binary} (start with SteamVR: {autostart_state or 'unknown'}).")
     if policy != shared.NATIVE_POLICY:
         shared.log("Restart the headset to apply the guarded microphone configuration.")
     shared.log("Open it from the SteamVR dashboard: + (launch a program) > Frame Mic Tuner, then the Mic icon.")
-    if shutil.which("pgrep") and shared.run("pgrep", "-x", shared.APP, check=False).returncode == 0:
+    if panel_running:
         shared.log("Quit the running panel or restart SteamVR to use the new version.")
 
 

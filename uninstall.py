@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shlex
 import signal
 import stat
 import sys
@@ -24,10 +23,6 @@ PIPEWIRE = "pipewire.service"
 PIPEWIRE_PULSE = "pipewire-pulse.service"
 SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
 STREAM_STATE_FILES = ("stream-properties", "stream-props", "stream-target")
-
-
-def environment(text):
-    return dict(item.split("=", 1) for item in shlex.split(text) if "=" in item)
 
 
 def node_name(value):
@@ -395,9 +390,9 @@ def collected_paths(home, roots):
         files.update({desktop.with_suffix(".desktop.tmp"), guard,
                       tracker.with_name(tracker.name + f".{shared.APP}.tmp"),
                       fragment.with_name(fragment.name + f".{shared.APP}.tmp"),
-                      runtime / f"{shared.APP}.lock",
-                      units / f"steamvr.service.wants/{shared.PANEL}", units / f"pipewire.service.wants/{shared.FILTER}",
-                      units / f"{shared.WIREPLUMBER}.wants/{shared.FILTER}"})
+                      runtime / f"{shared.APP}.lock"})
+        files.update(units / f"{target}.wants" / unit
+                     for unit, targets in shared.UNIT_TARGETS.items() for target in targets)
         for directory in (units, runtime / "systemd/user"):
             for unit in UNITS:
                 files.update(directory.glob(f"*.wants/{unit}"))
@@ -477,7 +472,7 @@ def remove_extra_configs(paths):
 
 
 def uninstall(home, state_path, current, script):
-    manager_env = environment(shared.systemctl("show-environment").stdout)
+    manager_env = shared.systemd_environment(shared.systemctl("show-environment").stdout)
     managed = shared.locations(manager_env, home)
     defaults = shared.locations({}, home)
     installed_script = home / ".local/bin" / f"{shared.APP}-uninstall"
@@ -528,7 +523,8 @@ def uninstall(home, state_path, current, script):
         stop_unit(shared.UPDATE)
         if state is not None and not state["audio_reloaded"]:
             shared.log("Reloading SteamOS audio. Active games or streaming sessions may need to reconnect.")
-            service_env = environment(shared.systemctl("show", "--property=Environment", "--value", shared.WIREPLUMBER).stdout)
+            service_env = shared.systemd_environment(
+                shared.systemctl("show", "--property=Environment", "--value", shared.WIREPLUMBER).stdout)
             mute_root = shared.locations({**manager_env, **service_env}, home)["wp_state"]
             state_roots = {dirs["wp_state"] for dirs in roots} | {mute_root}
             if "pulse_active" not in state:
