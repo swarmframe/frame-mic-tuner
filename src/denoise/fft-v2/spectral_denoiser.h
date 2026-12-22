@@ -22,6 +22,12 @@ private:
     static constexpr int kBassPitchSamples = 1024;
     using Bins = std::array<float, kMaxBins>;
     using Bands = std::array<float, kMaxBands>;
+    using BandFlags = std::array<bool, kMaxBands>;
+
+    struct UnvoicedBand {
+        int hold = 0;
+        int age = 0;
+    };
 
     struct HumLine {
         double feedback = 0;
@@ -44,7 +50,8 @@ private:
     bool hasVoicedPitch(float power) const noexcept;
     bool hasBassPitch(float power) const noexcept;
     bool hasPitchBandEnergy(float power, float cutoff) const noexcept;
-    void adaptNoiseBands(const Bins& tone, float power) noexcept;
+    BandFlags protectUnvoicedBands(const std::array<double, kMaxBins>& prefix) noexcept;
+    void adaptNoiseBands(const Bins& tone, float power, const BandFlags& protectedBands) noexcept;
     float noiseFloorAt(int bin) const noexcept;
     void suppressStationarySubBass(Bins& stationary) noexcept;
     void suppressStationaryHarmonics(Bins& stationary) noexcept;
@@ -66,6 +73,8 @@ private:
     float binHz_;
     float pitchRate_;
     int localStepHops_;
+    int unvoicedHoldHops_;
+    int unvoicedMaxHops_;
     int transientSamples_;
     int pitchDecimation_;
     int pitchMinLag_;
@@ -80,6 +89,7 @@ private:
     float openStep_;
     float closeStep_;
     float broadbandStep_;
+    float gradualNoiseScaleLimit_;
     float onsetStep_;
     float lineStep_;
     float onsetThresholdScale_;
@@ -108,6 +118,7 @@ private:
     Bands bandBaseline_;
     std::array<int, kMaxBands + 1> noiseBandEdges_;
     std::array<int, kMaxBands> localRiseHops_;
+    std::array<UnvoicedBand, kMaxBands> unvoicedBands_;
     std::array<float, kPitchSamples> pitchSignal_;
     std::array<float, kBassPitchSamples> bassPitchSignal_;
     std::array<HumFamily, 2> hum_;
@@ -142,7 +153,8 @@ private:
     int bootstrapHops_ = 0;
     float broadbandRiseHops_ = 0.0f;
     int abruptRiseHops_ = 0;
-    bool abruptBroadbandRise_ = false;
+    int stationaryRiseHops_ = 0;
+    bool fastBroadbandRise_ = false;
     float frameEnergy_ = 0.0f;
     bool levelDropChecked_ = false;
 };

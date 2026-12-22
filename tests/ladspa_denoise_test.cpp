@@ -161,9 +161,10 @@ void checkFft(const char* legacy, const char* v2) {
 
     const auto fan = process(v2, stepped, 513);
     const auto previousFan = process(legacy, stepped, 513);
-    require(level(stepped, fan, 3.7, 4) < -14, "FFT-v2 let a uniform noise step through for too long");
-    require(level(stepped, fan, 4, 5) < -14 && level(stepped, fan, 4, 5) < level(stepped, previousFan, 4, 5) - 8,
-            "FFT-v2 tracked a broadband noise step too slowly");
+    require(level(stepped, fan, 3.7, 4) > -6, "FFT-v2 accepted a broadband edge without corroboration");
+    require(level(stepped, fan, 4.7, 5.4) < -14 &&
+                level(stepped, fan, 4.7, 5.4) < level(stepped, previousFan, 4.7, 5.4) - 8,
+            "FFT-v2 did not settle after a sustained, ambiguous broadband step");
     require(level(stepped, fan, 9.5, 10.5) < -18, "FFT-v2 lost steady-state suppression");
     const auto breathNew = process(v2, breathMix, 513);
     const auto breathOld = process(legacy, breathMix, 513);
@@ -230,6 +231,77 @@ void checkFftSustainedBreath(const char* v2) {
             require(level(loudMix, loudOutput, 4.55, 5.0) < -16,
                     "FFT-v2 reopened steady noise after a loud breath");
         }
+    }
+}
+
+void checkFftSustainedFricative(const char* v2) {
+    constexpr double start = 3.0;
+    constexpr double duration = 1.2;
+    for (unsigned seed : {25u, 119u, 227u}) {
+        auto mix = whiteNoise(6 * kRate, 0.002f, seed);
+        auto source = whiteNoise(mix.size(), 1.0f, 39 * seed + 7);
+        shapeNoise(source, 2500, true);
+        shapeNoise(source, 4500);
+        setRms(source, 0.002f * std::pow(10.0f, 2.0f / 20.0f));
+        Audio fricative(mix.size());
+        for (int i = 0; i < static_cast<int>(duration * kRate); ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            const int sample = static_cast<int>(start * kRate) + i;
+            const double envelope = std::min({1.0, time / 0.030, (duration - time) / 0.030});
+            fricative[sample] = source[sample] * envelope;
+            mix[sample] += fricative[sample];
+        }
+        const auto output = process(v2, mix, 513);
+        require(level(fricative, output, 3.0, 3.2, true) > -3,
+                "FFT-v2 suppressed the onset of a sustained fricative");
+        require(level(fricative, output, 3.55, 3.75, true) > -5,
+                "FFT-v2 learned the middle of a fricative as background");
+        require(level(fricative, output, 3.95, 4.16, true) > -8,
+                "FFT-v2 lost the tail of a sustained fricative");
+        require(level(mix, output, 4.55, 5.0) < -17,
+                "FFT-v2 left the prior noise floor open after a fricative");
+    }
+}
+
+void checkFftMotorStep(const char* v2) {
+    for (unsigned seed : {25u, 119u, 227u}) {
+        auto broadband = whiteNoise(6 * kRate, 0.002f, seed);
+        Audio mix(broadband.size());
+        for (std::size_t i = 0; i < mix.size(); ++i) {
+            const float speed = i < 3 * kRate ? 1.0f : std::sqrt(10.0f);
+            broadband[i] *= speed;
+            const float motor = static_cast<float>(0.006 * std::sin(2 * kPi * 187.5 * i / kRate));
+            mix[i] = broadband[i] + speed * motor;
+        }
+        const auto output = process(v2, mix, 513);
+        require(level(broadband, output, 3.7, 4.0, true) < -14,
+                "FFT-v2 was slow to track a broadband step with a rising motor line");
+        require(level(mix, output, 5.0, 5.8) < -17,
+                "FFT-v2 lost steady-state suppression after a motor step");
+    }
+}
+
+void checkFftSharpBreath(const char* v2) {
+    constexpr double duration = 1.2;
+    for (unsigned seed : {25u, 119u, 227u}) {
+        auto mix = whiteNoise(6 * kRate, 0.002f, seed);
+        const auto source = whiteNoise(mix.size(), 0.002f * std::sqrt(10.0f), 39 * seed + 7);
+        Audio breath(mix.size());
+        // An established motor can be present without changing when the breath starts.
+        for (std::size_t i = 0; i < mix.size(); ++i) {
+            mix[i] += static_cast<float>(0.004 * std::sin(2 * kPi * 187.5 * i / kRate));
+        }
+        for (int i = 0; i < static_cast<int>(duration * kRate); ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            const int sample = 3 * kRate + i;
+            const double envelope = std::min({1.0, time / 0.002, (duration - time) / 0.030});
+            breath[sample] = source[sample] * envelope;
+            mix[sample] += breath[sample];
+        }
+        const auto output = process(v2, mix, 513);
+        require(level(breath, output, 3.55, 3.75, true) > -5 &&
+                level(breath, output, 3.95, 4.16, true) > -8,
+                "FFT-v2 learned a sharp breath while an unchanged motor was running");
     }
 }
 
@@ -506,6 +578,9 @@ int main(int argc, char** argv) {
         checkFft(argv[1], argv[2]);
         checkFftResume(argv[2]);
         checkFftSustainedBreath(argv[2]);
+        checkFftSustainedFricative(argv[2]);
+        checkFftMotorStep(argv[2]);
+        checkFftSharpBreath(argv[2]);
         checkFftUnvoicedStart(argv[2]);
         checkFftNoiseDrop(argv[2]);
         checkFftSubBassVoice(argv[2]);
