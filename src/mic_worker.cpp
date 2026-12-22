@@ -141,10 +141,8 @@ public:
             };
             events.done = [](void* data, uint32_t id, int seq) {
                 auto& monitor = *static_cast<GraphMonitor*>(data);
-                if (id == PW_ID_CORE && monitor.metadata_ && seq == monitor.metadataSync_) {
-                    monitor.defaultsReady_ = true;
-                    monitor.defaultsChanged_ = true;
-                }
+                if (id == PW_ID_CORE && monitor.pendingDefaults_ && seq == monitor.metadataSync_)
+                    monitor.finishDefaultRead();
             };
             return events;
         }();
@@ -163,7 +161,11 @@ public:
                 auto& monitor = *static_cast<GraphMonitor*>(data);
                 if (std::strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
                     const char* name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
-                    if (name && std::strcmp(name, "default") == 0) monitor.watchDefaults(id, version);
+                    if (name && std::strcmp(name, "default") == 0 && monitor.metadataId_ == SPA_ID_INVALID) {
+                        monitor.metadataId_ = id;
+                        monitor.metadataVersion_ = std::min(version, uint32_t{PW_VERSION_METADATA});
+                        monitor.nextDefaultRead_ = Clock::now();
+                    }
                     return;
                 }
                 if (std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
@@ -213,22 +215,32 @@ public:
                 changed_ = true;
             }
         }
+        const auto now = Clock::now();
+        if (now >= defaultReadDeadline_) {
+            // The metadata owner can leave this client waiting during a bind.
+            // Drop that connection so repeated probes cannot pile up on it.
+            disconnect();
+            changed_ = true;
+            retryAt_ = now + std::chrono::seconds(2);
+            return;
+        }
+        if (now >= nextDefaultRead_ && !pendingDefaults_) readDefaults(now);
     }
 
     bool takeSteadyChange() { return std::exchange(changed_, false); }
     bool takeNsChange() { return std::exchange(nsChanged_, false); }
-    bool takeDefaultChange() { return std::exchange(defaultsChanged_, false); }
-    bool defaultsReady() const { return defaultsReady_; }
+    bool takeDefaultUpdate() { return std::exchange(defaultsUpdated_, false); }
+    bool defaultsReady() const { return activeDefaults_ != nullptr; }
     bool defaultNames(std::string& sink, std::string& source) const {
-        if (!defaultsReady_) return false;
-        sink = defaultSink_;
-        source = defaultSource_;
+        if (!activeDefaults_) return false;
+        sink = activeDefaults_->sink;
+        source = activeDefaults_->source;
         return true;
     }
     bool hasNsNode() const { return nsNode_ != SPA_ID_INVALID; }
     int fd() const { return core_ ? pw_loop_get_fd(pw_main_loop_get_loop(loop_)) : -1; }
-    std::chrono::steady_clock::time_point retryAt() const {
-        return core_ ? std::chrono::steady_clock::time_point::max() : retryAt_;
+    std::chrono::steady_clock::time_point nextWake() const {
+        return core_ ? std::min(nextDefaultRead_, defaultReadDeadline_) : retryAt_;
     }
     bool hasNode(NoiseMode mode) const {
         const size_t index = mode == NoiseMode::FftV2 ? 1 : (mode == NoiseMode::XiphRnn ? 2 : 0);
@@ -237,52 +249,105 @@ public:
     bool connected() const { return registry_ != nullptr; }
 
 private:
-    void watchDefaults(uint32_t id, uint32_t version) {
-        if (metadata_) return;
-        metadata_ = static_cast<pw_metadata*>(
-            pw_registry_bind(registry_, id, PW_TYPE_INTERFACE_Metadata, std::min(version, uint32_t{PW_VERSION_METADATA}), 0));
-        if (!metadata_) return;
-        metadataId_ = id;
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kNoDeadline = Clock::time_point::max();
+    static constexpr auto kDefaultReadTimeout = std::chrono::milliseconds(300);
+
+    struct DefaultBinding {
+        GraphMonitor* monitor;
+        pw_metadata* metadata = nullptr;
+        spa_hook listener {};
+        std::string sink {};
+        std::string source {};
+
+        void close() {
+            if (metadata) {
+                spa_hook_remove(&listener);
+                pw_proxy_destroy(reinterpret_cast<pw_proxy*>(metadata));
+                metadata = nullptr;
+            }
+            listener = {};
+            sink.clear();
+            source.clear();
+        }
+    };
+
+    void readDefaults(Clock::time_point now) {
+        nextDefaultRead_ = now + std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(MicWorker::kDefaultPollSec));
+        // A new proxy gets the server's current properties. Keep the live
+        // subscription until the sync confirms the replacement has caught up.
+        pendingDefaults_ = activeDefaults_ == &defaults_[0] ? &defaults_[1] : &defaults_[0];
+        auto& binding = *pendingDefaults_;
+        binding.metadata = static_cast<pw_metadata*>(
+            pw_registry_bind(registry_, metadataId_, PW_TYPE_INTERFACE_Metadata, metadataVersion_, 0));
+        if (!binding.metadata) {
+            failDefaultRead();
+            return;
+        }
         static const pw_metadata_events events = [] {
             pw_metadata_events e {};
             e.version = PW_VERSION_METADATA_EVENTS;
             e.property = [](void* data, uint32_t subject, const char* key, const char*, const char* value) {
                 if (subject != PW_ID_CORE && !(subject == PW_ID_ANY && !key)) return 0;
-                auto& monitor = *static_cast<GraphMonitor*>(data);
+                auto& binding = *static_cast<DefaultBinding*>(data);
                 if (!key) {
-                    monitor.defaultSink_.clear();
-                    monitor.defaultSource_.clear();
+                    if (binding.sink.empty() && binding.source.empty()) return 0;
+                    binding.sink.clear();
+                    binding.source.clear();
                 } else {
                     std::string* name = nullptr;
-                    if (std::strcmp(key, "default.audio.sink") == 0) name = &monitor.defaultSink_;
-                    if (std::strcmp(key, "default.audio.source") == 0) name = &monitor.defaultSource_;
+                    if (std::strcmp(key, "default.audio.sink") == 0) name = &binding.sink;
+                    if (std::strcmp(key, "default.audio.source") == 0) name = &binding.source;
                     if (!name) return 0;
                     auto next = value ? parseDefaultNodeName(value) : std::string();
                     if (*name == next) return 0;
                     *name = std::move(next);
                 }
-                if (monitor.defaultsReady_) monitor.defaultsChanged_ = true;
+                auto& monitor = *binding.monitor;
+                if (monitor.activeDefaults_ == &binding) monitor.defaultsUpdated_ = true;
                 return 0;
             };
             return e;
         }();
-        if (pw_metadata_add_listener(metadata_, &metadataListener_, &events, this) < 0) {
-            clearDefaults();
+        if (pw_metadata_add_listener(binding.metadata, &binding.listener, &events, &binding) < 0) {
+            failDefaultRead();
             return;
         }
         metadataSync_ = pw_core_sync(core_, PW_ID_CORE, 0);
+        if (metadataSync_ < 0) {
+            failDefaultRead();
+            return;
+        }
+        defaultReadDeadline_ = now + kDefaultReadTimeout;
+    }
+
+    void finishDefaultRead() {
+        if (pw_proxy_get_bound_id(reinterpret_cast<pw_proxy*>(pendingDefaults_->metadata)) != metadataId_) {
+            failDefaultRead();
+            return;
+        }
+        if (activeDefaults_) activeDefaults_->close();
+        activeDefaults_ = std::exchange(pendingDefaults_, nullptr);
+        defaultReadDeadline_ = kNoDeadline;
+        // Compare against the worker's published device state even if both
+        // subscriptions agree. A previous graph refresh may have failed.
+        defaultsUpdated_ = true;
+    }
+
+    void failDefaultRead() {
+        if (pendingDefaults_) pendingDefaults_->close();
+        pendingDefaults_ = nullptr;
+        if (activeDefaults_) activeDefaults_->close();
+        activeDefaults_ = nullptr;
+        defaultReadDeadline_ = kNoDeadline;
+        defaultsUpdated_ = true;
     }
 
     void clearDefaults() {
-        if (!metadata_) return;
-        spa_hook_remove(&metadataListener_);
-        pw_proxy_destroy(reinterpret_cast<pw_proxy*>(metadata_));
-        metadata_ = nullptr;
+        if (metadataId_ != SPA_ID_INVALID) failDefaultRead();
         metadataId_ = SPA_ID_INVALID;
-        defaultsReady_ = false;
-        defaultsChanged_ = true;
-        defaultSink_.clear();
-        defaultSource_.clear();
+        nextDefaultRead_ = kNoDeadline;
     }
 
     void disconnect() {
@@ -309,15 +374,16 @@ private:
     pw_registry* registry_ = nullptr;
     spa_hook coreListener_ {};
     spa_hook registryListener_ {};
-    pw_metadata* metadata_ = nullptr;
-    spa_hook metadataListener_ {};
+    std::array<DefaultBinding, 2> defaults_ {{{this}, {this}}};
+    DefaultBinding* activeDefaults_ = nullptr;
+    DefaultBinding* pendingDefaults_ = nullptr;
     uint32_t metadataId_ = SPA_ID_INVALID;
+    uint32_t metadataVersion_ = 0;
     uint32_t nsNode_ = SPA_ID_INVALID;
     int metadataSync_ = -1;
-    std::string defaultSink_;
-    std::string defaultSource_;
-    bool defaultsReady_ = false;
-    bool defaultsChanged_ = false;
+    Clock::time_point nextDefaultRead_ = kNoDeadline;
+    Clock::time_point defaultReadDeadline_ = kNoDeadline;
+    bool defaultsUpdated_ = false;
     bool nsChanged_ = false;
     std::chrono::steady_clock::time_point retryAt_ {};
     static constexpr std::array<NoiseMode, 3> kPlugins = {NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::XiphRnn};
@@ -495,7 +561,7 @@ void MicWorker::run() {
         return Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
     };
     GraphMonitor monitor;
-    bool defaultsChanged = false;
+    bool checkDefaults = false;
     bool steadyNodeChanged = false;
     std::string pendingNoiseOutput;
     NoiseMode pendingNoiseMode = NoiseMode::Off;
@@ -650,14 +716,14 @@ void MicWorker::run() {
         monitor.poll();
         lock.lock();
         if (stop_) break;
-        defaultsChanged |= monitor.takeDefaultChange();
+        checkDefaults |= monitor.takeDefaultUpdate();
         if (monitor.takeNsChange()) {
             appliedNodeId_ = -1;
             hiddenNs_ = {};
             nextApplyTry = Clock::now();
         }
         checkSteadyNode();
-        if (!defaultsChanged && !queue_.empty()) {
+        if (!checkDefaults && !queue_.empty()) {
             // 書き込み → すぐ読み直し
             const auto pending = std::move(queue_.front());
             queue_.pop_front();
@@ -683,7 +749,7 @@ void MicWorker::run() {
                                   noiseModeName(command.mode));
                 lastSkippedWrite_ = completed_ = pending.ticket;
                 store(state_);
-                defaultsChanged = true;
+                checkDefaults = true;
                 continue;
             }
             if (command.kind == MicCommand::Kind::SetNoiseMode || command.kind == MicCommand::Kind::ApplySettings) {
@@ -918,9 +984,9 @@ void MicWorker::run() {
         const bool retrySettings = settingsRetries > 0 && (!state_.echoKnown || !state_.nsKnown) &&
                                    state_.readError != MicError::NotInstalled;
         const bool pollDefaults = !monitor.defaultsReady() || retrySettings;
-        if (defaultsChanged || (pollDefaults && now >= nextDefaultPoll)) {
-            const bool lostMetadata = defaultsChanged && !monitor.defaultsReady();
-            defaultsChanged = false;
+        if (checkDefaults || (pollDefaults && now >= nextDefaultPoll)) {
+            const bool lostMetadata = checkDefaults && !monitor.defaultsReady();
+            checkDefaults = false;
             nextDefaultPoll = after(kDefaultPollSec);
             lock.unlock();
             std::string sink;
@@ -1009,7 +1075,7 @@ void MicWorker::run() {
                 }
                 store(fresh);
             } else {
-                defaultsChanged = true;
+                checkDefaults = true;
             }
             continue;
         }
@@ -1033,7 +1099,7 @@ void MicWorker::run() {
             nextApplyTry = after(kApplyRetrySec);
             continue;
         }
-        Clock::time_point wakeAt = monitor.retryAt();
+        Clock::time_point wakeAt = monitor.nextWake();
         if (pollDefaults) wakeAt = std::min(wakeAt, nextDefaultPoll);
         if (active_) wakeAt = std::min(wakeAt, nextRefresh);
         if (applyPending) wakeAt = std::min(wakeAt, nextApplyTry);
@@ -1043,8 +1109,7 @@ void MicWorker::run() {
             continue;
         }
 
-        // Wait for PipeWire or a UI request on the existing worker thread.
-        // With healthy metadata and a closed panel, there is no periodic wake.
+        // Wait for PipeWire events, a UI request, or the next snapshot deadline.
         const int timeoutMs = wakeAt == Clock::time_point::max() ? -1 : static_cast<int>(
             std::max<int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(wakeAt - Clock::now()).count()));
         pollfd fds[] = {{wakeFd_, POLLIN, 0}, {monitor.fd(), POLLIN, 0}};

@@ -539,6 +539,63 @@ void checkFftQuietBreathBesideFan(const char* v2) {
     }
 }
 
+void checkFftWhisperOverWhiteNoise(const char* v2) {
+    for (unsigned seed : {74u, 280u, 617u}) {
+        auto noise = whiteNoise(6 * kRate, 0.002f, seed);
+        auto whisper = whiteNoise(noise.size(), 1.0f, seed + 1);
+        shapeNoise(whisper, 1800, true);
+        shapeNoise(whisper, 3600);
+        setRms(whisper, 0.0016f);
+        Audio mix(noise.size());
+        for (int i = 0; i < static_cast<int>(mix.size()); ++i) {
+            const double t = static_cast<double>(i) / kRate - 3;
+            const double envelope = std::clamp(std::min(t / 0.025, (0.45 - t) / 0.04), 0.0, 1.0);
+            whisper[i] *= envelope;
+            mix[i] = noise[i] + whisper[i];
+        }
+        const auto y = process(v2, mix, 137);
+        // Evaluate the source and the noise in the same window. Good pause
+        // suppression alone cannot tell us whether an onset opened every bin.
+        require(level(whisper, y, 3.01, 3.06, true) > -2.3 && level(whisper, y, 3, 3.45, true) > -1.6,
+                "FFT-v2 thinned a soft unvoiced onset");
+        require(level(noise, y, 3, 3.45, true) < -6.6, "FFT-v2 passed unrelated noise under a whisper");
+        require(level(noise, y, 3.50, 3.60) < -16, "FFT-v2 left a noise tail after a whisper");
+    }
+}
+
+void checkFftFanRamp(const char* v2) {
+    for (unsigned seed : {138u, 225u, 712u}) {
+        auto air = whiteNoise(6 * kRate, 1.0f, seed);
+        shapeNoise(air, 100, true);
+        shapeNoise(air, 1400);
+        setRms(air, 0.0026f);
+        auto hiss = whiteNoise(air.size(), 0.00045f, seed + 1);
+        auto breath = whiteNoise(air.size(), 1.0f, seed + 2);
+        shapeNoise(breath, 1300, true);
+        shapeNoise(breath, 4000);
+        setRms(breath, 0.0016f);
+        Audio fan(air.size());
+        Audio mix(air.size());
+        double phase = 0;
+        for (int i = 0; i < static_cast<int>(mix.size()); ++i) {
+            const double t = static_cast<double>(i) / kRate;
+            const double speed = std::clamp((t - 2.5) / 1.6, 0.0, 1.0);
+            phase += 2 * kPi * (148 + 72 * speed) / kRate;
+            for (int h = 1; h <= 5; ++h) {
+                fan[i] += static_cast<float>((0.008 + 0.005 * speed) * std::sin(h * phase) / (h * h));
+            }
+            fan[i] += (0.7 + 1.2 * speed) * (air[i] + hiss[i]);
+            breath[i] *= std::clamp(std::min((t - 3.2) / 0.04, (3.55 - t) / 0.07), 0.0, 1.0);
+            mix[i] = fan[i] + breath[i];
+        }
+        const auto y = process(v2, mix, 513);
+        require(level(fan, y, 2.8, 3.2) < -7, "FFT-v2 lost a learned fan as it accelerated");
+        require(level(breath, y, 3.2, 3.55, true) > -4, "FFT-v2 suppressed breath during fan acceleration");
+        require(level(fan, y, 3.2, 3.55, true) < -9, "FFT-v2 reopened a rising fan under a breath");
+        require(level(fan, y, 3.6, 4.1) < -6, "FFT-v2 lost the fan after a breath");
+    }
+}
+
 void checkFftStationaryPeaks(const char* v2) {
     const auto noise = whiteNoise(6 * kRate, 0.0007f, 307);
     for (double frequency : {0.0, 20.0, 30.0, 40.0, 60.0, 120.0, 937.5}) {
@@ -729,6 +786,8 @@ int main(int argc, char** argv) {
         checkFftImpulseRecovery(argv[2]);
         checkFftDriftingFanWithMouthClick(argv[2]);
         checkFftQuietBreathBesideFan(argv[2]);
+        checkFftWhisperOverWhiteNoise(argv[2]);
+        checkFftFanRamp(argv[2]);
         checkFftStationaryPeaks(argv[2]);
         checkFftHarmonicHum(argv[2]);
         checkFftColoredNoiseStep(argv[2]);

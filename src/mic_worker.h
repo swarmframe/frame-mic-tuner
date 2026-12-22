@@ -77,7 +77,7 @@ struct MicCommand {
 /**
  * マイクの状態を読み書きするワーカースレッド。
  * パネルが見えている間（setActive(true)）だけ 1 秒ごとに読み直し（出口とマイクの一覧は 5 秒ごと）、
- * 見えていない間は PipeWire の既定デバイス通知で起きる。通知接続が使えないときだけ 2 秒ごとに調べる。
+ * 見えていない間は PipeWire の既定デバイス通知で起き、2 秒ごとに同じ接続から現在の値を照合する。
  * 既定が変わったら、一覧と今の設定を読み直す（メインが出口の設定をかけるため）。
  * 書き込みを頼まれたら、書いてすぐ読み直す。
  * ノイズ除去の強さは「かけたい値」を覚えておき、起動したとき（ノードが見つかるまで 5 秒おきに試す）と、
@@ -92,7 +92,7 @@ public:
     static constexpr double kAutostartRefreshSec = 5.0;
     /** パネルが見えている間に、出口とマイクの一覧（pw-dump）を読み直す間隔（秒）。 */
     static constexpr double kDevicesRefreshSec = 5.0;
-    /** 既定デバイスの通知が使えないときの確認間隔（秒）。 */
+    /** 既定デバイスの状態を照合する間隔（秒）。 */
     static constexpr double kDefaultPollSec = 2.0;
     /** 起動した直後、ノイズ除去のノードが見つかるまで試し直す間隔（秒）。 */
     static constexpr double kApplyRetrySec = 5.0;
