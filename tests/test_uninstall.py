@@ -343,6 +343,7 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(self.state_path.exists())
 
     def test_failed_final_verification_preserves_installed_uninstall_entry_for_retry(self):
+        self.record_flat_fork_install()
         entry = self.fake_release(self.home / "package", "new version")
         self.assertEqual(self.install_package(entry), 0)
         with patch.object(removal, "verify_units", side_effect=shared.OperationError("verification failed")):
@@ -585,7 +586,50 @@ class UninstallTests(unittest.TestCase):
                 patch.object(shared, "graph", return_value=self.install_graph):
             return installer.main()
 
+    def record_flat_fork_install(self):
+        shared.write_state(self.state_path, shared.make_state(legacy=True))
+
+    def test_upstream_install_blocks_manual_install_and_panel_update(self):
+        self.installed.unlink()
+        entries = (self.fake_release(self.home / "new", "new version"),
+                   self.fake_release(self.cache.parent / "update/2/files", "new version"))
+        old_binary = self.binary.read_bytes()
+        old_policy = self.dropin.read_bytes()
+        for entry in entries:
+            with self.subTest(entry=entry), \
+                    self.assertRaisesRegex(shared.OperationError, "upstream edition.*--uninstall"):
+                self.install_package(entry)
+        self.assertEqual(self.binary.read_bytes(), old_binary)
+        self.assertEqual(self.dropin.read_bytes(), old_policy)
+        self.assertFalse(self.state_path.parent.exists())
+        self.assertEqual(self.system_calls, [])
+
+    def test_upstream_tracker_in_default_xdg_config_blocks_install_after_xdg_changes(self):
+        self.binary.unlink()
+        self.installed.unlink()
+        self.denoise.unlink()
+        entry = self.fake_release(self.home / "new", "new version")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "alternate config")}), \
+                self.assertRaisesRegex(shared.OperationError, "90-frame-mic.conf"):
+            self.install_package(entry)
+        self.assertFalse(self.state_path.parent.exists())
+        self.assertEqual(self.system_calls, [])
+
+    def test_upstream_binary_replacing_fork_binary_blocks_install(self):
+        self.record_flat_fork_install()
+        entry = self.fake_release(self.home / "new", "fork version")
+        self.assertEqual(self.install_package(entry), 0)
+        self.binary.unlink()
+        self.write(self.binary, "upstream version")
+        self.system_calls.clear()
+
+        with self.assertRaisesRegex(shared.OperationError, "upstream edition.*--uninstall"):
+            self.install_package(entry)
+        self.assertEqual(self.binary.read_text(), "upstream version")
+        self.assertEqual(self.system_calls, [])
+
     def test_panel_update_preserves_disabled_autostart_and_snapshots_flat_install(self):
+        self.record_flat_fork_install()
         entry = self.fake_release(self.cache.parent / "update/2/files", "new version")
         old_app = self.binary.read_bytes()
         historical_args = self.write(self.config.parent / "install-args", "--autostart\n")
@@ -604,8 +648,12 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.binary))
 
     def test_fresh_install_backs_up_audio_after_default_metadata_is_ready(self):
-        self.dropin.unlink()
+        for path in (self.binary, self.installed, self.denoise, self.dropin):
+            path.unlink()
         entry = self.fake_release(self.home / "new", "new version")
+        icon = self.write(entry.parent / "assets/app-icon.png", "release icon")
+        self.write(entry.parent / shared.RELEASE_MANIFEST,
+                   f"install.sh\nuninstall.py\n{shared.APP}\nassets/app-icon.png\n")
         defaults = [{"props": {"metadata.name": "default"}}]
 
         def wait_for_defaults(predicate, _description):
@@ -615,9 +663,13 @@ class UninstallTests(unittest.TestCase):
 
         with patch.object(shared, "wait_for_graph", side_effect=wait_for_defaults):
             self.assertEqual(self.install_package(entry), 0)
-        self.assertFalse(shared.read_state(self.state_path)["legacy"])
+        state = shared.read_state(self.state_path)
+        self.assertFalse(state["legacy"])
+        self.assertEqual(state["releases"], [str(entry.parent)])
+        self.assertIn(icon, shared.release_files(entry.parent))
 
     def test_install_failure_before_commit_keeps_every_live_file_on_the_old_version(self):
+        self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")
         new = self.fake_release(self.home / "new", "new version")
         self.assertEqual(self.install_package(old, "--autostart"), 0)
@@ -661,6 +713,7 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(len(list(current.parent.glob("release-*"))), 2)
 
     def test_enable_failure_restores_units_and_partially_written_enablement_links(self):
+        self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")
         new = self.fake_release(self.home / "new", "new version")
         self.assertEqual(self.install_package(old), 0)
@@ -697,6 +750,7 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(shared.present(panel_link))
 
     def test_filter_failure_rolls_back_and_does_not_report_install_success(self):
+        self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")
         new = self.fake_release(self.home / "new", "new version")
         self.assertEqual(self.install_package(old), 0)
@@ -732,6 +786,7 @@ class UninstallTests(unittest.TestCase):
                 self.assertFalse((current_store / "pending-activation.json").exists())
 
     def test_next_install_recovers_activation_after_abrupt_exit(self):
+        self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")
         new = self.fake_release(self.home / "new", "new version")
         self.assertEqual(self.install_package(old), 0)
@@ -767,6 +822,7 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse((store / "pending-activation.json").exists())
 
     def test_interrupted_update_with_new_xdg_paths_keeps_old_installation_usable(self):
+        self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")
         new = self.fake_release(self.home / "new", "new version")
         self.assertEqual(self.install_package(old), 0)
@@ -793,6 +849,7 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue(all(not shared.present(path) for path in new_paths.values()))
 
     def test_installed_uninstall_helper_can_import_from_current_and_previous_release(self):
+        self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")
         new = self.fake_release(self.home / "new", "new version")
         self.assertEqual(self.install_package(old), 0)
@@ -812,6 +869,7 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse((self.installed.parent / shared.SHARED_MODULE).exists())
 
     def test_interrupted_flat_install_migration_preserves_old_bytes(self):
+        self.record_flat_fork_install()
         entry = self.fake_release(self.home / "new", "new version")
         paths = shared.release_destinations(self.home, self.paths)
         for name, path in paths.items():
@@ -835,7 +893,8 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(self.binary.read_text(), "new version")
 
     def test_late_panel_update_cannot_reinstall_a_removed_application(self):
-        self.binary.unlink()
+        for path in (self.binary, self.installed, self.denoise, self.dropin):
+            path.unlink()
         entry = self.fake_release(self.cache.parent / "update/2/files", "new version")
         with self.assertRaisesRegex(shared.OperationError, "removed before the update"):
             self.install_package(entry)

@@ -334,7 +334,8 @@ def release_files(directory):
     for name in names:
         if not name.parts or name.is_absolute() or ".." in name.parts or not (
                 name.as_posix() in root_files or name.parts[0] == "contrib"
-                or name.as_posix() in ("vendor/frame-updater/frame-update.sh", "third_party/openvr/LICENSE", "third_party/rnnoise/COPYING")):
+                or name.as_posix() in ("assets/app-icon.png", "vendor/frame-updater/frame-update.sh",
+                                       "third_party/openvr/LICENSE", "third_party/rnnoise/COPYING")):
             raise OperationError(f"Unexpected release path: {name}")
         if (directory / name).parent.resolve() != (directory / name).parent:
             raise OperationError(f"Unexpected symlink in extracted release: {name}")

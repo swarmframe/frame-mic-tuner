@@ -21,6 +21,44 @@ import install_shared as shared
 VALVE_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
 
 
+def check_install_conflict(home, paths, state_path, state):
+    binary = home / ".local/bin" / shared.APP
+    if state is not None:
+        # Older fork releases installed flat files but still wrote the recovery record.
+        # If an upstream install replaced the live binary of a versioned fork, the
+        # recovery record alone no longer identifies what is installed.
+        published = state_path.parent / "installations/current" / shared.APP
+        if not binary.is_file() or not published.is_file() or points_to(binary, published):
+            return
+        if binary.read_bytes() == published.read_bytes():
+            return
+        conflict = binary
+    else:
+        # Upstream uses the same paths and has no recovery record. Its uninstaller
+        # keeps user settings by default. These paths indicate an installed copy.
+        candidates = [binary]
+        defaults = shared.locations({}, home)
+        for root in (paths, defaults):
+            destinations = shared.release_destinations(home, root)
+            candidates.extend(destinations[name] for name in (
+                f"{shared.APP}.desktop", "frame-update.sh", "frame-mic-denoise.so",
+                shared.FILTER_CONFIG, "frame-mic-tracker.lua"))
+            candidates.extend(root["config"] / "systemd/user" / unit for unit in (shared.PANEL, shared.FILTER))
+            fragment = shared.wp_dropin(root["config"])
+            if fragment.is_file() and shared.own_tracker_fragment(fragment):
+                candidates.append(fragment)
+        conflict = next((path for path in candidates if path.is_file()), None)
+        if conflict is None:
+            return
+    raise shared.OperationError(
+        f"Conflicting Frame Mic Tuner installation found at {conflict}. "
+        "Uninstall the upstream edition first by running './install.sh --uninstall' from the "
+        "upstream release or source checkout (https://github.com/sasaken1102r/frame-mic-tuner). "
+        "Use the original account and XDG directories. "
+        "Restart the headset before installing Dragon Mic"
+    )
+
+
 def prepare_install(path, state, paths, source, panel_update=False):
     if state is None:
         dropin = shared.wp_dropin(paths["config"])
@@ -274,6 +312,8 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
     state = shared.read_state(state_path)
     if state is not None and state["uninstalling"]:
         raise shared.OperationError("Uninstall recovery is pending. Finish uninstalling before installing again.")
+    check_install_conflict(home, paths, state_path, state)
+    check_requirements(source)
     store = state_path.parent / "installations"
     journal = store / "pending-activation.json"
     restore_activation(journal)
@@ -378,7 +418,6 @@ def main():
     args = parser.parse_args()
     home, paths, state_path = shared.user_paths()
     source = Path(__file__).resolve().parent
-    check_requirements(source)
     # Includes the extraction directory used by already-installed updaters.
     update_root = (paths["cache"] / shared.APP / "update").resolve()
     panel_update = source.is_relative_to(update_root)

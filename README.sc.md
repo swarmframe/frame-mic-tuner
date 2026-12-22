@@ -29,6 +29,8 @@
 
 ## 手动安装
 
+如果已安装上游 Frame Mic Tuner，请用原安装账户及 XDG 目录设置，在上游发布包或源码目录运行 `./install.sh --uninstall`。卸载后重启头显，再安装防御龙版 Mic（Dragon Mic）。[上游卸载说明](https://github.com/sasaken1102r/frame-mic-tuner#install-from-a-pc)
+
 ### 从发布包安装
 
 从 [本项目的发布页](https://github.com/swarmframe/frame-mic-tuner/releases) 下载 `frame-mic-tuner-<version>.tar.gz`。在电脑的终端切换到下载目录，设置头显 IP 和版本，再把文件复制到头显：
@@ -61,7 +63,7 @@ cd frame-mic-tuner
 
 安装后重启头显一次，让 WirePlumber 加载配置。安装只写入当前用户的主目录，无需 sudo。
 
-手动更新时，用新发布包再次运行 `./install.sh`；从源码安装的用户可在本仓库的源码目录运行 `git pull --ff-only origin main && ./install.sh`。已有安装首次迁移到此版本时，请手动安装一次并重启头显。之后，面板右上角的 **更新** 会使用本项目的 GitHub Releases。
+手动更新时，用新发布包再次运行 `./install.sh`。从源码安装的用户可在本仓库的源码目录运行 `git pull --ff-only origin main && ./install.sh`。防御龙版 Mic 面板右上角的 **更新** 会使用本项目的 GitHub Releases。
 
 安装内容：
 

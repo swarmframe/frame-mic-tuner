@@ -29,6 +29,8 @@ Why this is needed: while an app uses the mic, SteamOS runs it through EQ, echo 
 
 ## Manual installation
 
+If you have the upstream Frame Mic Tuner installed, run `./install.sh --uninstall` from an upstream release or source checkout. Use the same user and XDG directories as the upstream install, then restart the headset before installing Dragon Mic. [Upstream uninstall instructions](https://github.com/sasaken1102r/frame-mic-tuner#install-from-a-pc)
+
 ### Install a release package
 
 Download `frame-mic-tuner-<version>.tar.gz` from [this project's Releases](https://github.com/swarmframe/frame-mic-tuner/releases). In a terminal on your computer, go to the download directory, set the headset IP and release version, then copy the package to the headset:
@@ -61,7 +63,7 @@ cd frame-mic-tuner
 
 Restart the headset once so WirePlumber loads the configuration. Installation writes to your home directory and requires no sudo.
 
-To update manually, run `./install.sh` from the new release, or run `git pull --ff-only origin main && ./install.sh` in your clone of this repository. To migrate an existing installation to this fork, install it manually once and restart the headset. After that, the panel's **Updates** screen uses this project's GitHub Releases.
+To update manually, run `./install.sh` from the new release, or run `git pull --ff-only origin main && ./install.sh` in your clone of this repository. The Dragon Mic **Updates** screen uses this project's GitHub Releases.
 
 What gets installed:
 
