@@ -192,6 +192,29 @@ void checkFftResume(const char* v2) {
     }
 }
 
+void checkFftSustainedBreath(const char* v2) {
+    constexpr int start = 3 * kRate;
+    constexpr double duration = 1.2;
+    for (unsigned seed : {25u, 119u, 227u}) {
+        auto mix = whiteNoise(6 * kRate, 0.002f, seed);
+        const auto source = whiteNoise(mix.size(), 0.002f * std::sqrt(2.0f), 39 * seed + 7);
+        Audio breath(mix.size());
+        // Give the breath the same spectrum as the established noise bed.
+        for (int i = start; i < start + duration * kRate; ++i) {
+            const double time = static_cast<double>(i - start) / kRate;
+            const double envelope = std::min({1.0, time / 0.015, (duration - time) / 0.030});
+            breath[i] = source[i] * envelope;
+            mix[i] += breath[i];
+        }
+        const auto output = process(v2, mix, 513);
+        require(level(breath, output, 3.24, 3.45, true) > -5 &&
+                level(breath, output, 3.55, 3.75, true) > -5,
+                "FFT-v2 mistook a sustained breath for a broadband noise step");
+        require(level(breath, output, 3.75, 4.15, true) > -16,
+                "FFT-v2 lost the tail of a sustained breath");
+    }
+}
+
 void checkFftUnvoicedStart(const char* v2) {
     const auto noise = whiteNoise(5 * kRate, 0.002f, 225);
     auto source = whiteNoise(noise.size(), 1.0f, 877);
@@ -390,6 +413,7 @@ int main(int argc, char** argv) {
     try {
         checkFft(argv[1], argv[2]);
         checkFftResume(argv[2]);
+        checkFftSustainedBreath(argv[2]);
         checkFftUnvoicedStart(argv[2]);
         checkFftImpulseRecovery(argv[2]);
         checkFftStationaryPeaks(argv[2]);

@@ -125,5 +125,5 @@ private:
     int age_ = 0;
     int silent_ = 0;
     int bootstrapHops_ = 0;
-    int elevatedHops_ = 0;
+    float broadbandRiseHops_ = 0.0f;
 };

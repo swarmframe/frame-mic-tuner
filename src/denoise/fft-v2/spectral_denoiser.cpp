@@ -72,7 +72,7 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     startupHoldHops_ = std::max(1, static_cast<int>(std::round(0.24 / time)));
     startupHops_ = std::max(startupHoldHops_ + 1, static_cast<int>(std::round(0.65 / time)));
     silenceHops_ = std::max(1, static_cast<int>(std::round(3.0 / time)));
-    noiseStepHops_ = std::max(1, static_cast<int>(std::round(0.14 / time)));
+    noiseStepHops_ = std::max(1, static_cast<int>(std::round(0.60 / time)));
     localStepHops_ = std::max(2 * blockHops_, static_cast<int>(std::round(0.38 / time)));
     transientSamples_ = std::clamp(static_cast<int>(sampleRate / 500), 1, frame_ / 8);
     pitchDecimation_ = static_cast<int>((sampleRate + 3999) / 4000);
@@ -163,7 +163,7 @@ void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     block_ = 0;
     blockAge_ = 0;
     bootstrapHops_ = 0;
-    elevatedHops_ = 0;
+    broadbandRiseHops_ = 0.0f;
     localRiseHops_.fill(0);
     pitchHold_ = bassHold_ = 0;
     pitchCheckCountdown_ = 0;
@@ -416,17 +416,20 @@ float SpectralDenoiserV2::updateBandAttacks(const Bands& power, const Bands& wei
     }
     average /= bands_;
 
-    // A persistent, almost uniform increase is evidence of a new broadband
-    // noise level. Short events and changes confined to a few bands get time
-    // to pass through as foreground.
+    // A moderate, even rise can be a sustained breath. Give it the longer
+    // confirmation time. Large increases across every band can accumulate
+    // evidence up to three times faster, even with more variation by band.
     const auto [lowest, highest] = std::minmax_element(lift.begin(), lift.begin() + bands_);
-    const bool uniformRise = age_ >= kSeedHops && *lowest > 1.65f && *highest < 1.50f * *lowest;
-    elevatedHops_ = uniformRise ? elevatedHops_ + 1 : std::max(0, elevatedHops_ - 2);
-    if (elevatedHops_ == noiseStepHops_) {
+    const float strongRise = confidence(*lowest, 3.5f, 5.5f);
+    const bool uniformRise = age_ >= kSeedHops && *lowest > 1.65f &&
+                             *highest < (1.50f + 0.25f * strongRise) * *lowest;
+    broadbandRiseHops_ = uniformRise ? broadbandRiseHops_ + 1.0f + 2.0f * strongRise
+                                    : std::max(0.0f, broadbandRiseHops_ - 2.0f);
+    if (broadbandRiseHops_ >= noiseStepHops_) {
         const float scale = average;
         for (int band = 0; band < bands_; ++band) bandLevel_[band] /= scale;
         attack.fill(0);
-        elevatedHops_ = 0;
+        broadbandRiseHops_ = 0.0f;
         return scale;
     }
 
@@ -440,7 +443,7 @@ float SpectralDenoiserV2::updateBandAttacks(const Bands& power, const Bands& wei
         const float nearby = (lift[lower] + 2.0f * lift[band] + lift[upper]) * 0.25f;
         const float focused = confidence(nearby, 1.14f, 1.50f);
         attack[band] = 0.80f * std::max(wide, focused) * confidence(lift[band], 1.04f, 1.18f);
-        if (elevatedHops_ == 0) bandBaseline_[band] += broadbandStep_ * (level[band] - bandBaseline_[band]);
+        if (broadbandRiseHops_ == 0.0f) bandBaseline_[band] += broadbandStep_ * (level[band] - bandBaseline_[band]);
     }
     return 1.0f;
 }
@@ -472,7 +475,7 @@ void SpectralDenoiserV2::processFrame() noexcept {
     const bool transient = peak > 0.80f * energy && peak > frame_ * 1e-7f;
     if (energy < frame_ * 1e-16f) {
         bootstrapHops_ = 0;
-        elevatedHops_ = 0;
+        broadbandRiseHops_ = 0.0f;
         pitchHold_ = bassHold_ = 0;
         localRiseHops_.fill(0);
         if (silent_ < silenceHops_ && ++silent_ == silenceHops_) resetNoiseEstimator();
