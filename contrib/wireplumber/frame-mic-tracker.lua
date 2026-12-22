@@ -76,7 +76,10 @@ local route_ready = false
 local route_timer = false
 local route_plan = nil
 local route_failures = 0
+local ROUTE_CONFIRM_CHECKS = 4
 local bypass_filters = false
+local bypass_retry_recorders
+local bypass_ready_checks = 0
 local ec_pair = nil
 local ec_fallback = false
 local noise_pair = nil
@@ -85,6 +88,7 @@ local trial_mode, trial_base, trial_generation = 0, 0, 0
 local frame_recorders = {}
 local selected_ec, selected_ns
 local requested_noise, policy_noise, requested_echo
+local echo_enabled
 local missing_ec_node, missing_noise_node
 local diagnosed_plan, diagnosed_noise, diagnosed_echo
 local bypass_checks = 0
@@ -355,6 +359,14 @@ local function watch_recording_route ()
     return false
   end
   local routes, ec_playback_linked, monitored = recording_routes ()
+  if bypass_retry_recorders then
+    for serial in pairs (frame_recorders) do
+      if not bypass_retry_recorders[serial] then
+        bypass_retry_recorders, bypass_ready_checks = nil, 0
+        break
+      end
+    end
+  end
   local ec_ok = not selected_ec or (ec_playback_linked and routes (OWN_EC_SOURCE))
   local ns_ok = not selected_ns or routes (selected_ns)
   route_ready = ec_ok and ns_ok and routes ()
@@ -377,11 +389,25 @@ local function watch_recording_route ()
           missing_noise_node or "none", missing_ec_node or "none"))
       diagnosed_plan, diagnosed_noise, diagnosed_echo = route_plan, requested_noise, requested_echo
     end
+    -- Wait for a usable raw path, then retry once for these recorders and settings.
+    -- Keep a working bypass if re-enabling the filters breaks the path again.
+    if bypass_filters and not bypass_retry_recorders and monitored > 0 then
+      bypass_ready_checks = bypass_ready_checks + 1
+      if bypass_ready_checks == ROUTE_CONFIRM_CHECKS then
+        bypass_filters, bypass_retry_recorders, bypass_ready_checks = false, frame_recorders, 0
+        Log.notice ("frame-mic-diag level=notice event=route.retry reason=bypass_reconnected")
+        apply_all ()
+        return true
+      end
+    else
+      bypass_ready_checks = 0
+    end
     if not tracker_ready then apply_all () end
   elseif bypass_filters then
-    if bypass_checks < 4 then
+    bypass_ready_checks = 0
+    if bypass_checks < ROUTE_CONFIRM_CHECKS then
       bypass_checks = bypass_checks + 1
-      if bypass_checks == 4 then
+      if bypass_checks == ROUTE_CONFIRM_CHECKS then
         Log.warning (("frame-mic-diag level=warning event=route.unverified reason=bypass_did_not_reconnect recorders=%d")
             :format (monitored))
         diagnosed_plan = nil
@@ -389,7 +415,7 @@ local function watch_recording_route ()
     end
   else
     route_failures = route_failures + 1
-    if route_failures == 4 then
+    if route_failures == ROUTE_CONFIRM_CHECKS then
       if not ec_ok or not ns_ok then
         ec_fallback = ec_fallback or not ec_ok
         noise_fallback = noise_fallback or not ns_ok
@@ -420,8 +446,12 @@ apply_all = function ()
   local has_capture_filter = false
   local mode = trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base and trial_mode or noise_mode ()
   local filter = NS_FILTERS[mode]
-  local ec = state.stream_count > 0 and Settings.get_boolean (ECHO_KEY) and Settings.get_boolean (GAIN_KEY) == false
-  requested_noise, requested_echo = mode, ec
+  local echo = Settings.get_boolean (ECHO_KEY)
+  local ec = state.stream_count > 0 and echo and Settings.get_boolean (GAIN_KEY) == false
+  if not recording or mode ~= requested_noise or echo ~= echo_enabled or ec ~= requested_echo then
+    bypass_retry_recorders, bypass_ready_checks = nil, 0
+  end
+  requested_noise, requested_echo, echo_enabled = mode, ec, echo
   local pair = ec
   missing_ec_node, missing_noise_node = nil, nil
   if ec then pair, missing_ec_node = node_generation (OWN_EC_NODES) end
@@ -441,7 +471,7 @@ apply_all = function ()
   selected_ns = not bypass_filters and NS_FILTERS[mode] and NS_FILTERS[mode].source or nil
   local plan = table.concat ({ tostring(selected_ec and ec_pair or false),
     tostring(selected_ns and noise_pair or false), tostring(mode), tostring(bypass_filters),
-    tostring(Settings.get_boolean (ECHO_KEY)) }, "/")
+    tostring(echo) }, "/")
   if plan ~= route_plan or not recording then
     route_plan, route_failures, route_ready = plan, 0, false
   end

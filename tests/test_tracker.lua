@@ -94,15 +94,15 @@ local function add_node (name, class, group, is_filter, target)
     properties = { ["object.id"] = ids[name], ["node.name"] = name, ["media.class"] = class,
       ["node.link-group"] = group, ["target.object"] = target },
     connect = function () end,
-    get_state = function () return "running" end,
+    get_state = function (self) return self.state or "running" end,
   }
   audio:add (ids[name], node)
   if is_filter then filters:add (ids[name], node) end
   if class == "Stream/Input/Audio" then streams:add (ids[name], node) end
 end
-local function link (from, to)
+local function link (from, to, state)
   links:add (to, { ["global-properties"] = { ["link.input.node"] = ids[to], ["link.output.node"] = ids[from] },
-    state = "active" })
+    state = state or "active" })
 end
 local function enabled (name)
   local properties = stores.filters[ids[name]]
@@ -177,10 +177,41 @@ logged ("event=route.unverified", 1)
 link (raw, loopback)
 advance (1000)
 logged ("noise_fallback=none ec_fallback=link_failed bypass=true", 1)
+assert (enabled ("echo_cancel_source") and enabled ("eq_source"), "a stable bypass route should retry the filters")
+
+links:remove (loopback)
+advance (1000)
+assert (not enabled ("echo_cancel_source") and not enabled ("eq_source"), "a failed retry should go back to bypass")
+link (raw, loopback)
+audio.objects[ids.recorder].state = "suspended"
+link (mic, "recorder", "paused")
+advance (250)
+audio.objects[ids.recorder].state = "running"
+link (mic, "recorder")
+advance (2000)
+assert (not enabled ("echo_cancel_source") and not enabled ("eq_source"), "the same recorder relinking must not reset the retry")
+
+add_node ("second-recorder", "Stream/Input/Audio", nil, false, mic)
+link (mic, "second-recorder")
+advance (1000)
+assert (enabled ("echo_cancel_source") and enabled ("eq_source"), "a new recorder should get its own retry")
+
+links:remove (loopback)
+advance (1000)
+link (raw, loopback)
+advance (2000)
+assert (not enabled ("echo_cancel_source"), "the second recorder's retry should also be bounded")
+set ("frame-mic.echo-cancel", false)
+set ("frame-mic.echo-cancel", true)
+advance (1000)
+assert (enabled ("frame_mic_ec_source") and enabled ("eq_source"), "changing the requested filters should allow another retry")
 
 links:remove ("recorder")
 streams:remove (ids.recorder)
 audio:remove (ids.recorder)
+links:remove ("second-recorder")
+streams:remove (ids["second-recorder"])
+audio:remove (ids["second-recorder"])
 add_node ("external-recorder", "Stream/Input/Audio", nil, false, "external-mic")
 local previous_messages = #messages
 advance (2000)

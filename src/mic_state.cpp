@@ -350,6 +350,11 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             continue;
         }
         const auto& links = found->second;
+        // An idle client can keep its links while paused. A running client with
+        // no active links may still be reconnecting.
+        if (!recorder.running && std::none_of(links.begin(), links.end(), [](const Link& link) { return link.active; })) {
+            continue;
+        }
         const bool recordsFrame = std::any_of(links.begin(), links.end(), [](const Link& link) {
             return link.source && frameRouteSource(link.source->name);
         });

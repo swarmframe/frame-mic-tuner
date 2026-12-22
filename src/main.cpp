@@ -1482,8 +1482,16 @@ int runSelfTest() {
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5) + link(6, 2) + link(1, 2) + link(3, 4) + "]") == NoiseRoute::Unfiltered);
         expect("XiphRNN: a paused filter input does not confirm the recording path",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 4) + "]") == NoiseRoute::Unfiltered);
-        expect("XiphRNN: a paused recorder link is reconnecting rather than idle",
-               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 2) + link(3, 4, "paused") + "]") == NoiseRoute::Unfiltered);
+        const std::string runningRecorder = R"json(,{"id":15,"type":"PipeWire:Interface:Node","info":{"state":"running","props":
+            {"node.name":"running-recorder","media.class":"Stream/Input/Audio"}}})json";
+        expect("XiphRNN: a paused link on a running recorder is still reconnecting",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + runningRecorder + link(1, 2) + link(3, 15, "paused") + "]") ==
+                   NoiseRoute::Unfiltered);
+        const std::string pausedRecorder = R"json(,{"id":16,"type":"PipeWire:Interface:Node","info":{"state":"suspended","props":
+            {"node.name":"paused-recorder","media.class":"Stream/Input/Audio"}}})json";
+        expect("XiphRNN: a suspended recorder with a paused mic link leaves the route idle",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + pausedRecorder + link(1, 2) + link(3, 16, "paused") + "]") ==
+                   NoiseRoute::Idle);
         const std::string unlinked = R"json(,{"id":10,"type":"PipeWire:Interface:Node","info":{"state":"suspended","props":
             {"node.name":"reconnecting","media.class":"Stream/Input/Audio","target.object":"alsa_input.platform-sound.HiFi__Mic__source"}}})json";
         expect("XiphRNN: a Frame recorder with no link is still waiting for its input",
@@ -1506,6 +1514,9 @@ int runSelfTest() {
                    NoiseRoute::Active &&
                parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + link(1, 2) + link(3, 4) + "]") ==
                    NoiseRoute::Unfiltered);
+        expect("FFT-v2: a paused recorder does not invalidate another app's filtered recording",
+               parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + pausedRecorder +
+                   link(1, 11) + link(12, 2) + link(3, 4) + link(3, 16, "paused") + "]") == NoiseRoute::Active);
         const std::string builtinRnn = R"json(,
             {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_capture"}}},
             {"id":14,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_source"}}})json";
