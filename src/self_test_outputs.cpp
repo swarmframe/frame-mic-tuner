@@ -183,6 +183,30 @@ void outputSelfTests(const Expect& expect) {
 
     // ---- 出口の設定のかけ方（OutputSync） ----
     {
+        FakeWorker worker;
+        OutputSync sync(worker.request());
+        Config config;
+        config.outputsSaved = true;
+        config.outputs[kBuiltinSpeakerKey] = firstProfile(kBuiltinSpeakerKey, "Built-in Audio");
+        config.outputs[kBuiltinSpeakerKey].setNoiseMode(NoiseMode::XiphRnn);
+        MicState state = stateWith(frame, true, true);
+        state.hasNoiseSelector = true;
+        state.noiseSelection = static_cast<int>(NoiseMode::Valve);
+        sync.update(state, config, "2026-10-10");
+
+        state.xiphRnnPendingOutput = kBuiltinSpeakerKey;
+        state.writesDone = worker.ticket + 1;  // A subsequent mute write succeeded.
+        sync.update(state, config, "2026-10-10");
+        expect("An unrelated successful write cannot replace a pending XiphRNN profile",
+               config.outputs.at(kBuiltinSpeakerKey).noiseMode() == NoiseMode::XiphRnn && !sync.noticeApplied(state));
+
+        state.devices.defaultSinkName = kAb13xKey;
+        state.devices.defaultOutputKey = kAb13xKey;
+        sync.update(state, config, "2026-10-10");
+        expect("Leaving a pending output preserves its saved XiphRNN mode",
+               config.outputs.at(kBuiltinSpeakerKey).noiseMode() == NoiseMode::XiphRnn);
+    }
+    {
         // 前の版から初めて起動: 今の設定（エコー除去オフ・ノイズ除去オン、強さは前の版の 30%/600ms）を今の出口へ移す。何もかけない
         FakeWorker worker;
         OutputSync sync(worker.request());

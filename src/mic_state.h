@@ -108,6 +108,7 @@ enum class MicError {
     WriteEcho,       ///< プリセットのうち、エコー除去の切り替えに失敗（wpctl）
     WriteNs,         ///< プリセットのうち、ノイズ除去の切り替えに失敗（wpctl）
     WriteXiphRnn,    ///< The XiphRNN filter or recording route could not be activated.
+    WriteXiphRnnUnavailable, ///< The XiphRNN filter is not ready for a switch yet.
     WriteSteady,     ///< 一定の雑音を消すの切り替えに失敗（wpctl）
     WriteGain,       ///< 自動音量調整の切り替えに失敗（wpctl）
     WriteSteadyDb,   ///< 一定の雑音を消す強さを変えられない（pw-cli）
@@ -157,6 +158,7 @@ struct MicState {
     bool hasNoiseSelector = false;   ///< The running tracker supports all five modes
     int noiseSelection = 0;
     XiphRnnRoute xiphRnnRoute = XiphRnnRoute::Unknown;
+    std::string xiphRnnPendingOutput;  ///< Saved XiphRNN profile whose noise-mode write is unresolved.
     NoiseMode noiseMode() const {
         return noiseSelection > 0 ? static_cast<NoiseMode>(noiseSelection) : noiseModeOf(ns, steadyKnown && steady);
     }

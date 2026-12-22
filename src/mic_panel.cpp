@@ -877,7 +877,8 @@ std::string errorText(MicError error, const UiText& text) {
         case MicError::WriteNsParams: return text.errWriteNsParams;
         case MicError::WriteEcho: return text.errWriteEcho;
         case MicError::WriteNs: return text.errWriteNs;
-        case MicError::WriteXiphRnn: return text.xiphRouteFailed;
+        case MicError::WriteXiphRnn:
+        case MicError::WriteXiphRnnUnavailable: return text.xiphRouteFailed;
         case MicError::WriteSteady: return text.errWriteSteady;
         case MicError::WriteGain: return text.errWriteGain;
         case MicError::WriteSteadyDb: return text.errWriteSteadyDb;

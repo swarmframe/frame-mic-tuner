@@ -324,9 +324,13 @@ void MicWorker::run() {
     };
     SteadyNodeMonitor steadyMonitor;
     bool steadyNodeChanged = false;
+    std::string pendingXiphOutput;
+    MicError pendingXiphError = MicError::None;
+    Clock::time_point nextXiphTry = Clock::now();
     const auto checkSteadyNode = [&] {
         if (!steadyMonitor.poll()) return;
         steadyNodeChanged = true;
+        if (steadyMonitor.hasNode(NoiseMode::XiphRnn)) nextXiphTry = Clock::now();
         appliedSteady_ = {};
         hiddenSteady_ = {};
     };
@@ -361,6 +365,7 @@ void MicWorker::run() {
         }
         fresh.writesDone = completed_;
         fresh.lastSkippedWrite = lastSkippedWrite_;
+        fresh.xiphRnnPendingOutput = pendingXiphOutput;
         fresh.nsApplied = !hasDesiredNs_ || (fresh.nsParams.nodeKnown && appliedNodeId_ == fresh.nsParams.nodeId);
         fresh.steadyApplied = !hasDesiredSteady_ || sameSteadyNode(fresh.steadyParams, appliedSteady_);
         // 外から変えて設定に取り込む値も、同じ出口を使っている間はかけ直せるように覚える。
@@ -497,6 +502,12 @@ void MicWorker::run() {
                 nextDefaultPoll = Clock::now();
                 continue;
             }
+            if (command.kind == MicCommand::Kind::SetNoiseMode || command.kind == MicCommand::Kind::ApplySettings) {
+                if (command.mode != NoiseMode::XiphRnn || command.outputKey != pendingXiphOutput) {
+                    pendingXiphOutput.clear();
+                    pendingXiphError = MicError::None;
+                }
+            }
             if (isNsParams || isApplyParams) {
                 // 書いた値が、これからの「かけたい値」になる
                 hasDesiredNs_ = true;
@@ -520,6 +531,11 @@ void MicWorker::run() {
                 fresh.devices = before.devices;
                 lock.lock();
                 fresh.writeError = error;
+                if (!pendingXiphOutput.empty()) {
+                    pendingXiphError = error;
+                    if (error == MicError::None) pendingXiphOutput.clear();
+                    nextXiphTry = after(kApplyRetrySec);
+                }
                 if (error == MicError::None) applyDesiredSteadyIfNeeded(fresh, lock);
                 ++completed_;
                 store(fresh);
@@ -576,6 +592,11 @@ void MicWorker::run() {
                 MicState fresh = readMicState(true);
                 fresh.devices = before.devices;
                 lock.lock();
+                if (command.mode == NoiseMode::XiphRnn) {
+                    pendingXiphOutput = noiseError == MicError::None ? "" : command.outputKey;
+                    pendingXiphError = noiseError;
+                    nextXiphTry = after(kApplyRetrySec);
+                }
                 if (fresh.nsParams.nodeKnown && fresh.nsParams.nodeId == appliedNode) appliedNodeId_ = appliedNode;
                 if (wroteParams) noteWrite(fresh.nsParams, appliedNode, command.vad, command.grace);
                 if (sameSteadyNode(fresh.steadyParams, steadyTarget)) {
@@ -760,6 +781,33 @@ void MicWorker::run() {
                                    isSteadyOutput(state_.devices) && !steadyNodeChanged &&
                                    (steadyMonitor.hasNode(mode) || !steadyMonitor.connected());
         const bool applyPending = nsPending || steadyPending;
+        const bool retryXiph = pendingXiphError == MicError::WriteXiphRnnUnavailable && !pendingXiphOutput.empty() &&
+                               pendingXiphOutput == state_.devices.defaultOutputKey;
+        if (retryXiph && now >= nextXiphTry) {
+            const MicState before = state_;
+            MicState fresh = before;
+            lock.unlock();
+            const bool sameOutput = isLiveOutput(pendingXiphOutput, before.devices);
+            if (sameOutput) {
+                if (!before.hasNoiseSelector) fresh = readMicState(false);
+                const MicError error = writeNoiseMode(NoiseMode::XiphRnn, fresh, true);
+                if (error != MicError::WriteXiphRnnUnavailable) fresh = readMicState(false);
+                fresh.devices = before.devices;
+                fresh.autostart = before.autostart;
+                fresh.writeError = before.writeError == MicError::WriteXiphRnnUnavailable ? error : before.writeError;
+                if (fresh.writeError == MicError::None) fresh.writeError = error;
+                pendingXiphError = error;
+            }
+            lock.lock();
+            nextXiphTry = after(kApplyRetrySec);
+            if (sameOutput) {
+                if (pendingXiphError == MicError::None) pendingXiphOutput.clear();
+                store(fresh);
+            } else {
+                nextDefaultPoll = Clock::now();
+            }
+            continue;
+        }
         if (applyPending && now >= nextApplyTry) {
             lock.unlock();
             NsParams params = nsPending ? readNsParams() : NsParams();
@@ -784,6 +832,7 @@ void MicWorker::run() {
         Clock::time_point wakeAt = nextDefaultPoll;
         if (active_) wakeAt = std::min(wakeAt, nextRefresh);
         if (applyPending) wakeAt = std::min(wakeAt, nextApplyTry);
+        if (retryXiph) wakeAt = std::min(wakeAt, nextXiphTry);
         wake_.wait_until(lock, wakeAt);
     }
 }

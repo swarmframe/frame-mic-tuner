@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -251,6 +252,17 @@ struct XiphRnnGraph {
     std::set<std::string> frameRecorders;
 };
 
+std::string captureForSource(const std::string& name) {
+    if (name == kBuiltinLoopbackDevice) return kBuiltinLoopbackStream;
+    if (!endsWith(name, "_source")) return {};
+    const std::string stage = name.substr(0, name.size() - 7);
+    return stageOf(stage).kind == ChainStage::Kind::Other ? "" : stage + "_capture";
+}
+
+bool frameRouteSource(const std::string& name) {
+    return name == kMicSource || !captureForSource(name).empty();
+}
+
 XiphRnnGraph parseXiphRnnGraph(const std::string& dump) {
     XiphRnnGraph graph;
     JsonValue root;
@@ -259,9 +271,19 @@ XiphRnnGraph parseXiphRnnGraph(const std::string& dump) {
 
     struct Node {
         std::string name;
+        std::string group;
+        std::string identity;
+        std::string target;
         bool recorder;
+        bool running;
+        bool available;
+    };
+    struct Link {
+        const Node* source;
+        bool active;
     };
     std::map<std::string, Node> nodes;
+    std::multimap<std::string, std::string> idsByName;
     bool hasCapture = false;
     bool hasSource = false;
     for (const JsonValue& object : root.items) {
@@ -274,12 +296,19 @@ XiphRnnGraph parseXiphRnnGraph(const std::string& dump) {
         if (!name || !name->isString()) continue;
         const JsonValue* mediaClass = props->get("media.class");
         const JsonValue* virtualNode = props->get("node.virtual");
+        const JsonValue* group = props->get("node.link-group");
+        const JsonValue* serial = props->get("object.serial");
+        const JsonValue* target = props->get("target.object");
+        const JsonValue* state = info->get("state");
         const bool recorder = mediaClass && mediaClass->text == "Stream/Input/Audio" &&
                               !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
-        nodes.emplace(id->text, Node{name->text, recorder});
-        if (recorder) graph.recorders.insert(id->text);
-        const JsonValue* state = info->get("state");
-        if (!state || state->text != "error") {
+        const std::string identity = serial ? "serial:" + serial->text : id->text;
+        const bool available = !state || state->text != "error";
+        nodes.emplace(id->text, Node{name->text, group ? group->text : "", identity, target ? target->text : "", recorder,
+                                    state && state->text == "running", available});
+        idsByName.emplace(name->text, id->text);
+        if (recorder) graph.recorders.insert(identity);
+        if (available) {
             hasCapture |= name->text == kXiphRnnCapture;
             hasSource |= name->text == kXiphRnnSource;
         }
@@ -289,12 +318,7 @@ XiphRnnGraph parseXiphRnnGraph(const std::string& dump) {
         return graph;
     }
 
-    bool filterInput = false;
-    bool filteredLoopback = false;
-    bool unfilteredLoopback = false;
-    bool loopbackRecorder = false;
-    bool directFiltered = false;
-    bool directUnfiltered = false;
+    std::map<std::string, std::vector<Link>> inputs;
     for (const JsonValue& object : root.items) {
         const JsonValue* type = object.get("type");
         const JsonValue* info = object.get("info");
@@ -302,36 +326,66 @@ XiphRnnGraph parseXiphRnnGraph(const std::string& dump) {
         const JsonValue* state = info->get("state");
         const JsonValue* input = info->get("input-node-id");
         const JsonValue* output = info->get("output-node-id");
-        if (!state || state->text != "active" || !input || !output) continue;
+        if (!state || !input || !output) continue;
         const auto from = nodes.find(output->text);
-        const auto to = nodes.find(input->text);
-        if (from == nodes.end() || to == nodes.end()) continue;
-
-        const std::string& name = from->second.name;
-        const bool xiph = name == kXiphRnnSource;
-        const bool wrapper = name == kBuiltinLoopbackDevice;
-        if (to->second.name == kXiphRnnCapture) filterInput = true;
-        if (to->second.name == kBuiltinLoopbackStream) {
-            filteredLoopback |= xiph;
-            unfilteredLoopback |= !xiph;
-        }
-        if (!to->second.recorder) continue;
-        loopbackRecorder |= wrapper;
-        directFiltered |= xiph;
-        const bool dry = !wrapper && !xiph && (name == kMicSource || (endsWith(name, "_source") &&
-            stageOf(name.substr(0, name.size() - 7)).kind != ChainStage::Kind::Other));
-        directUnfiltered |= dry;
-        if (wrapper || xiph || dry) graph.frameRecorders.insert(input->text);
+        inputs[input->text].push_back({from == nodes.end() ? nullptr : &from->second, state->text == "active"});
     }
 
-    // SteamOS puts smart filters before the built-in loopback. Also support a
-    // recorder connected directly to a filter source or the raw microphone.
-    if (directUnfiltered || (loopbackRecorder && (!filteredLoopback || unfilteredLoopback))) {
-        graph.route = XiphRnnRoute::Unfiltered;
-    } else if (directFiltered || loopbackRecorder) {
-        graph.route = filterInput ? XiphRnnRoute::Active : XiphRnnRoute::Unfiltered;
-    } else {
-        graph.route = XiphRnnRoute::Idle;
+    // PipeWire links end at stream boundaries. Follow each filter's matching capture stream upstream.
+    const auto fromFrameThroughXiph = [&](const auto& trace, const Node& source, bool throughXiph, int depth) -> bool {
+        if (!source.available) return false;
+        if (source.name == kMicSource) return throughXiph;
+        if (depth == 0) return false;
+        const auto [begin, end] = idsByName.equal_range(captureForSource(source.name));
+        const std::vector<Link>* upstream = nullptr;
+        for (auto it = begin; it != end; ++it) {
+            const Node& capture = nodes.at(it->second);
+            if (!capture.available || capture.group != source.group) continue;
+            if (upstream != nullptr) return false;
+            const auto found = inputs.find(it->second);
+            if (found != inputs.end()) upstream = &found->second;
+        }
+        if (!upstream) return false;
+        throughXiph |= source.name == kXiphRnnSource;
+        bool active = false;
+        for (const Link& link : *upstream) {
+            if (!link.active) continue;
+            if (!link.source || !trace(trace, *link.source, throughXiph, depth - 1)) return false;
+            active = true;
+        }
+        return active;
+    };
+
+    graph.route = XiphRnnRoute::Idle;
+    for (const auto& [id, recorder] : nodes) {
+        if (!recorder.recorder) continue;
+        const auto found = inputs.find(id);
+        if (found == inputs.end()) {
+            // A running stream can briefly have no links while WirePlumber reconnects it.
+            if (frameRouteSource(recorder.target) || (recorder.target.empty() && recorder.running)) {
+                graph.frameRecorders.insert(recorder.identity);
+                graph.route = XiphRnnRoute::Unfiltered;
+            }
+            continue;
+        }
+        const auto& links = found->second;
+        const bool recordsFrame = std::any_of(links.begin(), links.end(), [](const Link& link) {
+            return link.source && frameRouteSource(link.source->name);
+        });
+        if (!recordsFrame) continue;
+        graph.frameRecorders.insert(recorder.identity);
+        bool active = false;
+        bool verified = true;
+        for (const Link& link : links) {
+            if (!link.active) continue;
+            if (!link.source || !fromFrameThroughXiph(fromFrameThroughXiph, *link.source, false, kMaxStages)) {
+                verified = false;
+                break;
+            }
+            active = true;
+        }
+        if (!active || !verified) graph.route = XiphRnnRoute::Unfiltered;
+        else if (graph.route == XiphRnnRoute::Idle) graph.route = XiphRnnRoute::Active;
     }
     return graph;
 }
@@ -474,7 +528,8 @@ bool sameMicState(const MicState& a, const MicState& b) {
                           a.ownEchoKnown == b.ownEchoKnown;
     return a.loaded == b.loaded && a.echoKnown == b.echoKnown && a.echo == b.echo && a.nsKnown == b.nsKnown &&
            a.ns == b.ns && a.hasNoiseSelector == b.hasNoiseSelector && a.noiseSelection == b.noiseSelection &&
-           a.xiphRnnRoute == b.xiphRnnRoute && a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
+           a.xiphRnnRoute == b.xiphRnnRoute && a.xiphRnnPendingOutput == b.xiphRnnPendingOutput &&
+           a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
            a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError &&
            a.lastSkippedWrite == b.lastSkippedWrite;
@@ -748,68 +803,88 @@ CommandResult setNoiseSelection(int selection) {
     return runCommand({"wpctl", "settings", kNoiseModeKey, std::to_string(selection)});
 }
 
-bool readNoiseSelection(int& selection) {
+struct NoiseSelection {
+    int current;
+    std::optional<int> saved;
+};
+
+std::optional<NoiseSelection> readNoiseSelection() {
     const CommandResult result = runCommand({"wpctl", "settings", kNoiseModeKey});
-    return result.ok() && parseNoiseSelection(result.out, selection);
+    int current = 0;
+    if (!result.ok() || !parseNoiseSelection(result.out, current)) return std::nullopt;
+    const size_t pos = result.out.find("Saved: ");
+    if (pos == std::string::npos) return NoiseSelection{current, std::nullopt};
+    const size_t start = pos + 7;
+    if (start >= result.out.size() || result.out[start] < '0' || result.out[start] > '5') return std::nullopt;
+    if (start + 1 < result.out.size() && result.out[start + 1] != ')' && result.out[start + 1] != ']' &&
+        !std::isspace(static_cast<unsigned char>(result.out[start + 1]))) return std::nullopt;
+    return NoiseSelection{current, result.out[start] - '0'};
 }
 
 bool saveNoiseSelection(int selection) {
     // Older wpctl versions save the previous value if set and save are combined.
     const CommandResult save = runCommand({"wpctl", "settings", "--save", kNoiseModeKey});
-    const CommandResult readback = runCommand({"wpctl", "settings", kNoiseModeKey});
-    const size_t saved = readback.out.find("Saved: ");
-    int actual = 0;
-    return save.ok() && readback.ok() && parseNoiseSelection(readback.out, actual) && actual == selection &&
-           saved != std::string::npos && readback.out.substr(saved + 7, 1) == std::to_string(selection);
+    const auto actual = readNoiseSelection();
+    return save.ok() && actual && actual->current == selection && actual->saved == selection;
 }
 
-bool waitForXiphRnnRoute(const XiphRnnGraph& before) {
+MicError waitForXiphRnnRoute(const XiphRnnGraph& before) {
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + milliseconds(750);
+    XiphRnnRoute route;
     do {
         const XiphRnnGraph now = readXiphRnnGraph();
-        if (now.route == XiphRnnRoute::Unavailable) return false;
-        if (now.route == XiphRnnRoute::Active || now.route == XiphRnnRoute::Idle) {
+        route = now.route;
+        if (route == XiphRnnRoute::Unavailable) break;
+        if (route == XiphRnnRoute::Active || route == XiphRnnRoute::Idle) {
             // A recorder can disappear during the switch. A surviving recorder
             // must regain its mic link before we report success.
             if (std::all_of(before.frameRecorders.begin(), before.frameRecorders.end(), [&](const std::string& id) {
                     return now.frameRecorders.count(id) || !now.recorders.count(id);
-                })) return true;
+                })) return MicError::None;
         }
         std::this_thread::sleep_for(milliseconds(40));
     } while (steady_clock::now() < deadline);
-    return false;
+    return route == XiphRnnRoute::Unavailable || route == XiphRnnRoute::Unknown
+        ? MicError::WriteXiphRnnUnavailable : MicError::WriteXiphRnn;
 }
 
 MicError writeXiphRnnMode(bool onlyIfChanged) {
     constexpr int selection = static_cast<int>(NoiseMode::XiphRnn);
     const XiphRnnGraph before = readXiphRnnGraph();
     if (before.route == XiphRnnRoute::Unavailable || before.route == XiphRnnRoute::Unknown) {
-        std::fprintf(stderr, "[Noise filter] Cannot find the XiphRNN filter nodes\n");
-        return MicError::WriteXiphRnn;
+        return MicError::WriteXiphRnnUnavailable;
     }
-    int previous = 0;
-    if (!readNoiseSelection(previous)) return MicError::WriteNs;
-    if (onlyIfChanged && previous == selection && before.route != XiphRnnRoute::Unfiltered) return MicError::None;
+    const auto previous = readNoiseSelection();
+    if (!previous) return MicError::WriteNs;
+    if (onlyIfChanged && previous->current == selection && previous->saved == selection &&
+        before.route != XiphRnnRoute::Unfiltered) return MicError::None;
 
     const CommandResult set = setNoiseSelection(selection);
-    if (set.ok() && waitForXiphRnnRoute(before)) {
-        // Do not save a setting another client changed while the links settled.
-        int actual = 0;
-        if (readNoiseSelection(actual) && actual == selection && saveNoiseSelection(selection)) return MicError::None;
-        return MicError::WriteNs;
+    const MicError routeError = set.ok() ? waitForXiphRnnRoute(before) : MicError::WriteNs;
+    auto actual = readNoiseSelection();
+    if (!actual) actual = readNoiseSelection();
+    if (routeError == MicError::None && actual && actual->current == selection) {
+        if (actual->saved == selection) return MicError::None;
+        // Check both values even if wpctl timed out after sending the save.
+        runCommand({"wpctl", "settings", "--save", kNoiseModeKey});
+        actual = readNoiseSelection();
+        if (!actual) actual = readNoiseSelection();
+        if (actual && actual->current == selection && actual->saved == selection) return MicError::None;
     }
 
-    // Leave the saved value alone and roll back our temporary selection when it is still current.
-    int actual = 0;
-    if (previous != selection && readNoiseSelection(actual) && actual == selection) {
-        setNoiseSelection(previous);
-        if (!readNoiseSelection(actual) || actual != previous) {
-            std::fprintf(stderr, "[Noise filter] Could not restore the previous noise mode\n");
+    // Restore the live value after a failed switch or save, provided it is still ours.
+    if (previous->current != selection && actual && actual->current == selection) {
+        setNoiseSelection(previous->current);
+        actual = readNoiseSelection();
+        if (actual && actual->current == previous->current) {
+            return routeError == MicError::None ? MicError::WriteNs : routeError;
         }
     }
-    std::fprintf(stderr, "[Noise filter] XiphRNN did not connect to the active recording path\n");
-    return MicError::WriteXiphRnn;
+    if (!actual || (actual->current == selection && previous->current != selection)) {
+        std::fprintf(stderr, "[Noise filter] Could not confirm the previous noise mode was restored\n");
+    }
+    return routeError == MicError::None ? MicError::WriteNs : routeError;
 }
 }  // namespace
 
@@ -827,7 +902,8 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip) {
 
     // During an upgrade the old tracker can keep handling its three modes until
     // WirePlumber reloads. Turn the old filter off before enabling another one.
-    if (mode == NoiseMode::FftV2 || mode == NoiseMode::XiphRnn) return MicError::WriteSteady;
+    if (mode == NoiseMode::XiphRnn) return MicError::WriteXiphRnnUnavailable;
+    if (mode == NoiseMode::FftV2) return MicError::WriteSteady;
     const bool ns = mode == NoiseMode::Valve;
     const bool steady = mode == NoiseMode::FftLegacy;
     if (steady && before.steadyMissing) return MicError::WriteSteady;

@@ -1564,6 +1564,10 @@ int runSelfTest() {
                    ",\"input-node-id\":" + std::to_string(to) + ",\"state\":\"" + state + "\"}}";
         };
         const std::string graph = "[" + nodes + filter;
+        const std::string otherSources = R"json(,
+            {"id":7,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"eq_capture","media.class":"Stream/Input/Audio","node.virtual":true,"node.link-group":"eq"}}},
+            {"id":8,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"eq_source","node.link-group":"eq"}}},
+            {"id":9,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_input.usb-mic"}}})json";
         expect("XiphRNN: a saved selection requires both filter nodes",
                parseXiphRnnRoute("[" + nodes + link(1, 2) + link(3, 4) + "]") == XiphRnnRoute::Unavailable);
         expect("XiphRNN: an idle loopback can arm the filter without a recorder",
@@ -1576,6 +1580,20 @@ int runSelfTest() {
                parseXiphRnnRoute(graph + link(1, 5) + link(6, 2) + link(1, 2) + link(3, 4) + "]") == XiphRnnRoute::Unfiltered);
         expect("XiphRNN: a paused filter input does not confirm the recording path",
                parseXiphRnnRoute(graph + link(1, 5, "paused") + link(6, 4) + "]") == XiphRnnRoute::Unfiltered);
+        expect("XiphRNN: a paused recorder link is reconnecting rather than idle",
+               parseXiphRnnRoute(graph + link(1, 2) + link(3, 4, "paused") + "]") == XiphRnnRoute::Unfiltered);
+        const std::string unlinked = R"json(,{"id":10,"type":"PipeWire:Interface:Node","info":{"state":"suspended","props":
+            {"node.name":"reconnecting","media.class":"Stream/Input/Audio","target.object":"alsa_input.platform-sound.HiFi__Mic__source"}}})json";
+        expect("XiphRNN: a Frame recorder with no link is still waiting for its input",
+               parseXiphRnnRoute(graph + unlinked + "]") == XiphRnnRoute::Unfiltered);
+        expect("XiphRNN: confirm the Frame microphone through upstream filters",
+               parseXiphRnnRoute(graph + otherSources + link(1, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
+                   XiphRnnRoute::Active);
+        expect("XiphRNN: a non-Frame source routed through the filter is unverified",
+               parseXiphRnnRoute(graph + otherSources + link(9, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
+                   XiphRnnRoute::Unfiltered);
+        expect("XiphRNN: an unrelated external recording leaves the Frame route idle",
+               parseXiphRnnRoute(graph + otherSources + link(9, 4) + "]") == XiphRnnRoute::Idle);
     }
 
     // pw-dump ns_capture の出力（ノードの id と、判定の厳しさ・余韻）
