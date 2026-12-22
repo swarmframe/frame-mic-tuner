@@ -2423,10 +2423,11 @@ int runOverlay(const Options& options) {
             command.vad = vad;
             command.grace = grace;
             command.finalParams = save;
-            writeViewed(command);
-            sentVad = vad;
-            sentGrace = grace;
-            sentNsNode = nodeId;
+            if (writeViewed(command) != 0) {
+                sentVad = vad;
+                sentGrace = grace;
+                sentNsNode = nodeId;
+            }
             lastNsSendAt = nowSeconds();
         }
         panel.holdNsValues(vad, grace, nowSeconds() + 1.5);
@@ -2452,9 +2453,10 @@ int runOverlay(const Options& options) {
             MicCommand command {MicCommand::Kind::SetSteadyDb};
             command.steadyDb = db;
             command.finalParams = save;
-            writeViewed(command);
-            sentSteadyDb = db;
-            sentSteadyNode = node;
+            if (writeViewed(command) != 0) {
+                sentSteadyDb = db;
+                sentSteadyNode = node;
+            }
             lastSteadySendAt = nowSeconds();
         }
         panel.holdSteadyDb(db, nowSeconds() + 1.5);
@@ -2727,7 +2729,7 @@ int runOverlay(const Options& options) {
             dirty = true;
         }
 
-        // パネルが見えている間だけ、ワーカーが 1 秒ごとに読み直す（見えていない間は既定の出力・入力を 2 秒おきに見るだけ）
+        // Refresh controls while visible. Default-device changes also wake the worker while hidden.
         worker.setActive(visible);
         if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden) && vr.panelVisible()) {
             std::fprintf(stderr, "[声] 確認用: パネルが開いたので録音を始めます\n");

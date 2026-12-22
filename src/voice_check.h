@@ -5,6 +5,7 @@
 
 #include "mic_state.h"
 
+#include <atomic>
 #include <cstdint>
 #include <ctime>
 #include <deque>
@@ -151,30 +152,30 @@ private:
     std::deque<std::shared_ptr<const VoiceClip>> clips_;
     uint64_t nextId_ = 1;
 
-    // ---- 録音（process は PipeWire のスレッドで、ループのロックを持った状態で呼ばれる） ----
-    pw_stream* recordStream_ = nullptr;
-    std::vector<int16_t> recordBuffer_;  ///< 上限ぶんを先に確保しておく（PipeWire のスレッドで確保しない）
-    size_t recordCount_ = 0;
-    size_t recordSkip_ = 0;     ///< つないだ直後に捨てる残り（フィルターが入るまでの切り替わり）
+    // process runs on the data loop. Publish buffers before activating the
+    // stream and retain them until PipeWire has destroyed the stream.
+    std::atomic<pw_stream*> recordStream_ {nullptr};
+    std::vector<int16_t> recordBuffer_;
+    std::atomic<size_t> recordFrames_ {0};  // Includes the warmup frames.
+    size_t lastRecordFrames_ = 0;
     StreamFailure recordFailure_;
     double recordProgressAt_ = 0.0;
     double recordDeadline_ = 0.0;
     bool recordNoiseChecked_ = false;
     std::optional<NoiseMode> recordStartMode_;
     std::unique_ptr<RecordingNoiseRoute> recordRoute_;
-    float levelPeak_ = 0.0f;    ///< 前回の写しから今までのピーク（0〜1）
+    std::atomic<int> levelPeak_ {0};  // Absolute PCM peak since the last UI snapshot.
     VoiceClip pending_;          ///< 録っている 1 件の設定と時刻
 
     // ---- 再生 ----
-    pw_stream* playStream_ = nullptr;
+    std::atomic<pw_stream*> playStream_ {nullptr};
     std::shared_ptr<const VoiceClip> playClip_;
-    size_t playPos_ = 0;
-    bool playFlushed_ = false;
+    std::atomic<size_t> playPos_ {0};
+    size_t lastPlayPos_ = 0;
     bool playDrained_ = false;
     StreamFailure playFailure_;
     double playProgressAt_ = 0.0;
     double playDeadline_ = 0.0;
-    double playFlushedAt_ = 0.0;
 
     /**
      * PipeWire のスレッドを用意する（無ければ作る）。

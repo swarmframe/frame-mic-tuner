@@ -3,7 +3,11 @@
 #include "diagnostics.h"
 
 #include <pipewire/pipewire.h>
+#include <pipewire/extensions/metadata.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -105,11 +109,11 @@ bool isLiveOutput(const std::string& key, const AudioDevices& known) {
 }
 
 // registry の通知は既存のワーカーで処理する。音声ストリームもデータループも作らない。
-class SteadyNodeMonitor {
+class GraphMonitor {
 public:
-    SteadyNodeMonitor() { pw_init(nullptr, nullptr); }
+    GraphMonitor() { pw_init(nullptr, nullptr); }
 
-    ~SteadyNodeMonitor() {
+    ~GraphMonitor() {
         disconnect();
         if (context_ != nullptr) pw_context_destroy(context_);
         if (loop_ != nullptr) pw_main_loop_destroy(loop_);
@@ -122,7 +126,9 @@ public:
         if (loop_ == nullptr) loop_ = pw_main_loop_new(nullptr);
         if (loop_ == nullptr) return;
         if (context_ == nullptr) {
-            context_ = pw_context_new(pw_main_loop_get_loop(loop_), pw_properties_new("context.num-data-loops", "0", nullptr), 0);
+            // This client only observes registry and metadata on its control loop.
+            context_ = pw_context_new(pw_main_loop_get_loop(loop_),
+                                      pw_properties_new("context.num-data-loops", "0", "module.rt", "false", nullptr), 0);
         }
         if (context_ == nullptr) return;
         core_ = pw_context_connect(context_, nullptr, 0);
@@ -131,7 +137,14 @@ public:
             pw_core_events events {};
             events.version = PW_VERSION_CORE_EVENTS;
             events.error = [](void* data, uint32_t id, int, int, const char*) {
-                if (id == PW_ID_CORE) static_cast<SteadyNodeMonitor*>(data)->disconnected_ = true;
+                if (id == PW_ID_CORE) static_cast<GraphMonitor*>(data)->disconnected_ = true;
+            };
+            events.done = [](void* data, uint32_t id, int seq) {
+                auto& monitor = *static_cast<GraphMonitor*>(data);
+                if (id == PW_ID_CORE && monitor.metadata_ && seq == monitor.metadataSync_) {
+                    monitor.defaultsReady_ = true;
+                    monitor.defaultsChanged_ = true;
+                }
             };
             return events;
         }();
@@ -145,11 +158,21 @@ public:
         static const pw_registry_events registryEvents = [] {
             pw_registry_events events {};
             events.version = PW_VERSION_REGISTRY_EVENTS;
-            events.global = [](void* data, uint32_t id, uint32_t, const char* type, uint32_t, const spa_dict* props) {
-                if (props == nullptr || std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
+            events.global = [](void* data, uint32_t id, uint32_t, const char* type, uint32_t version, const spa_dict* props) {
+                if (props == nullptr) return;
+                auto& monitor = *static_cast<GraphMonitor*>(data);
+                if (std::strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
+                    const char* name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+                    if (name && std::strcmp(name, "default") == 0) monitor.watchDefaults(id, version);
+                    return;
+                }
+                if (std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
                 const char* name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
                 if (name == nullptr) return;
-                auto& monitor = *static_cast<SteadyNodeMonitor*>(data);
+                if (std::strcmp(name, kNsNodeName) == 0) {
+                    monitor.nsNode_ = id;
+                    monitor.nsChanged_ = true;
+                }
                 for (size_t i = 0; i < kPlugins.size(); ++i) {
                     if (std::strcmp(name, noisePluginNode(kPlugins[i])) != 0) continue;
                     monitor.nodes_[i] = id;
@@ -158,7 +181,12 @@ public:
                 }
             };
             events.global_remove = [](void* data, uint32_t id) {
-                auto& monitor = *static_cast<SteadyNodeMonitor*>(data);
+                auto& monitor = *static_cast<GraphMonitor*>(data);
+                if (id == monitor.metadataId_) monitor.clearDefaults();
+                if (id == monitor.nsNode_) {
+                    monitor.nsNode_ = SPA_ID_INVALID;
+                    monitor.nsChanged_ = true;
+                }
                 const auto found = std::find(monitor.nodes_.begin(), monitor.nodes_.end(), id);
                 if (found == monitor.nodes_.end()) return;
                 *found = SPA_ID_INVALID;
@@ -169,7 +197,7 @@ public:
         if (pw_registry_add_listener(registry_, &registryListener_, &registryEvents, this) < 0) disconnect();
     }
 
-    bool poll() {
+    void poll() {
         if (core_ != nullptr) {
             pw_loop* loop = pw_main_loop_get_loop(loop_);
             pw_loop_enter(loop);
@@ -185,9 +213,23 @@ public:
                 changed_ = true;
             }
         }
-        return std::exchange(changed_, false);
     }
 
+    bool takeSteadyChange() { return std::exchange(changed_, false); }
+    bool takeNsChange() { return std::exchange(nsChanged_, false); }
+    bool takeDefaultChange() { return std::exchange(defaultsChanged_, false); }
+    bool defaultsReady() const { return defaultsReady_; }
+    bool defaultNames(std::string& sink, std::string& source) const {
+        if (!defaultsReady_) return false;
+        sink = defaultSink_;
+        source = defaultSource_;
+        return true;
+    }
+    bool hasNsNode() const { return nsNode_ != SPA_ID_INVALID; }
+    int fd() const { return core_ ? pw_loop_get_fd(pw_main_loop_get_loop(loop_)) : -1; }
+    std::chrono::steady_clock::time_point retryAt() const {
+        return core_ ? std::chrono::steady_clock::time_point::max() : retryAt_;
+    }
     bool hasNode(NoiseMode mode) const {
         const size_t index = mode == NoiseMode::FftV2 ? 1 : (mode == NoiseMode::XiphRnn ? 2 : 0);
         return nodes_[index] != SPA_ID_INVALID;
@@ -195,7 +237,56 @@ public:
     bool connected() const { return registry_ != nullptr; }
 
 private:
+    void watchDefaults(uint32_t id, uint32_t version) {
+        if (metadata_) return;
+        metadata_ = static_cast<pw_metadata*>(
+            pw_registry_bind(registry_, id, PW_TYPE_INTERFACE_Metadata, std::min(version, uint32_t{PW_VERSION_METADATA}), 0));
+        if (!metadata_) return;
+        metadataId_ = id;
+        static const pw_metadata_events events = [] {
+            pw_metadata_events e {};
+            e.version = PW_VERSION_METADATA_EVENTS;
+            e.property = [](void* data, uint32_t subject, const char* key, const char*, const char* value) {
+                if (subject != PW_ID_CORE && !(subject == PW_ID_ANY && !key)) return 0;
+                auto& monitor = *static_cast<GraphMonitor*>(data);
+                if (!key) {
+                    monitor.defaultSink_.clear();
+                    monitor.defaultSource_.clear();
+                } else {
+                    std::string* name = nullptr;
+                    if (std::strcmp(key, "default.audio.sink") == 0) name = &monitor.defaultSink_;
+                    if (std::strcmp(key, "default.audio.source") == 0) name = &monitor.defaultSource_;
+                    if (!name) return 0;
+                    auto next = value ? parseDefaultNodeName(value) : std::string();
+                    if (*name == next) return 0;
+                    *name = std::move(next);
+                }
+                if (monitor.defaultsReady_) monitor.defaultsChanged_ = true;
+                return 0;
+            };
+            return e;
+        }();
+        if (pw_metadata_add_listener(metadata_, &metadataListener_, &events, this) < 0) {
+            clearDefaults();
+            return;
+        }
+        metadataSync_ = pw_core_sync(core_, PW_ID_CORE, 0);
+    }
+
+    void clearDefaults() {
+        if (!metadata_) return;
+        spa_hook_remove(&metadataListener_);
+        pw_proxy_destroy(reinterpret_cast<pw_proxy*>(metadata_));
+        metadata_ = nullptr;
+        metadataId_ = SPA_ID_INVALID;
+        defaultsReady_ = false;
+        defaultsChanged_ = true;
+        defaultSink_.clear();
+        defaultSource_.clear();
+    }
+
     void disconnect() {
+        clearDefaults();
         if (registry_ != nullptr) {
             spa_hook_remove(&registryListener_);
             pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_));
@@ -207,6 +298,8 @@ private:
             core_ = nullptr;
         }
         nodes_.fill(SPA_ID_INVALID);
+        if (nsNode_ != SPA_ID_INVALID) nsChanged_ = true;
+        nsNode_ = SPA_ID_INVALID;
         disconnected_ = false;
     }
 
@@ -216,6 +309,16 @@ private:
     pw_registry* registry_ = nullptr;
     spa_hook coreListener_ {};
     spa_hook registryListener_ {};
+    pw_metadata* metadata_ = nullptr;
+    spa_hook metadataListener_ {};
+    uint32_t metadataId_ = SPA_ID_INVALID;
+    uint32_t nsNode_ = SPA_ID_INVALID;
+    int metadataSync_ = -1;
+    std::string defaultSink_;
+    std::string defaultSource_;
+    bool defaultsReady_ = false;
+    bool defaultsChanged_ = false;
+    bool nsChanged_ = false;
     std::chrono::steady_clock::time_point retryAt_ {};
     static constexpr std::array<NoiseMode, 3> kPlugins = {NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::XiphRnn};
     std::array<uint32_t, kPlugins.size()> nodes_ = {SPA_ID_INVALID, SPA_ID_INVALID, SPA_ID_INVALID};
@@ -229,11 +332,22 @@ MicWorker::~MicWorker() {
     stop();
 }
 
+void MicWorker::wakeWorker() {
+    // Called with mutex_ held. eventfd keeps a wake pending until poll reads it.
+    if (wakeFd_ >= 0) {
+        const uint64_t increment = 1;
+        while (::write(wakeFd_, &increment, sizeof(increment)) < 0 && errno == EINTR) {}
+    } else {
+        wake_.notify_one();
+    }
+}
+
 void MicWorker::start() {
     if (thread_.joinable()) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = false;
+        wakeFd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     }
     thread_ = std::thread([this] { run(); });
 }
@@ -242,47 +356,80 @@ void MicWorker::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
+        wakeWorker();
     }
-    wake_.notify_all();
     if (thread_.joinable()) thread_.join();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (wakeFd_ >= 0) {
+        ::close(wakeFd_);
+        wakeFd_ = -1;
+    }
 }
 
 void MicWorker::setActive(bool active) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (active == active_) return;
-        active_ = active;
-        if (active) refreshNow_ = true;
-    }
-    wake_.notify_all();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (active == active_) return;
+    active_ = active;
+    if (active) refreshNow_ = true;
+    wakeWorker();
 }
 
 void MicWorker::refreshDevicesNow() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        devicesNow_ = true;
-    }
-    wake_.notify_all();
+    std::lock_guard<std::mutex> lock(mutex_);
+    devicesNow_ = true;
+    wakeWorker();
 }
 
 uint64_t MicWorker::request(MicCommand command) {
-    uint64_t ticket = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const bool slider = command.kind == MicCommand::Kind::SetNsParams || command.kind == MicCommand::Kind::SetSteadyDb;
-        if (slider && !queue_.empty()) {
-            MicCommand& pending = queue_.back();
-            if (pending.kind == command.kind && pending.outputKey == command.outputKey &&
-                (!pending.finalParams || command.finalParams)) {
-                // 同じ受付番号を使い、実際の書き込みが終わるまで完了扱いにしない。
-                pending = std::move(command);
-                return requested_;
-            }
+    constexpr size_t capacity = 32;
+    constexpr size_t previewLimit = capacity / 2;
+    const auto isSlider = [](const MicCommand& c) {
+        return c.kind == MicCommand::Kind::SetNsParams || c.kind == MicCommand::Kind::SetSteadyDb;
+    };
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool slider = isSlider(command);
+    const bool final = slider && command.finalParams;
+    if (slider && !queue_.empty()) {
+        auto& pending = queue_.back();
+        if (pending.command.kind == command.kind && pending.command.outputKey == command.outputKey &&
+            (!pending.command.finalParams || final)) {
+            pending.command = std::move(command);
+            return pending.ticket;
         }
-        queue_.push_back(std::move(command));
-        ticket = ++requested_;
     }
-    wake_.notify_all();
+    if (slider && !final && queue_.size() >= previewLimit) return 0;
+
+    if (!final && queue_.size() >= capacity - 2) {
+        // Two slots remain available for final slider values even when
+        // regular commands arrive faster than the worker can service them.
+        if (state_.writeError != MicError::WriteSettings) {
+            state_.writeError = MicError::WriteSettings;
+            ++version_;
+        }
+        return 0;
+    }
+    if (queue_.size() == capacity) {
+        const auto preview = std::find_if(queue_.begin(), queue_.end(), [&](const auto& pending) {
+            return isSlider(pending.command) && !pending.command.finalParams;
+        });
+        if (preview != queue_.end()) {
+            queue_.erase(preview);
+        } else {
+            // A final slider value supersedes older values. Preserve the
+            // newest final value of the other slider and all explicit commands.
+            const auto other = std::find_if(queue_.rbegin(), queue_.rend(), [&](const auto& pending) {
+                return pending.command.finalParams && pending.command.kind != command.kind;
+            });
+            const auto keep = other != queue_.rend() ? &*other : nullptr;
+            const auto old = std::find_if(queue_.begin(), queue_.end(), [&](const auto& pending) {
+                return pending.command.finalParams && &pending != keep;
+            });
+            queue_.erase(old);  // At least two queued commands are final.
+        }
+    }
+    const uint64_t ticket = ++requested_;
+    queue_.push_back({std::move(command), ticket});
+    wakeWorker();
     return ticket;
 }
 
@@ -299,8 +446,8 @@ void MicWorker::setDesiredNsParams(double vad, double grace) {
         desiredGrace_ = clampNsGrace(grace);
         desiredNsOutput_.clear();
         appliedNodeId_ = -1;  // まだかけていない
+        wakeWorker();
     }
-    wake_.notify_all();
 }
 
 uint64_t MicWorker::snapshot(MicState& state) const {
@@ -347,16 +494,17 @@ void MicWorker::run() {
     const auto after = [](double seconds) {
         return Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
     };
-    SteadyNodeMonitor steadyMonitor;
+    GraphMonitor monitor;
+    bool defaultsChanged = false;
     bool steadyNodeChanged = false;
     std::string pendingNoiseOutput;
     NoiseMode pendingNoiseMode = NoiseMode::Off;
     MicError pendingNoiseError = MicError::None;
     Clock::time_point nextNoiseTry = Clock::now();
     const auto checkSteadyNode = [&] {
-        if (!steadyMonitor.poll()) return;
+        if (!monitor.takeSteadyChange()) return;
         steadyNodeChanged = true;
-        if (!pendingNoiseOutput.empty() && steadyMonitor.hasNode(pendingNoiseMode)) nextNoiseTry = Clock::now();
+        if (!pendingNoiseOutput.empty() && monitor.hasNode(pendingNoiseMode)) nextNoiseTry = Clock::now();
         appliedSteady_ = {};
         hiddenSteady_ = {};
     };
@@ -370,7 +518,6 @@ void MicWorker::run() {
      * 読んだ状態を覚える（mutex を持って呼ぶ）。画面に出す中身が変わったときだけ番号を進めて、描き直させる。
      */
     const auto store = [&](MicState fresh) {
-        checkSteadyNode();
         if (!sameSteadyNode(fresh.steadyParams, appliedSteady_)) {
             appliedSteady_ = {};
             hiddenSteady_ = {};
@@ -499,14 +646,22 @@ void MicWorker::run() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_) {
         lock.unlock();
-        steadyMonitor.connectIfDue();
+        monitor.connectIfDue();
+        monitor.poll();
         lock.lock();
         if (stop_) break;
+        defaultsChanged |= monitor.takeDefaultChange();
+        if (monitor.takeNsChange()) {
+            appliedNodeId_ = -1;
+            hiddenNs_ = {};
+            nextApplyTry = Clock::now();
+        }
         checkSteadyNode();
-        if (!queue_.empty()) {
+        if (!defaultsChanged && !queue_.empty()) {
             // 書き込み → すぐ読み直し
-            const MicCommand command = queue_.front();
+            const auto pending = std::move(queue_.front());
             queue_.pop_front();
+            const MicCommand& command = pending.command;
             const bool isNsParams = command.kind == MicCommand::Kind::SetNsParams;
             const bool isSteadyDb = command.kind == MicCommand::Kind::SetSteadyDb;
             const bool isApplyParams = command.kind == MicCommand::Kind::ApplySettings && command.withNsParams;
@@ -526,9 +681,9 @@ void MicWorker::run() {
                 if (command.kind == MicCommand::Kind::SetNoiseMode || command.kind == MicCommand::Kind::ApplySettings)
                     diagnosticLog(LOG_NOTICE, "event=filter.selection_skipped reason=output_no_longer_verified requested=%s",
                                   noiseModeName(command.mode));
-                lastSkippedWrite_ = ++completed_;
+                lastSkippedWrite_ = completed_ = pending.ticket;
                 store(state_);
-                nextDefaultPoll = Clock::now();
+                defaultsChanged = true;
                 continue;
             }
             if (command.kind == MicCommand::Kind::SetNoiseMode || command.kind == MicCommand::Kind::ApplySettings) {
@@ -567,7 +722,7 @@ void MicWorker::run() {
                     nextNoiseTry = after(kApplyRetrySec);
                 }
                 if (error == MicError::None) applyDesiredSteadyIfNeeded(fresh, lock);
-                ++completed_;
+                completed_ = pending.ticket;
                 store(fresh);
                 nextRefresh = after(kRefreshSec);
                 nextAutostart = after(kAutostartRefreshSec);
@@ -648,7 +803,7 @@ void MicWorker::run() {
                 } else {
                     fresh.writeError = MicError::WriteGain;
                 }
-                ++completed_;
+                completed_ = pending.ticket;
                 store(fresh);
                 nextRefresh = after(kRefreshSec);
                 nextAutostart = after(kAutostartRefreshSec);
@@ -706,7 +861,7 @@ void MicWorker::run() {
                     default: fresh.writeError = MicError::WriteSettings; break;
                 }
             }
-            ++completed_;
+            completed_ = pending.ticket;
             store(fresh);
             if (!isNsParams && !isSteadyDb) {
                 nextRefresh = after(kRefreshSec);
@@ -760,64 +915,73 @@ void MicWorker::run() {
             nextDefaultPoll = after(kDefaultPollSec);
             continue;
         }
-        if (now >= nextDefaultPoll) {
-            // 既定の出力・入力を見る（閉じている間も 2 秒おき。軽い pw-metadata だけ）。変わっていたら、一覧と今の設定を読む
+        const bool retrySettings = settingsRetries > 0 && (!state_.echoKnown || !state_.nsKnown) &&
+                                   state_.readError != MicError::NotInstalled;
+        const bool pollDefaults = !monitor.defaultsReady() || retrySettings;
+        if (defaultsChanged || (pollDefaults && now >= nextDefaultPoll)) {
+            const bool lostMetadata = defaultsChanged && !monitor.defaultsReady();
+            defaultsChanged = false;
             nextDefaultPoll = after(kDefaultPollSec);
             lock.unlock();
             std::string sink;
             std::string source;
-            const bool ok = readDefaultNames(sink, source);
+            const bool ok = monitor.defaultNames(sink, source) || readDefaultNames(sink, source);
             lock.lock();
             const AudioDevices& known = state_.devices;
-            const bool same = known.defaultsKnown && sink == known.defaultSinkName && source == known.defaultSourceName;
-            // 起動した直後に WirePlumber がまだで設定を読めなかったときは、しばらく（最大 10 回）読み直す
-            const bool retry = settingsRetries > 0 && (!state_.echoKnown || !state_.nsKnown) &&
-                               state_.readError != MicError::NotInstalled;
-            if (!ok) continue;
-            const bool steadyChanged = std::exchange(steadyNodeChanged, false);
-            if (same && !retry) {
-                if (steadyChanged) {
+            if (!ok) {
+                if (lostMetadata && known.defaultsKnown) {
                     MicState fresh = state_;
-                    lock.unlock();
-                    fresh.steadyParams = steadyMonitor.hasNode(fresh.noiseMode()) ? readSteadyParams(fresh.noiseMode()) : SteadyParams();
-                    lock.lock();
-                    applyDesiredSteadyIfNeeded(fresh, lock);
-                    store(fresh);
+                    fresh.devices.defaultsKnown = false;
+                    store(std::move(fresh));
                 }
                 continue;
             }
-            if (same) {
-                --settingsRetries;
-                std::fprintf(stderr, "[マイク] 設定をまだ読めていないので、読み直します\n");
-            } else {
-                diagnosticLog(LOG_NOTICE, "event=mic.default_changed output=%s input=%s",
-                              sink.empty() ? "none" : sink.c_str(), source.empty() ? "none" : source.c_str());
+            const bool same = known.defaultsKnown && sink == known.defaultSinkName && source == known.defaultSourceName;
+            if (!same || retrySettings) {
+                if (same) {
+                    --settingsRetries;
+                } else {
+                    diagnosticLog(LOG_NOTICE, "event=mic.default_changed output=%s input=%s",
+                                  sink.empty() ? "none" : sink.c_str(), source.empty() ? "none" : source.c_str());
+                }
+                lock.unlock();
+                MicState fresh = readMicState(false);
+                fresh.devices = readDevicesWithFallback();
+                lock.lock();
+                applyDesiredIfNeeded(fresh, lock);
+                applyDesiredSteadyIfNeeded(fresh, lock);
+                fresh.autostart = state_.autostart;
+                fresh.writeError = state_.writeError;
+                store(fresh);
+                steadyNodeChanged = false;
+                nextDevices = after(kDevicesRefreshSec);
+                continue;
             }
+        }
+        if (std::exchange(steadyNodeChanged, false)) {
+            MicState fresh = state_;
             lock.unlock();
-            MicState fresh = readMicState(false);
-            fresh.devices = readDevicesWithFallback();
+            fresh.steadyParams = monitor.hasNode(fresh.noiseMode()) ? readSteadyParams(fresh.noiseMode()) : SteadyParams{};
             lock.lock();
-            applyDesiredIfNeeded(fresh, lock);
             applyDesiredSteadyIfNeeded(fresh, lock);
-            fresh.autostart = state_.autostart;
-            fresh.writeError = state_.writeError;
             store(fresh);
-            nextDevices = after(kDevicesRefreshSec);
             continue;
         }
         // 起動した直後: 保存した値をまだかけていなければ、ノードが見つかるまで 5 秒おきに試す（かけたら止める）。
         // 一定の雑音を消すは、設定がある（入れて Frame を再起動した）ときだけ試す（サービスが動きだすのを待つ）
-        const bool nsPending = hasDesiredNs_ && appliedNodeId_ < 0 && isNsOutput(state_.devices);
+        const bool nsPending = hasDesiredNs_ && appliedNodeId_ < 0 && isNsOutput(state_.devices) &&
+                               (monitor.hasNsNode() || !monitor.connected());
         // registry がつながっている間は、ノードが現れる通知を待つ。失敗した書き込みは同じ間隔で試し直す。
         const NoiseMode mode = state_.noiseMode();
         const bool steadyPending = mode != NoiseMode::XiphRnn && hasDesiredSteady_ && !appliedSteady_.nodeKnown && state_.steadyKnown &&
                                    isSteadyOutput(state_.devices) && !steadyNodeChanged &&
-                                   (steadyMonitor.hasNode(mode) || !steadyMonitor.connected());
+                                   (monitor.hasNode(mode) || !monitor.connected());
         const bool applyPending = nsPending || steadyPending;
         const bool noiseUnavailable = pendingNoiseError == MicError::WriteXiphRnnUnavailable ||
                                       pendingNoiseError == MicError::WriteFftV2Unavailable;
         const bool retryNoise = noiseUnavailable && !pendingNoiseOutput.empty() &&
-                               pendingNoiseOutput == state_.devices.defaultOutputKey;
+                               pendingNoiseOutput == state_.devices.defaultOutputKey &&
+                                (monitor.hasNode(pendingNoiseMode) || !monitor.connected());
         if (retryNoise && now >= nextNoiseTry) {
             const MicState before = state_;
             MicState fresh = before;
@@ -845,7 +1009,7 @@ void MicWorker::run() {
                 }
                 store(fresh);
             } else {
-                nextDefaultPoll = Clock::now();
+                defaultsChanged = true;
             }
             continue;
         }
@@ -869,11 +1033,26 @@ void MicWorker::run() {
             nextApplyTry = after(kApplyRetrySec);
             continue;
         }
-        // 次にすることの時刻まで待つ（パネルが見えていない間は、既定を見る 2 秒おきと、強さをかける試しだけ）
-        Clock::time_point wakeAt = nextDefaultPoll;
+        Clock::time_point wakeAt = monitor.retryAt();
+        if (pollDefaults) wakeAt = std::min(wakeAt, nextDefaultPoll);
         if (active_) wakeAt = std::min(wakeAt, nextRefresh);
         if (applyPending) wakeAt = std::min(wakeAt, nextApplyTry);
         if (retryNoise) wakeAt = std::min(wakeAt, nextNoiseTry);
-        wake_.wait_until(lock, wakeAt);
+        if (wakeFd_ < 0) {
+            wake_.wait_until(lock, std::min(wakeAt, after(kDefaultPollSec)));
+            continue;
+        }
+
+        // Wait for PipeWire or a UI request on the existing worker thread.
+        // With healthy metadata and a closed panel, there is no periodic wake.
+        const int timeoutMs = wakeAt == Clock::time_point::max() ? -1 : static_cast<int>(
+            std::max<int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(wakeAt - Clock::now()).count()));
+        pollfd fds[] = {{wakeFd_, POLLIN, 0}, {monitor.fd(), POLLIN, 0}};
+        lock.unlock();
+        if (::poll(fds, 2, timeoutMs) > 0 && (fds[0].revents & POLLIN)) {
+            uint64_t increment;
+            while (::read(wakeFd_, &increment, sizeof(increment)) < 0 && errno == EINTR) {}
+        }
+        lock.lock();
     }
 }

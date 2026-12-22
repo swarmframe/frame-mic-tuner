@@ -96,6 +96,7 @@ OutputProfile liveProfile(const MicState& state, const OutputProfile& base) {
 OutputSync::OutputSync(Request request) : request_(std::move(request)) {}
 
 void OutputSync::noteWrite(uint64_t ticket) {
+    if (ticket == 0) return;
     if (ticket > waitTicket_) waitTicket_ = ticket;
     panelWrite_ = true;
 }
@@ -107,13 +108,15 @@ bool OutputSync::noticeApplied(const MicState& state) const {
             state.noiseRoute == NoiseRoute::Idle);
 }
 
-void OutputSync::apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged) {
+bool OutputSync::apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged) {
     MicCommand command = MicCommand::applySettings(profile.echo, profile.autoGain, profile.noiseMode(), true,
                                                     profile.nsVad, profile.nsGrace, profile.steadyDb, onlyIfChanged);
     command.outputKey = key;
     const uint64_t ticket = request_(command);
+    if (ticket == 0) return false;
     if (ticket > waitTicket_) waitTicket_ = ticket;
     panelWrite_ = false;
+    return true;
 }
 
 bool OutputSync::update(const MicState& state, Config& config, const std::string& today) {
@@ -177,9 +180,9 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
         }
         OutputProfile& profile = ensureProfile(config, key, state.devices, changed);
         const OutputProfile before = liveProfile(state, profile);
+        if (!apply(key, profile, true)) return changed;
         std::fprintf(stderr, "[出口] %s %s: %s をかけます\n", switched ? "出口が変わりました →" : "起動: 今の出口は",
                      key.c_str(), describe(profile).c_str());
-        apply(key, profile, true);
         if (before.echo != profile.echo || before.autoGain != profile.autoGain || before.noiseMode() != profile.noiseMode()) {
             notice_ = {true, key, before};
         } else {
@@ -222,19 +225,23 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
 
 bool OutputSync::undo(Config& config) {
     if (!notice_.shown) return false;
-    notice_.shown = false;
     auto it = config.outputs.find(notice_.key);
-    if (it == config.outputs.end()) return false;
-    OutputProfile& profile = it->second;
+    if (it == config.outputs.end()) {
+        notice_.shown = false;
+        return false;
+    }
+    OutputProfile profile = it->second;
     profile.echo = notice_.previous.echo;
     profile.autoGain = notice_.previous.autoGain;
     profile.nsVad = notice_.previous.nsVad;
     profile.nsGrace = notice_.previous.nsGrace;
     profile.setNoiseMode(notice_.previous.noiseMode());
     profile.steadyDb = notice_.previous.steadyDb;
+    if (notice_.key == activeKey_ && !apply(notice_.key, profile, false)) return false;
+    notice_.shown = false;
+    it->second = profile;
     std::fprintf(stderr, "[出口] 元に戻す: %s を %s にします\n", notice_.key.c_str(), describe(profile).c_str());
     if (notice_.key == activeKey_) {
-        apply(notice_.key, profile, false);
         mirrorLegacyNs(config, profile);
     }
     return true;

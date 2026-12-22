@@ -24,8 +24,11 @@ namespace {
 
 /** つないだ直後に捨てる長さ（秒）。tracker がフィルターを入れて、つなぎ方が落ち着くまで。 */
 constexpr double kWarmupSec = 0.3;
-/** これより短い録音は履歴に入れない（秒）。 */
-constexpr double kMinClipSec = 0.2;
+constexpr size_t kWarmupFrames = static_cast<size_t>(kWarmupSec * kVoiceRate);
+constexpr size_t kRecordFrames = static_cast<size_t>(kVoiceMaxSec * kVoiceRate);
+constexpr size_t kMinClipFrames = static_cast<size_t>(0.2 * kVoiceRate);
+static_assert(std::atomic<pw_stream*>::is_always_lock_free &&
+              std::atomic<size_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free);
 /** 再生を出し切ってから drained が来なくても片付けるまでの秒数。 */
 constexpr double kDrainTimeoutSec = 2.0;
 /** 接続待ちや、音声データが来なくなったときに待つ長さ（秒）。 */
@@ -251,52 +254,57 @@ const pw_stream_events& VoiceCheck::recordEvents() {
         };
         e.process = [](void* data) {
             auto* self = static_cast<VoiceCheck*>(data);
-            pw_buffer* buffer = pw_stream_dequeue_buffer(self->recordStream_);
+            auto* stream = self->recordStream_.load(std::memory_order_acquire);
+            if (stream == nullptr) return;
+            pw_buffer* buffer = pw_stream_dequeue_buffer(stream);
             if (buffer == nullptr) return;
             if (buffer->buffer->n_datas > 0) {
                 const spa_data& d = buffer->buffer->datas[0];
-                if (d.data == nullptr || d.chunk == nullptr || d.maxsize == 0) {
-                    pw_stream_queue_buffer(self->recordStream_, buffer);
-                    return;
-                }
-                constexpr size_t kSampleBytes = sizeof(int16_t);
-                const auto* bytes = static_cast<const uint8_t*>(d.data);
-                const size_t offset = d.chunk->offset % d.maxsize;
-                const size_t count = std::min(d.chunk->size, d.maxsize) / kSampleBytes;
-                const auto consume = [self](const uint8_t* data, size_t samples) {
-                    const size_t skip = std::min(samples, self->recordSkip_);
-                    const size_t store = std::min(samples - skip, self->recordBuffer_.size() - self->recordCount_);
+                if (d.data != nullptr && d.chunk != nullptr && d.maxsize > 0) {
+                    constexpr size_t sampleBytes = sizeof(int16_t);
+                    const auto* bytes = static_cast<const uint8_t*>(d.data);
+                    const size_t offset = d.chunk->offset % d.maxsize;
+                    size_t frames = self->recordFrames_.load(std::memory_order_relaxed);
+                    const size_t count = std::min<size_t>(std::min(d.chunk->size, d.maxsize) / sampleBytes,
+                                                         kWarmupFrames + kRecordFrames - frames);
                     int peak = 0;
-                    for (size_t i = 0; i < skip + store; ++i) {
-                        int16_t sample;
-                        std::memcpy(&sample, data + i * sizeof(sample), sizeof(sample));
-                        peak = std::max(peak, std::abs(static_cast<int>(sample)));
-                    }
-                    self->levelPeak_ = std::max(self->levelPeak_, peak / 32768.0f);
-                    self->recordSkip_ -= skip;
-                    if (store > 0) {
-                        std::memcpy(self->recordBuffer_.data() + self->recordCount_, data + skip * kSampleBytes,
-                                    store * kSampleBytes);
-                        self->recordCount_ += store;
-                    }
-                };
-                if (count > 0) {
-                    self->recordProgressAt_ = nowSeconds();
-                    const size_t tail = d.maxsize - offset;
-                    const size_t first = std::min(count, tail / kSampleBytes);
-                    consume(bytes + offset, first);
-                    if (first < count) {
-                        // The buffer boundary can split an S16 sample.
-                        const size_t split = tail % kSampleBytes;
-                        if (split != 0) {
-                            const uint8_t sample[] = {bytes[d.maxsize - 1], bytes[0]};
-                            consume(sample, 1);
+                    const auto consume = [&](const uint8_t* samples, size_t length) {
+                        for (size_t i = 0; i < length; ++i) {
+                            int16_t sample;
+                            std::memcpy(&sample, samples + i * sampleBytes, sampleBytes);
+                            peak = std::max(peak, std::abs(static_cast<int>(sample)));
                         }
-                        consume(bytes + split, count - first - split);
+                        const size_t skip = std::min(kWarmupFrames - std::min(kWarmupFrames, frames), length);
+                        if (length > skip) {
+                            const size_t position = frames + skip - kWarmupFrames;
+                            std::memcpy(self->recordBuffer_.data() + position, samples + skip * sampleBytes,
+                                        (length - skip) * sampleBytes);
+                        }
+                        frames += length;
+                    };
+                    if (count > 0) {
+                        const size_t tail = d.maxsize - offset;
+                        const size_t first = std::min(count, tail / sampleBytes);
+                        consume(bytes + offset, first);
+                        if (first < count) {
+                            const size_t split = tail % sampleBytes;
+                            if (split != 0) {
+                                const uint8_t sample[] = {bytes[d.maxsize - 1], bytes[0]};
+                                consume(sample, 1);
+                            }
+                            consume(bytes + split, count - first - split);
+                        }
+                        int previous = self->levelPeak_.load(std::memory_order_relaxed);
+                        // The only competing store clears the peak to zero.
+                        if (peak > previous &&
+                            !self->levelPeak_.compare_exchange_strong(previous, peak, std::memory_order_relaxed)) {
+                            self->levelPeak_.store(peak, std::memory_order_relaxed);
+                        }
+                        self->recordFrames_.store(frames, std::memory_order_release);
                     }
                 }
             }
-            pw_stream_queue_buffer(self->recordStream_, buffer);
+            pw_stream_queue_buffer(stream, buffer);
         };
         return e;
     }();
@@ -316,36 +324,33 @@ const pw_stream_events& VoiceCheck::playEvents() {
         };
         e.process = [](void* data) {
             auto* self = static_cast<VoiceCheck*>(data);
-            pw_buffer* buffer = pw_stream_dequeue_buffer(self->playStream_);
+            auto* stream = self->playStream_.load(std::memory_order_acquire);
+            if (stream == nullptr) return;
+            pw_buffer* buffer = pw_stream_dequeue_buffer(stream);
             if (buffer == nullptr) return;
-            if (buffer->buffer->n_datas == 0 || !self->playClip_) {
-                pw_stream_queue_buffer(self->playStream_, buffer);
+            if (buffer->buffer->n_datas == 0) {
+                pw_stream_queue_buffer(stream, buffer);
                 return;
             }
             spa_data& d = buffer->buffer->datas[0];
-            if (d.data == nullptr || d.chunk == nullptr) {
-                pw_stream_queue_buffer(self->playStream_, buffer);
+            if (d.chunk == nullptr) {
+                pw_stream_queue_buffer(stream, buffer);
                 return;
             }
-            uint64_t frames = d.maxsize / sizeof(int16_t);
-            if (buffer->requested > 0) frames = std::min<uint64_t>(frames, buffer->requested);
-            const std::vector<int16_t>& samples = self->playClip_->samples;
-            const size_t left = samples.size() - std::min(self->playPos_, samples.size());
-            const size_t count = std::min<size_t>(left, frames);
-            if (count > 0) {
-                std::memcpy(d.data, samples.data() + self->playPos_, count * sizeof(int16_t));
-                self->playProgressAt_ = nowSeconds();
-            }
-            self->playPos_ += count;
+            const auto& samples = self->playClip_->samples;
+            const size_t position = self->playPos_.load(std::memory_order_relaxed);
+            uint64_t frames = d.data != nullptr ? d.maxsize / sizeof(int16_t) : 0;
+            if (buffer->requested > 0) frames = std::min(frames, buffer->requested);
+            const size_t count = std::min<size_t>(samples.size() - position, frames);
+            if (count > 0) std::memcpy(d.data, samples.data() + position, count * sizeof(int16_t));
             d.chunk->offset = 0;
             d.chunk->stride = sizeof(int16_t);
             d.chunk->size = static_cast<uint32_t>(count * sizeof(int16_t));
-            pw_stream_queue_buffer(self->playStream_, buffer);
-            // 全部渡したら、出し切るのを待つ（出し切ると drained が来る）
-            if (self->playPos_ >= samples.size() && !self->playFlushed_) {
-                self->playFlushed_ = true;
-                self->playFlushedAt_ = nowSeconds();
-                pw_stream_flush(self->playStream_, true);
+            buffer->size = count;
+            pw_stream_queue_buffer(stream, buffer);
+            if (count > 0) {
+                if (position + count == samples.size()) pw_stream_flush(stream, true);
+                self->playPos_.store(position + count, std::memory_order_relaxed);
             }
         };
         e.drained = [](void* data) { static_cast<VoiceCheck*>(data)->playDrained_ = true; };
@@ -377,8 +382,8 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
     info.channels = 1;
     info.position[0] = SPA_AUDIO_CHANNEL_MONO;
     const spa_pod* params[1] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info)};
-    auto flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS;
-    if (capture) flags |= PW_STREAM_FLAG_INACTIVE;
+    constexpr auto flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
+                           PW_STREAM_FLAG_INACTIVE | PW_STREAM_FLAG_RT_PROCESS;
     const int result =
         pw_stream_connect(stream, capture ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
                           static_cast<pw_stream_flags>(flags), params, 1);
@@ -423,15 +428,15 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     pending_.inputKnown = !devices.defaultInputKey.empty();
     pending_.externalMic = pending_.inputKnown && !isBuiltinMic(devices.defaultInputKey);
     pending_.micName = input != nullptr ? input->name : devices.defaultInputKey;
-    recordBuffer_.assign(static_cast<size_t>(kVoiceMaxSec * kVoiceRate), 0);
-    recordCount_ = 0;
-    recordSkip_ = static_cast<size_t>(kWarmupSec * kVoiceRate);
+    recordBuffer_.assign(kRecordFrames, 0);
+    recordFrames_ = 0;
+    lastRecordFrames_ = 0;
     recordFailure_ = {};
     recordNoiseChecked_ = false;
     recordStartMode_.reset();
     recordProgressAt_ = nowSeconds();
     recordDeadline_ = recordProgressAt_ + kWarmupSec + kVoiceMaxSec + kNoProgressSec;
-    levelPeak_ = 0.0f;
+    levelPeak_ = 0;
 
     // Connect inactive. Recheck visibility around activation with the loop locked
     // so a cancelled start cannot reach the recording callback.
@@ -456,7 +461,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     }
     pw_thread_loop_unlock(loop_);
     if (cancelled) {
-        recordBuffer_.clear();
+        std::vector<int16_t>().swap(recordBuffer_);
         shutdown();
         return false;
     }
@@ -465,6 +470,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
                       activationResult, std::strerror(-activationResult));
     }
     if (recordStream_ == nullptr) {
+        std::vector<int16_t>().swap(recordBuffer_);
         error_ = VoiceError::Record;
         return false;
     }
@@ -484,15 +490,17 @@ void VoiceCheck::stopRecording() {
 void VoiceCheck::finishRecording(const char* reason, bool failed) {
     if (recordStream_ == nullptr) return;
     pw_thread_loop_lock(loop_);
-    const size_t count = recordCount_;
+    const bool hasClip = recordFrames_.load(std::memory_order_acquire) >= kWarmupFrames + kMinClipFrames;
     const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
     const StreamFailure failure = recordFailure_;
-    const auto endMode = recordRoute_ && !failure.reason && count >= static_cast<size_t>(kMinClipSec * kVoiceRate)
-        ? recordRoute_->mode(nodeId) : std::nullopt;
+    std::optional<NoiseMode> endMode;
+    if (recordRoute_ && !failure.reason && hasClip) endMode = recordRoute_->mode(nodeId);
     recordRoute_.reset();
     pw_stream_destroy(recordStream_);
     recordStream_ = nullptr;
     pw_thread_loop_unlock(loop_);
+    const size_t frames = recordFrames_.load(std::memory_order_acquire);
+    const size_t count = frames - std::min(kWarmupFrames, frames);
     if (endMode && (!recordNoiseChecked_ || endMode == recordStartMode_)) {
         pending_.steadyDbKnown = pending_.steadyDbKnown && *endMode == pending_.noiseMode;
         pending_.noiseMode = *endMode;
@@ -503,14 +511,21 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
         diagnosticLog(LOG_WARNING, "event=voice.record_interrupted clip=%llu reason=%s detail=%s",
                       static_cast<unsigned long long>(pending_.id), reason, failure.detail);
     }
-    auto clip = std::make_shared<VoiceClip>(pending_);
-    clip->samples.assign(recordBuffer_.begin(), recordBuffer_.begin() + static_cast<long>(count));
-    recordBuffer_.clear();
-    recordBuffer_.shrink_to_fit();
-    if (clip->seconds() < kMinClipSec) {
+    if (count < kMinClipFrames) {
+        std::vector<int16_t>().swap(recordBuffer_);
         diagnosticLog(LOG_NOTICE, "event=voice.record_finished clip=%llu outcome=too_short reason=%s frames=%zu",
-                      static_cast<unsigned long long>(clip->id), reason, count);
+                      static_cast<unsigned long long>(pending_.id), reason, count);
         return;
+    }
+    auto clip = std::make_shared<VoiceClip>(std::move(pending_));
+    // Transfer long recordings directly. Pack short clips so history does
+    // not retain the full ten-second allocation per entry.
+    if (count >= kRecordFrames * 3 / 4) {
+        recordBuffer_.resize(count);
+        clip->samples = std::move(recordBuffer_);
+    } else {
+        clip->samples.assign(recordBuffer_.begin(), recordBuffer_.begin() + count);
+        std::vector<int16_t>().swap(recordBuffer_);
     }
     buildWave(*clip);
     diagnosticLog(LOG_NOTICE, "event=voice.record_finished clip=%llu node=%u outcome=retained reason=%s"
@@ -540,13 +555,17 @@ bool VoiceCheck::play(uint64_t id) {
     }
     playClip_ = clip;
     playPos_ = 0;
-    playFlushed_ = false;
+    lastPlayPos_ = 0;
     playDrained_ = false;
     playFailure_ = {};
     playProgressAt_ = nowSeconds();
     playDeadline_ = playProgressAt_ + clip->seconds() + kNoProgressSec + kDrainTimeoutSec;
     pw_thread_loop_lock(loop_);
     playStream_ = connectStream("frame-mic-tuner-play", false);
+    if (playStream_ != nullptr && pw_stream_set_active(playStream_, true) < 0) {
+        pw_stream_destroy(playStream_);
+        playStream_ = nullptr;
+    }
     pw_thread_loop_unlock(loop_);
     if (playStream_ == nullptr) {
         playClip_.reset();
@@ -568,8 +587,8 @@ void VoiceCheck::finishPlayback(const char* reason, bool failed) {
     const auto clipId = static_cast<unsigned long long>(playingId());
     pw_thread_loop_lock(loop_);
     const StreamFailure failure = playDrained_ ? StreamFailure{} : playFailure_;
-    const size_t frames = playPos_;
     pw_stream_destroy(playStream_);
+    const size_t frames = playPos_.load(std::memory_order_relaxed);
     playStream_ = nullptr;
     pw_thread_loop_unlock(loop_);
     playClip_.reset();
@@ -599,26 +618,37 @@ bool VoiceCheck::update() {
     pw_thread_loop_lock(loop_);
     const double now = nowSeconds();
     if (recordStream_ != nullptr) {
-        full = recordCount_ == recordBuffer_.size();
+        const size_t frames = recordFrames_.load(std::memory_order_acquire);
+        if (frames != lastRecordFrames_) {
+            lastRecordFrames_ = frames;
+            recordProgressAt_ = now;
+        }
+        full = frames == kWarmupFrames + kRecordFrames;
         if (!full) {
             recordFailure = recordFailure_.reason;
             if (!recordFailure && now - recordProgressAt_ >= kNoProgressSec)
-                recordFailure = recordSkip_ == static_cast<size_t>(kWarmupSec * kVoiceRate)
+                recordFailure = frames == 0
                     ? "no_initial_frames" : "no_frame_progress";
             if (!recordFailure && now >= recordDeadline_) recordFailure = "deadline";
         }
-        if (recordCount_ > 0 && !recordNoiseChecked_ && recordRoute_ && !full && !recordFailure) {
+        if (frames > kWarmupFrames && !recordNoiseChecked_ && recordRoute_ && !full && !recordFailure) {
             recordNoiseChecked_ = true;
             recordStartMode_ = recordRoute_->mode(pw_stream_get_node_id(recordStream_));
         }
     }
     if (playStream_ != nullptr) {
         playDone = playDrained_;
-        const bool stalled = playFlushed_ ? now - playFlushedAt_ >= kDrainTimeoutSec
-                                          : now - playProgressAt_ >= kNoProgressSec;
+        const size_t position = playPos_.load(std::memory_order_relaxed);
+        if (position != lastPlayPos_) {
+            lastPlayPos_ = position;
+            playProgressAt_ = now;
+        }
+        const bool draining = position == playClip_->samples.size();
+        const double timeout = draining ? kDrainTimeoutSec : kNoProgressSec;
+        const bool stalled = now - playProgressAt_ >= timeout;
         if (!playDone) {
             playFailure = playFailure_.reason;
-            if (!playFailure && stalled) playFailure = playFlushed_ ? "drain_timeout" : "no_frame_progress";
+            if (!playFailure && stalled) playFailure = draining ? "drain_timeout" : "no_frame_progress";
             if (!playFailure && now >= playDeadline_) playFailure = "deadline";
         }
     }
@@ -659,16 +689,16 @@ VoiceView VoiceCheck::view() {
     view.error = error_;
     view.exported = exported_;
     if (loop_ == nullptr) return view;
-    pw_thread_loop_lock(loop_);
     view.recording = recordStream_ != nullptr;
-    view.recordSec = static_cast<double>(recordCount_) / kVoiceRate;
-    view.levelDb = peakToDb(levelPeak_);
-    levelPeak_ = 0.0f;
-    view.playing = playStream_ != nullptr && playClip_ != nullptr;
+    if (view.recording) {
+        const size_t frames = recordFrames_.load(std::memory_order_relaxed);
+        view.recordSec = static_cast<double>(frames - std::min(kWarmupFrames, frames)) / kVoiceRate;
+        view.levelDb = peakToDb(levelPeak_.exchange(0, std::memory_order_relaxed) / 32768.0f);
+    }
+    view.playing = playStream_ != nullptr;
     if (view.playing) {
         view.playingId = playClip_->id;
-        view.playSec = static_cast<double>(std::min(playPos_, playClip_->samples.size())) / kVoiceRate;
+        view.playSec = static_cast<double>(playPos_.load(std::memory_order_relaxed)) / kVoiceRate;
     }
-    pw_thread_loop_unlock(loop_);
     return view;
 }

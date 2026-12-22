@@ -164,6 +164,12 @@ bool isBuiltinMic(const std::string& key) {
     return key.find("HiFi__Mic__source") != std::string::npos;
 }
 
+std::string parseDefaultNodeName(const std::string& value) {
+    JsonValue object;
+    std::string error;
+    return parseJson(value, object, error) ? defaultName(object) : std::string();
+}
+
 bool parseDefaultMetadata(const std::string& text, std::string& sink, std::string& source) {
     sink.clear();
     source.clear();
@@ -179,14 +185,12 @@ bool parseDefaultMetadata(const std::string& text, std::string& sink, std::strin
         const size_t valueEnd = line.find("' type:", valueAt + 7);
         if (keyEnd == std::string::npos || valueEnd == std::string::npos) continue;
         const std::string key = line.substr(keyAt + 5, keyEnd - keyAt - 5);
-        JsonValue value;
-        value.type = JsonValue::Type::String;
-        value.text = line.substr(valueAt + 7, valueEnd - valueAt - 7);
+        const std::string value = line.substr(valueAt + 7, valueEnd - valueAt - 7);
         if (key == "default.audio.sink") {
-            sink = defaultName(value);
+            sink = parseDefaultNodeName(value);
             found = found || !sink.empty();
         } else if (key == "default.audio.source") {
-            source = defaultName(value);
+            source = parseDefaultNodeName(value);
             found = found || !source.empty();
         }
     }

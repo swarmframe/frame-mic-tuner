@@ -77,7 +77,7 @@ struct MicCommand {
 /**
  * マイクの状態を読み書きするワーカースレッド。
  * パネルが見えている間（setActive(true)）だけ 1 秒ごとに読み直し（出口とマイクの一覧は 5 秒ごと）、
- * 見えていない間は、既定の出力・入力（pw-metadata -n default、約 10ms）を 2 秒ごとに見るだけにする。
+ * 見えていない間は PipeWire の既定デバイス通知で起きる。通知接続が使えないときだけ 2 秒ごとに調べる。
  * 既定が変わったら、一覧と今の設定を読み直す（メインが出口の設定をかけるため）。
  * 書き込みを頼まれたら、書いてすぐ読み直す。
  * ノイズ除去の強さは「かけたい値」を覚えておき、起動したとき（ノードが見つかるまで 5 秒おきに試す）と、
@@ -92,7 +92,7 @@ public:
     static constexpr double kAutostartRefreshSec = 5.0;
     /** パネルが見えている間に、出口とマイクの一覧（pw-dump）を読み直す間隔（秒）。 */
     static constexpr double kDevicesRefreshSec = 5.0;
-    /** 既定の出力・入力（pw-metadata）を見る間隔（秒。パネルを閉じている間も）。 */
+    /** 既定デバイスの通知が使えないときの確認間隔（秒）。 */
     static constexpr double kDefaultPollSec = 2.0;
     /** 起動した直後、ノイズ除去のノードが見つかるまで試し直す間隔（秒）。 */
     static constexpr double kApplyRetrySec = 5.0;
@@ -122,7 +122,7 @@ public:
     /**
      * 書き込みを頼む（書いたあと、すぐ読み直す）。同じ出口への連続したバー操作は、実行前なら最後の値にまとめる。
      * @param command 書き込み
-     * @return 受付番号（completed() がこの番号以上になったら、書き込みと読み直しが終わっている）
+     * @return 受付番号。キューが満杯で受け付けられなかった場合は 0。
      */
     uint64_t request(MicCommand command);
 
@@ -147,10 +147,15 @@ public:
     uint64_t version() const;
 
 private:
+    struct QueuedCommand {
+        MicCommand command;
+        uint64_t ticket;
+    };
     mutable std::mutex mutex_;
     std::condition_variable wake_;
+    int wakeFd_ = -1;
     std::thread thread_;
-    std::deque<MicCommand> queue_;
+    std::deque<QueuedCommand> queue_;
     bool active_ = false;
     bool refreshNow_ = false;
     bool devicesNow_ = false;     ///< 一覧をすぐ読み直す
@@ -171,6 +176,8 @@ private:
     uint64_t requested_ = 0;      ///< 受け付けた書き込みの数
     uint64_t completed_ = 0;      ///< 最後に終わった書き込みの受付番号
     uint64_t lastSkippedWrite_ = 0;  ///< 既定の出口が合わず見送った最後の書き込み
+
+    void wakeWorker();
 
     /** スレッドの本体。 */
     void run();

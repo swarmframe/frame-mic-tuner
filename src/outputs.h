@@ -92,6 +92,7 @@ bool isBuiltinMic(const std::string& key);
  * @return default.audio.sink か default.audio.source のどちらかを読めたら true
  */
 bool parseDefaultMetadata(const std::string& text, std::string& sink, std::string& source);
+std::string parseDefaultNodeName(const std::string& value);
 
 /**
  * 「pw-dump」（全部）の出力（JSON）から、本物の機器の音の出口とマイク、今の既定を読む。

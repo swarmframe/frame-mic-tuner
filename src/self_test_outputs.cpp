@@ -338,6 +338,36 @@ void outputSelfTests(const Expect& expect) {
         expect("バーの操作: 新しいドラッグは、保存する値の書き込みを上書きしない", nextDrag > otherOutput);
     }
     {
+        MicWorker worker;
+        unsigned accepted = 0;
+        for (unsigned i = 0; i < 100; ++i) {
+            accepted += worker.request({MicCommand::Kind::SetMute, i % 2 != 0}) != 0;
+        }
+        uint64_t lastFinal = 0;
+        bool finalValuesAccepted = true;
+        for (unsigned i = 0; i < 100; ++i) {
+            MicCommand slider {i % 2 ? MicCommand::Kind::SetNsParams : MicCommand::Kind::SetSteadyDb};
+            slider.outputKey = kAb13xKey;
+            slider.finalParams = true;
+            const auto ticket = worker.request(slider);
+            finalValuesAccepted &= ticket > lastFinal;
+            lastFinal = ticket;
+        }
+        expect("Control queue stays bounded and accepts final slider settings under pressure",
+               accepted > 0 && accepted < 100 && finalValuesAccepted && worker.completed() == 0);
+
+        unsigned attempts = 0;
+        OutputSync sync([&](const MicCommand&) { return ++attempts == 1 ? 0UL : 1UL; });
+        Config config;
+        config.outputsSaved = true;
+        const auto live = stateWith(frame, true, false);
+        sync.update(live, config, "2026-10-10");
+        const bool pending = sync.activeKey().empty();
+        sync.update(live, config, "2026-10-10");
+        expect("Output profiles retry when the worker could not queue the write",
+               pending && attempts == 2 && sync.activeKey() == frame.defaultOutputKey);
+    }
+    {
         // 一定の雑音を消す: 覚えた設定が両方オン（手で書いた config.json など）なら、ns オフ・steady オンでかける。強さも渡す
         FakeWorker worker;
         OutputSync sync(worker.request());

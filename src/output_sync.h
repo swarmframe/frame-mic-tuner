@@ -82,7 +82,7 @@ private:
      * @param profile 設定
      * @param onlyIfChanged 今と同じものは書かないか
      */
-    void apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged);
+    bool apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged);
 };
 
 /**

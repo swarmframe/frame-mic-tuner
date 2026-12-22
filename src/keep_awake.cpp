@@ -9,6 +9,7 @@
 #include <signal.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -22,6 +23,20 @@ constexpr const char* kNodeName = "frame-mic-tuner-keep-awake";
 constexpr const char* kMediaName = "Frame Mic Tuner keep-awake";
 /** 続けて失敗したときに、ログを出す回数（そのあとは止めたことだけ）。 */
 constexpr int kLoggedFailures = 3;
+constexpr unsigned kWaveFrames = kKeepAwakeRate / kKeepAwakeHz;
+constexpr unsigned kQuarterWave = kWaveFrames / 4;
+static_assert(kKeepAwakeRate % (4 * kKeepAwakeHz) == 0);
+
+const auto& keepAwakeWave() {
+    static const auto wave = [] {
+        std::array<float, kQuarterWave + 1> samples {};
+        for (unsigned i = 0; i <= kQuarterWave; ++i) {
+            samples[i] = static_cast<float>(kKeepAwakeAmplitude * std::sin(2.0 * M_PI * i / kWaveFrames));
+        }
+        return samples;
+    }();
+    return wave;
+}
 
 /**
  * PipeWire のライブラリを 1 回だけ初期化する（声のチェックも呼ぶが、pw_init は何回呼んでもよい）。
@@ -117,13 +132,17 @@ const pw_stream_events& KeepAwake::events() {
             uint64_t frames = d.maxsize / stride;
             if (buffer->requested > 0) frames = std::min<uint64_t>(frames, buffer->requested);
             auto* out = static_cast<float*>(d.data);
-            const double step = 2.0 * M_PI * kKeepAwakeHz / kKeepAwakeRate;
+            unsigned position = self->position_;
             for (uint64_t i = 0; i < frames; ++i) {
-                const float value = static_cast<float>(kKeepAwakeAmplitude * std::sin(self->phase_));
+                const bool negative = position >= 2 * kQuarterWave;
+                const unsigned half = negative ? position - 2 * kQuarterWave : position;
+                const unsigned index = half <= kQuarterWave ? half : 2 * kQuarterWave - half;
+                const float value = negative ? -self->wave_[index] : self->wave_[index];
                 for (int c = 0; c < kKeepAwakeChannels; ++c) out[i * kKeepAwakeChannels + c] = value;
-                self->phase_ += step;
-                if (self->phase_ >= 2.0 * M_PI) self->phase_ -= 2.0 * M_PI;
+                if (++position == kWaveFrames) position = 0;
             }
+            self->position_ = position;
+            buffer->size = frames;
             d.chunk->offset = 0;
             d.chunk->stride = static_cast<int32_t>(stride);
             d.chunk->size = static_cast<uint32_t>(frames * stride);
@@ -144,6 +163,7 @@ bool KeepAwake::start() {
         target_.c_str(), PW_KEY_NODE_DONT_RECONNECT, "true", "node.dont-fallback", "true",
         "state.restore-props", "false", "state.restore-target", "false", nullptr);
     pw_thread_loop_lock(loop_);
+    wave_ = keepAwakeWave().data();
     pw_stream* stream = pw_stream_new_simple(pw_thread_loop_get_loop(loop_), kMediaName, props, &events(), this);
     int result = -EINVAL;
     if (stream != nullptr) {
@@ -195,6 +215,10 @@ std::string KeepAwake::stop() {
 
 void KeepAwake::update(const std::string& target, double now) {
     if (target != target_) {
+        if (target.empty()) {
+            shutdown();
+            return;
+        }
         // 先が変わった（既定の出力が変わった・設定を変えた）: 止めて、すぐ向け直す
         if (stream_ != nullptr) std::fprintf(stderr, "[頭切れ防止] %s へ流すのを止めました\n", target_.c_str());
         stop();

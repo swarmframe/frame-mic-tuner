@@ -17,7 +17,7 @@ struct pw_stream_events;
 
 constexpr int kKeepAwakeRate = 48000;       ///< サンプリングレート
 constexpr int kKeepAwakeChannels = 2;       ///< チャンネル数（F32・インターリーブ）
-constexpr double kKeepAwakeHz = 5.0;        ///< サインの周波数（聞こえない）
+constexpr int kKeepAwakeHz = 5;             ///< サインの周波数（聞こえない）
 constexpr double kKeepAwakeAmplitude = 0.001;  ///< 振幅（16 ビットで ±32。音量 30〜69% で効いた。±4 の雑音では効かない）
 
 /**
@@ -71,7 +71,8 @@ private:
     std::atomic<bool> failed_ {false};  ///< ストリームが失敗・切断した（PipeWire のスレッドで立てる）
     std::atomic<bool> streaming_ {false};  ///< ストリームが流れ始めた（PipeWire のスレッドで立てる。失敗の回数を 0 に戻す）
     std::string failReason_;        ///< その理由（ログ用。ループのロックを持って読み書きする）
-    double phase_ = 0.0;            ///< サインの位相（PipeWire のスレッドだけが触る。作り直してもつなぐ）
+    const float* wave_ = nullptr;   ///< Precomputed quarter wave, published before connecting.
+    unsigned position_ = 0;        ///< Phase in samples, retained across reconnects.
 
     /**
      * PipeWire のスレッドを用意する（無ければ作る）。
