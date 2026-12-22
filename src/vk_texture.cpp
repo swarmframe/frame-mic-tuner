@@ -413,10 +413,11 @@ bool OverlayTexture::upload(const uint8_t* rgba, std::string& error) {
     return true;
 }
 
-bool OverlayTexture::present(uint64_t overlayHandle, std::string& error) {
-    if (!uploadPending_ || context_->lost()) return false;
+OverlayTexture::PresentResult OverlayTexture::present(uint64_t overlayHandle, std::string& error) {
+    if (!uploadPending_ || context_->lost()) return PresentResult::Idle;
     const VkResult result = vkGetFenceStatus(context_->device(), fence_);
-    if (result == VK_NOT_READY || !check(result, "vkGetFenceStatus", error)) return false;
+    if (result == VK_NOT_READY || !check(result, "vkGetFenceStatus", error)) return PresentResult::Idle;
+    uploadPending_ = false;
     imageUsed_[next_] = true;
 
     vr::VRVulkanTextureData_t data {};
@@ -435,9 +436,9 @@ bool OverlayTexture::present(uint64_t overlayHandle, std::string& error) {
     const vr::EVROverlayError overlayError = vr::VROverlay()->SetOverlayTexture(overlayHandle, &texture);
     if (overlayError != vr::VROverlayError_None) {
         error = std::string("SetOverlayTexture: ") + vr::VROverlay()->GetOverlayErrorNameFromEnum(overlayError);
-        return false;
+        // The other image can still be displayed. Reuse this slot for the next upload.
+        return PresentResult::Rejected;
     }
     next_ = 1 - next_;
-    uploadPending_ = false;
-    return true;
+    return PresentResult::Presented;
 }

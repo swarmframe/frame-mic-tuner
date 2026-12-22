@@ -171,6 +171,7 @@ private:
     SteadyHiddenWrite hiddenSteady_; ///< 書いた値が読み返しにまだ出ていない（NsHiddenWrite と同じ）
     uint64_t requested_ = 0;      ///< 受け付けた書き込みの数
     uint64_t completed_ = 0;      ///< 最後に終わった書き込みの受付番号
+    uint64_t lastSkippedWrite_ = 0;  ///< 既定の出口が合わず見送った最後の書き込み
 
     /** スレッドの本体。 */
     void run();

@@ -108,16 +108,39 @@ def change_mute(path, muted):
     node = shared.microphone(objects, name) if name else None
     if node is None:
         raise shared.OperationError("The default microphone is unavailable.")
-    current = mute_value(node["id"])
-    if current == muted:
-        return
+    device = node["id"]
+    current = mute_value(device)
     filename, key = mute_state_key(objects, node)
     identity = f"{filename}:{key}" if key else name
     previous = state["mutes"].get(identity)
-    before = previous["before"] if isinstance(previous, dict) and previous["applied"] == current else current
-    state["mutes"][identity] = {"name": name, "file": filename, "key": key, "before": before, "applied": muted}
+    before = current
+    if isinstance(previous, dict) and current in (previous["applied"], previous.get("pending")):
+        before = previous["before"]
+    change = {"name": name, "file": filename, "key": key, "before": before, "applied": current}
+    if current == muted:
+        if isinstance(previous, dict) and "pending" in previous:
+            state["mutes"][identity] = change
+            shared.write_state(path, state)
+        return
+
+    # Record the attempt before touching audio so uninstall can recover if we
+    # are interrupted between the write and its readback.
+    change["pending"] = muted
+    state["mutes"][identity] = change
     shared.write_state(path, state)
-    shared.run("wpctl", "set-mute", str(node["id"]), "1" if muted else "0", timeout=5)
+    write_error = None
+    try:
+        shared.run("wpctl", "set-mute", str(device), "1" if muted else "0", timeout=5)
+    except shared.OperationError as error:
+        write_error = error
+    applied = mute_value(device)
+    change["applied"] = applied
+    del change["pending"]
+    shared.write_state(path, state)
+    if write_error is not None:
+        raise write_error
+    if applied != muted:
+        raise shared.OperationError(f"Could not verify mute change for audio node {device}.")
 
 
 def tracker_start_ready(objects, pid):
@@ -240,6 +263,12 @@ def wp_state_text(path):
     return path.read_bytes().decode("utf-8")
 
 
+def applied_mute_for_recovery(change):
+    # A confirmed change remains recoverable while a reversal is pending.
+    # If the old value is still recorded, recover a pending write if it took effect.
+    return change["applied"] if change["applied"] != change["before"] else change.get("pending", change["applied"])
+
+
 def restore_saved_mute(payload, change):
     # Change just the boolean token, leaving other route properties and keyfile escaping intact.
     try:
@@ -253,7 +282,7 @@ def restore_saved_mute(payload, change):
     if len(matches) != 1:
         return None
     match = matches[0]
-    if (match[2] == "true") != change["applied"]:
+    if (match[2] == "true") != applied_mute_for_recovery(change):
         return payload
     return payload[:match.start(2)] + json.dumps(change["before"]) + payload[match.end(2):]
 
@@ -262,7 +291,7 @@ def clean_wp_state(roots, state, mute_root):
     stream_ids = ("Frame Mic Tuner", "Frame Mic Tuner keep-awake", f"{shared.APP}-record", f"{shared.APP}-play",
                   f"{shared.APP}-keep-awake")
     changes = {(change["file"], change["key"]): (identity, change) for identity, change in state["mutes"].items()
-               if isinstance(change, dict) and change["key"] and change["before"] != change["applied"]}
+               if isinstance(change, dict) and change["key"] and change["before"] != applied_mute_for_recovery(change)}
     resolved = set()
     for directory in wp_state_dirs(roots):
         for filename in ("sm-settings", "default-routes", *STREAM_STATE_FILES, "default-nodes", "default-streams"):
@@ -313,7 +342,7 @@ def native_audio(objects):
 def restore_audio(state):
     for identity, change in state["mutes"].items():
         if isinstance(change, dict):
-            name, before, applied = change["name"], change["before"], change["applied"]
+            name, before, applied = change["name"], change["before"], applied_mute_for_recovery(change)
             saved_key = change["file"], change["key"]
         else:
             name, before, applied, saved_key = identity, change, None, (None, None)

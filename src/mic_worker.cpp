@@ -63,6 +63,22 @@ AudioDevices readDevicesWithFallback() {
     return devices;
 }
 
+bool isLiveOutput(const std::string& key, const AudioDevices& known) {
+    if (key.empty()) return true;
+    std::string sink;
+    std::string source;
+    const bool readNames = readDefaultNames(sink, source);
+    if (readNames && known.defaultsKnown && sink == known.defaultSinkName) {
+        // Keep the graph's mapping for Valve wrappers whose names differ from their target's.
+        return key == known.defaultOutputKey;
+    }
+    const AudioDevices live = readAudioDevices();
+    if (live.defaultsKnown) {
+        return (!readNames || sink == live.defaultSinkName) && key == live.defaultOutputKey;
+    }
+    return readNames && key == endpointKey(sink);
+}
+
 /**
  * ノイズ除去の種類を書く。オフにする方を先に書き、Valve のノイズ除去と一定の雑音を消すが同時にオンにならないようにする。
  * @param ns Valve のノイズ除去
@@ -356,6 +372,7 @@ void MicWorker::run() {
             }
         }
         fresh.writesDone = completed_;
+        fresh.lastSkippedWrite = lastSkippedWrite_;
         fresh.nsApplied = !hasDesiredNs_ || (fresh.nsParams.nodeKnown && appliedNodeId_ == fresh.nsParams.nodeId);
         fresh.steadyApplied = !hasDesiredSteady_ || sameSteadyNode(fresh.steadyParams, appliedSteady_);
         // 外から変えて設定に取り込む値も、同じ出口を使っている間はかけ直せるように覚える。
@@ -415,9 +432,10 @@ void MicWorker::run() {
         appliedSteady_ = {};
         hiddenSteady_ = {};
         const double db = desiredSteadyDb_;
+        const std::string output = desiredSteadyOutput_;
         lock.unlock();
         std::fprintf(stderr, "[一定の雑音] ノード %d に保存した値をかけます（%.0f dB）\n", nodeId, db);
-        const bool ok = writeSteadyParams(nodeId, db);
+        const bool ok = isLiveOutput(output, fresh.devices) && writeSteadyParams(nodeId, db);
         SteadyParams readback = ok ? readSteadyParams() : params;
         lock.lock();
         if (ok && sameSteadyNode(readback, params)) {
@@ -438,9 +456,10 @@ void MicWorker::run() {
         const int nodeId = params.nodeId;
         const double vad = desiredVad_;
         const double grace = desiredGrace_;
+        const std::string output = desiredNsOutput_;
         lock.unlock();
         std::fprintf(stderr, "[ノイズ除去] ノード %d に保存した値をかけます（%.0f%% / %.0fms）\n", nodeId, vad, grace);
-        const bool ok = writeNsParams(nodeId, vad, grace);
+        const bool ok = isLiveOutput(output, fresh.devices) && writeNsParams(nodeId, vad, grace);
         const NsParams readback = ok ? readNsParams() : params;
         lock.lock();
         if (ok && readback.nodeKnown && readback.nodeId == nodeId) {
@@ -468,15 +487,27 @@ void MicWorker::run() {
             // 書き込み → すぐ読み直し
             const MicCommand command = queue_.front();
             queue_.pop_front();
-            if (!command.outputKey.empty() &&
-                (!state_.devices.defaultsKnown || state_.devices.defaultOutputKey != command.outputKey)) {
-                ++completed_;
-                store(state_);
-                continue;
-            }
             const bool isNsParams = command.kind == MicCommand::Kind::SetNsParams;
             const bool isSteadyDb = command.kind == MicCommand::Kind::SetSteadyDb;
             const bool isApplyParams = command.kind == MicCommand::Kind::ApplySettings && command.withNsParams;
+            const MicState before = state_;
+            const bool refreshSteady = command.finalParams || steadyNodeChanged || !before.steadyParams.nodeKnown;
+            lock.unlock();
+            int nodeId = before.nsParams.nodeId;
+            if (isNsParams && (command.finalParams || !before.nsParams.nodeKnown)) nodeId = readNsParams().nodeId;
+            SteadyParams steadyTarget;
+            if (isSteadyDb) steadyTarget = refreshSteady ? readSteadyParams() : before.steadyParams;
+
+            // Recheck after resolving slider targets. The queue can run before the default-device poll.
+            const bool outputMatches = isLiveOutput(command.outputKey, before.devices);
+            lock.lock();
+            if (stop_) break;
+            if (!outputMatches) {
+                lastSkippedWrite_ = ++completed_;
+                store(state_);
+                nextDefaultPoll = Clock::now();
+                continue;
+            }
             if (isNsParams || isApplyParams) {
                 // 書いた値が、これからの「かけたい値」になる
                 hasDesiredNs_ = true;
@@ -488,10 +519,9 @@ void MicWorker::run() {
             if (isSteadyDb || isApplyParams) {
                 hasDesiredSteady_ = true;
                 desiredSteadyDb_ = clampSteadyDb(command.steadyDb);
-                desiredSteadyOutput_ = state_.devices.defaultOutputKey;
+                desiredSteadyOutput_ = command.outputKey.empty() ? before.devices.defaultOutputKey : command.outputKey;
                 appliedSteady_ = {};
             }
-            const MicState before = state_;
             const NsHiddenWrite hidden = hiddenNs_;
             const SteadyHiddenWrite hiddenSteady = hiddenSteady_;
             lock.unlock();
@@ -602,13 +632,6 @@ void MicWorker::run() {
                 nextRefresh = after(kRefreshSec);
                 nextAutostart = after(kAutostartRefreshSec);
                 continue;
-            }
-            int nodeId = before.nsParams.nodeId;
-            if (isNsParams && (command.finalParams || !before.nsParams.nodeKnown)) nodeId = readNsParams().nodeId;
-            SteadyParams steadyTarget;
-            if (isSteadyDb) {
-                steadyTarget = command.finalParams || steadyNodeChanged || !before.steadyParams.nodeKnown
-                                   ? readSteadyParams() : before.steadyParams;
             }
             bool ok = isSteadyDb ? writeSteadyParams(steadyTarget.nodeId, command.steadyDb) : execute(command, nodeId);
             const bool isDefault = command.kind == MicCommand::Kind::SetDefaultOutput ||

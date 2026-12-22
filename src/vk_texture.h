@@ -72,6 +72,8 @@ private:
  */
 class OverlayTexture {
 public:
+    enum class PresentResult { Idle, Presented, Rejected };
+
     OverlayTexture() = default;
     ~OverlayTexture();
     OverlayTexture(const OverlayTexture&) = delete;
@@ -98,8 +100,8 @@ public:
      */
     bool upload(const uint8_t* rgba, std::string& error);
 
-    /** 転送が終わっていれば画像を OpenVR に渡す。待たずに戻り、渡せたときだけ true。 */
-    bool present(uint64_t overlayHandle, std::string& error);
+    /** 転送が終わっていれば画像を OpenVR に渡す。拒否された画像の転送枠は解放する。 */
+    PresentResult present(uint64_t overlayHandle, std::string& error);
 
     /** @return 作成済みなら true */
     bool ready() const { return fence_ != VK_NULL_HANDLE; }

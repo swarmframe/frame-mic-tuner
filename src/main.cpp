@@ -2337,7 +2337,8 @@ int runOverlay(const Options& options) {
     bool thumbnailPending = true;
     // 初めて開く前にも画像を用意する。転送待ちの間は CPU 側に最新の 1 枚だけを持つ。
     panel.render(config, makeModel());
-    const std::vector<uint8_t>* pendingPanel = &panel.toRgba();
+    const auto& panelRgba = panel.toRgba();
+    bool panelPending = true;
 
     double lastVoiceFrame = 0.0;
     // ノイズ除去の強さ: バーのドラッグ中は 100ms おきに最後の値だけ送り、離したときに必ず 1 回送って保存する
@@ -2737,7 +2738,8 @@ int runOverlay(const Options& options) {
         thumbnailPending = true;
         drawnUpdateRevision = updater.revision();
         panel.render(config, makeModel());
-        pendingPanel = &panel.toRgba();
+        panel.toRgba();
+        panelPending = true;
         firstSubmit = true;
         dirty = true;
     };
@@ -2869,7 +2871,8 @@ int runOverlay(const Options& options) {
             drawnUpdateRevision = updater.revision();
             panel.render(config, makeModel());
             if (vr.panelVisible()) {
-                pendingPanel = &panel.toRgba();
+                panel.toRgba();
+                panelPending = true;
                 dirty = false;
             } else {
                 closePanel();
@@ -2880,12 +2883,15 @@ int runOverlay(const Options& options) {
         wasVisible = visible;
 
         // GPU の完了を待たずにイベント処理へ戻る。転送を始められなければ最新画像を次の周回へ持ち越す。
-        if (vr.presentTextures() && firstSubmit) {
+        const auto presented = vr.presentTextures();
+        if (presented.panel == OverlayTexture::PresentResult::Presented && firstSubmit) {
             firstSubmit = false;
             vr.logOverlayState("パネルの画像を送った後");
         }
+        thumbnailPending |= presented.thumbnail == OverlayTexture::PresentResult::Rejected;
+        panelPending |= presented.panel == OverlayTexture::PresentResult::Rejected;
         if (thumbnailPending && vr.submitThumbnail(thumbnail.data(), kThumbnailSize)) thumbnailPending = false;
-        if (pendingPanel != nullptr && vr.submitPanel(pendingPanel->data())) pendingPanel = nullptr;
+        if (panelPending && vr.submitPanel(panelRgba.data())) panelPending = false;
 
         // 待つ: パネルが見えている間はポインターに素早く応えるため短く
         sleepInterruptible(visible ? kPanelPollSec : kClosedPollSec);

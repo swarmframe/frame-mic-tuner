@@ -84,6 +84,11 @@ public:
         Error,       ///< それ以外の失敗
     };
 
+    struct TexturePresentation {
+        OverlayTexture::PresentResult thumbnail = OverlayTexture::PresentResult::Idle;
+        OverlayTexture::PresentResult panel = OverlayTexture::PresentResult::Idle;
+    };
+
     VrOverlay();
     ~VrOverlay();
     VrOverlay(const VrOverlay&) = delete;
@@ -143,8 +148,8 @@ public:
      */
     bool submitPanel(const uint8_t* rgba);
 
-    /** 転送済みの画像を待たずに渡す。パネルの新しい画像を渡せたときは true。 */
-    bool presentTextures();
+    /** 転送が終わったサムネイルとパネルの画像を待たずに渡す。 */
+    TexturePresentation presentTextures();
 
     /**
      * 自己修復: 自分のダッシュボードのオーバーレイがまだ SteamVR にあるかを FindOverlay（軽い呼び出し 1 回）で確かめ、

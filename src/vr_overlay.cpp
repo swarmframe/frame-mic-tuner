@@ -360,7 +360,7 @@ bool VrOverlay::submitThumbnail(const uint8_t* rgba, int size) {
         return false;
     }
     const bool ok = thumbnailTexture_.upload(rgba, message);
-    logTextureError("サムネイル", ok, message, lastThumbnailError_);
+    logTextureError("サムネイル", false, message, lastThumbnailError_);
     return ok;
 }
 
@@ -368,22 +368,25 @@ bool VrOverlay::submitPanel(const uint8_t* rgba) {
     if (!connected_ || dashboardHandle_ == 0) return false;
     std::string message;
     const bool ok = panelTexture_.upload(rgba, message);
-    logTextureError("パネル", ok, message, lastPanelError_);
+    logTextureError("パネル", false, message, lastPanelError_);
     return ok;
 }
 
-bool VrOverlay::presentTextures() {
-    if (!connected_) return false;
+VrOverlay::TexturePresentation VrOverlay::presentTextures() {
+    TexturePresentation result;
+    if (!connected_) return result;
     if (thumbnailHandle_ != 0) {
         std::string message;
-        const bool ok = thumbnailTexture_.present(thumbnailHandle_, message);
-        logTextureError("サムネイル", ok, message, lastThumbnailError_);
+        result.thumbnail = thumbnailTexture_.present(thumbnailHandle_, message);
+        logTextureError("サムネイル", result.thumbnail == OverlayTexture::PresentResult::Presented, message,
+                        lastThumbnailError_);
     }
-    if (dashboardHandle_ == 0) return false;
-    std::string message;
-    const bool ok = panelTexture_.present(dashboardHandle_, message);
-    logTextureError("パネル", ok, message, lastPanelError_);
-    return ok;
+    if (dashboardHandle_ != 0) {
+        std::string message;
+        result.panel = panelTexture_.present(dashboardHandle_, message);
+        logTextureError("パネル", result.panel == OverlayTexture::PresentResult::Presented, message, lastPanelError_);
+    }
+    return result;
 }
 
 void VrOverlay::logOverlayState(const char* when) const {

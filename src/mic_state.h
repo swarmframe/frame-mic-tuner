@@ -171,6 +171,7 @@ struct MicState {
     MicError readError = MicError::None;   ///< 直近の読み取りの失敗
     MicError writeError = MicError::None;  ///< 直近の書き込みの失敗（次に成功するまで残す）
     uint64_t writesDone = 0;    ///< この状態を覚えたときに終わっていた書き込みの数（受付番号と比べる。描き直しの判定には使わない）
+    uint64_t lastSkippedWrite = 0;  ///< 既定の出口が合わず見送った最後の書き込みの受付番号
     std::string rawLinks;       ///< pw-link -l の出力のうちマイクに関わる行（--print 用）
 };
 

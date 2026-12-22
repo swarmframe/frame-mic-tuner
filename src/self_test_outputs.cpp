@@ -206,6 +206,26 @@ void outputSelfTests(const Expect& expect) {
                    worker.commands.empty() && !sync.notice().shown);
     }
     {
+        FakeWorker worker;
+        OutputSync sync(worker.request());
+        Config config;
+        config.outputsSaved = true;
+        MicState state = stateWith(frame, true, false);
+        sync.update(state, config, "2026-10-10");
+
+        // 保存した操作が、実行前に既定の出口が変わって見送られた。
+        sync.noteWrite(++worker.ticket);
+        config.outputs.at(kBuiltinSpeakerKey).echo = false;
+        state.writesDone = state.lastSkippedWrite = worker.ticket;
+        sync.update(state, config, "2026-10-10");
+        state.devices.defaultSinkName = kAb13xKey;
+        state.devices.defaultOutputKey = kAb13xKey;
+        sync.update(state, config, "2026-10-10");
+        expect("出口が変わったとき、見送った操作の保存値を実機の古い値で上書きしない",
+               !config.outputs.at(kBuiltinSpeakerKey).echo && worker.commands.size() == 2 &&
+                   worker.commands.back().outputKey == kAb13xKey);
+    }
+    {
         // 起動: 覚えた設定（スピーカー = エコー除去オン）と今（オフ）が違う → かけて、知らせ（元に戻す = オフ）
         FakeWorker worker;
         OutputSync sync(worker.request());

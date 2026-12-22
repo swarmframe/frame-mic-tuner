@@ -119,7 +119,8 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
     skippedKey_.clear();
     const bool liveKnown = state.echoKnown && state.nsKnown;
     // 頼んだ書き込みが終わり、その後に読んだ状態か（自動でかけた直後の値を「外からの変化」と読み違えない）
-    const bool settled = state.writesDone >= waitTicket_ && state.writeError == MicError::None;
+    const bool skipped = waitTicket_ != 0 && state.lastSkippedWrite >= waitTicket_;
+    const bool settled = state.writesDone >= waitTicket_ && state.writeError == MicError::None && !skipped;
     bool changed = false;
 
     if (!config.outputsSaved) {

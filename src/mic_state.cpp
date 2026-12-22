@@ -342,7 +342,8 @@ bool sameMicState(const MicState& a, const MicState& b) {
     return a.loaded == b.loaded && a.echoKnown == b.echoKnown && a.echo == b.echo && a.nsKnown == b.nsKnown &&
            a.ns == b.ns && a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
-           a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError;
+           a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError &&
+           a.lastSkippedWrite == b.lastSkippedWrite;
 }
 
 double clampNsVad(double value) {
@@ -608,7 +609,7 @@ bool writeMute(bool muted) {
     const std::vector<std::string> argv = helper.empty()
         ? std::vector<std::string>{"wpctl", "set-mute", kDefaultSource, value}
         : std::vector<std::string>{helper, "--set-mute", value};
-    const CommandResult result = runCommand(argv, 16000);
+    const CommandResult result = runCommand(argv, 21000);
     std::fprintf(stderr, "[マイク] %s\n", describeCommand(argv, result).c_str());
     if (!result.ok()) return false;
     // 書いたあとに読み返して、そうなったことを確かめる

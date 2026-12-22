@@ -385,12 +385,61 @@ class UninstallTests(unittest.TestCase):
             records = shared.read_state(self.state_path)["mutes"]
             self.assertEqual(records, {"default-routes:alsa_card.usb-mic:input:mic-input": {
                 "name": "usb-mic", "file": "default-routes", "key": "alsa_card.usb-mic:input:mic-input",
-                "before": False, "applied": True}})
+                "before": False, "applied": False, "pending": True}})
             self.assertEqual(args, ("wpctl", "set-mute", "27", "1"))
 
         with patch.object(shared, "graph", return_value=objects), \
-                patch.object(removal, "mute_value", return_value=False), patch.object(shared, "run", set_mute):
+                patch.object(removal, "mute_value", side_effect=[False, True]) as read, \
+                patch.object(shared, "run", set_mute):
             removal.change_mute(self.state_path, True)
+        self.assertEqual([call.args for call in read.call_args_list], [(27,), (27,)])
+        record, = shared.read_state(self.state_path)["mutes"].values()
+        self.assertTrue(record["applied"])
+        self.assertNotIn("pending", record)
+
+    def test_failed_mute_reversal_preserves_uninstall_recovery(self):
+        for before in (False, True):
+            for fails_command in (False, True):
+                with self.subTest(before=before, fails_command=fails_command):
+                    shared.write_state(self.state_path, shared.make_state(False))
+                    live = before
+
+                    def set_mute(*args, **kwargs):
+                        nonlocal live
+                        live = args[-1] == "1"
+
+                    with patch.object(shared, "graph", return_value=self.native_audio_graph()), \
+                            patch.object(shared, "wait_for_graph", self.check_graph), \
+                            patch.object(removal, "mute_value", side_effect=lambda _: live), \
+                            patch.object(shared, "run", side_effect=set_mute) as run:
+                        removal.change_mute(self.state_path, not before)
+                        run.side_effect = shared.OperationError("wpctl failed") if fails_command else None
+                        with self.assertRaises(shared.OperationError):
+                            removal.change_mute(self.state_path, before)
+                        state = shared.read_state(self.state_path)
+                        record, = state["mutes"].values()
+                        self.assertEqual(record["before"], before)
+                        self.assertEqual(record["applied"], not before)
+                        self.assertNotIn("pending", record)
+                        run.side_effect = set_mute
+                        removal.restore_audio(state)
+                        self.assertEqual(live, before)
+
+    def test_uninstall_recovers_mute_when_write_succeeded_but_readback_failed(self):
+        shared.write_state(self.state_path, shared.make_state(False))
+        with patch.object(shared, "graph", return_value=self.native_audio_graph()), \
+                patch.object(shared, "run"), \
+                patch.object(removal, "mute_value", side_effect=[False, shared.OperationError("read failed")]):
+            with self.assertRaisesRegex(shared.OperationError, "read failed"):
+                removal.change_mute(self.state_path, True)
+
+        state = shared.read_state(self.state_path)
+        record, = state["mutes"].values()
+        self.assertFalse(record["applied"])
+        stream = self.write(self.paths["wp_state"] / "stream-props",
+                            '[stream-props]\nAudio/Source:node.name:microphone={"mute":true}\n')
+        removal.clean_wp_state({self.paths["wp_state"]}, state, self.paths["wp_state"])
+        self.assertEqual(stream.read_text(), '[stream-props]\nAudio/Source:node.name:microphone={"mute":false}\n')
 
     def test_native_stream_state_cleanup_preserves_other_properties(self):
         state = shared.make_state(False)
