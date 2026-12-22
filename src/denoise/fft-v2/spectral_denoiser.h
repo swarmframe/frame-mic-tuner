@@ -18,14 +18,36 @@ private:
     static constexpr int kMaxBins = kMaxFrame / 2 + 1;
     static constexpr int kHistory = 6;
     static constexpr int kMaxBands = 8;
+    static constexpr int kPitchSamples = 512;
+    static constexpr int kBassPitchSamples = 1024;
     using Bins = std::array<float, kMaxBins>;
     using Bands = std::array<float, kMaxBands>;
+
+    struct HumLine {
+        double feedback = 0;
+        double delay1 = 0;
+        double delay2 = 0;
+        float power = 0;
+    };
+    struct HumFamily {
+        std::array<HumLine, 4> lines;
+        int evidence = 0;
+        float gain = 0;
+    };
 
     void processFrame() noexcept;
     void fft(bool inverse) noexcept;
     void resetNoiseEstimator() noexcept;
     void updateGains() noexcept;
     bool hasRelatedPeak(int bin) const noexcept;
+    void trackPitchSample(float sample) noexcept;
+    bool hasVoicedPitch() const noexcept;
+    bool hasBassPitch() const noexcept;
+    void adaptNoiseBands(const Bins& tone) noexcept;
+    float noiseFloorAt(int bin) const noexcept;
+    void suppressStationarySubBass(Bins& stationary) noexcept;
+    void removeMainsHum() noexcept;
+    void resetMainsHum() noexcept;
     float updateBandAttacks(const Bands& power, const Bands& weights, Bands& attack) noexcept;
 
     int frame_;
@@ -34,8 +56,19 @@ private:
     int bands_;
     int blockHops_;
     int startupHops_;
+    int startupHoldHops_;
     int silenceHops_;
     int noiseStepHops_;
+    float binHz_;
+    int localStepHops_;
+    int transientSamples_;
+    int pitchDecimation_;
+    int pitchMinLag_;
+    int pitchMaxLag_;
+    int bassMinLag_;
+    int bassMaxLag_;
+    int humHoldHops_;
+    int numNoiseBands_ = 0;
     float smoothStep_;
     float slowRise_;
     float fastRise_;
@@ -45,6 +78,10 @@ private:
     float onsetStep_;
     float lineStep_;
     float onsetThresholdScale_;
+    float pitchLowPassStep_;
+    float humPowerStep_;
+    double humFeed_ = 0;
+    double humDecay_ = 0;
 
     float strengthDb_ = 20.0f;
     float floorGain_ = 0.1f;
@@ -58,10 +95,30 @@ private:
     std::array<Bins, kHistory> history_;
     Bins smoothed_;
     Bins noise_;
+    Bins localFloor_;
     Bins gain_;
     Bins linePersistence_;
     Bands bandLevel_;
     Bands bandBaseline_;
+    std::array<int, kMaxBands + 1> noiseBandEdges_;
+    std::array<int, kMaxBands> localRiseHops_;
+    std::array<float, kPitchSamples> pitchSignal_;
+    std::array<float, kBassPitchSamples> bassPitchSignal_;
+    std::array<HumFamily, 2> hum_;
+    float humReference_ = 0;
+    float pitchSum_ = 0;
+    float pitchLow_ = 0;
+    float pitchHigh_ = 0;
+    float pitchBias_ = 0;
+    float bassDc_ = 0;
+    float subBassLevel_ = 0;
+    float subBassPersistence_ = 0;
+    int pitchCount_ = 0;
+    int pitchPosition_ = 0;
+    int bassPosition_ = 0;
+    int pitchCheckCountdown_ = 0;
+    int pitchHold_ = 0;
+    int bassHold_ = 0;
     int position_ = 0;
     int block_ = 0;
     int blockAge_ = 0;
