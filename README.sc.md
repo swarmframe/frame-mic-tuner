@@ -2,7 +2,7 @@
 
 这是 Steam Frame 上的一块 SteamVR 仪表盘面板。戴着头显时，可以用它切换头显麦克风的回声消除和降噪。用耳机时关掉回声消除，口部杂音这类细小声音也能清楚地收进来；用 Frame 扬声器时再打开，避免扬声器的声音窜进麦克风。内置的收音测试会录下应用实际听到的几秒钟，方便当场对比设置。
 
-[English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md)
+[English](README.md)
 
 | 简单设置（预设） | 精细调整 |
 |---|---|
