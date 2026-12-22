@@ -71,6 +71,7 @@ private:
     std::string activeKey_;    ///< 今の出口（設定をかけた出口）
     bool started_ = false;     ///< 起動したときの設定をかけた
     uint64_t waitTicket_ = 0;  ///< この受付番号の書き込みが終わるまで、外からの変化を取り込まない
+    uint64_t profileTicket_ = 0;  ///< Most recent automatic profile write for the current output.
     bool panelWrite_ = false;  ///< 最後に待った書き込みがパネルからのもの（終わって読み直したら下ろす）
     bool lastAdoptedFromPanel_ = false;
     Notice notice_;

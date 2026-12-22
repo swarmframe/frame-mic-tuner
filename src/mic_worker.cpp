@@ -563,6 +563,7 @@ void MicWorker::run() {
     GraphMonitor monitor;
     bool checkDefaults = false;
     bool steadyNodeChanged = false;
+    uint64_t lastSkippedProfile = 0;
     std::string pendingNoiseOutput;
     NoiseMode pendingNoiseMode = NoiseMode::Off;
     MicError pendingNoiseError = MicError::None;
@@ -604,6 +605,7 @@ void MicWorker::run() {
         }
         fresh.writesDone = completed_;
         fresh.lastSkippedWrite = lastSkippedWrite_;
+        fresh.lastSkippedProfile = lastSkippedProfile;
         fresh.pendingNoiseOutput = pendingNoiseOutput;
         fresh.nsApplied = !hasDesiredNs_ || (fresh.nsParams.nodeKnown && appliedNodeId_ == fresh.nsParams.nodeId);
         fresh.steadyApplied = !hasDesiredSteady_ || sameSteadyNode(fresh.steadyParams, appliedSteady_);
@@ -748,8 +750,16 @@ void MicWorker::run() {
                     diagnosticLog(LOG_NOTICE, "event=filter.selection_skipped reason=output_no_longer_verified requested=%s",
                                   noiseModeName(command.mode));
                 lastSkippedWrite_ = completed_ = pending.ticket;
-                store(state_);
-                checkDefaults = true;
+                MicState fresh = state_;
+                if (command.kind == MicCommand::Kind::ApplySettings && command.onlyIfChanged) {
+                    // Refresh the default before OutputSync retries this profile.
+                    lastSkippedProfile = pending.ticket;
+                    fresh.devices.defaultsKnown = false;
+                    nextDefaultPoll = after(kDefaultPollSec);
+                } else {
+                    checkDefaults = true;
+                }
+                store(std::move(fresh));
                 continue;
             }
             if (command.kind == MicCommand::Kind::SetNoiseMode || command.kind == MicCommand::Kind::ApplySettings) {
@@ -983,7 +993,7 @@ void MicWorker::run() {
         }
         const bool retrySettings = settingsRetries > 0 && (!state_.echoKnown || !state_.nsKnown) &&
                                    state_.readError != MicError::NotInstalled;
-        const bool pollDefaults = !monitor.defaultsReady() || retrySettings;
+        const bool pollDefaults = !monitor.defaultsReady() || !state_.devices.defaultsKnown || retrySettings;
         if (checkDefaults || (pollDefaults && now >= nextDefaultPoll)) {
             const bool lostMetadata = checkDefaults && !monitor.defaultsReady();
             checkDefaults = false;
@@ -1002,11 +1012,12 @@ void MicWorker::run() {
                 }
                 continue;
             }
-            const bool same = known.defaultsKnown && sink == known.defaultSinkName && source == known.defaultSourceName;
+            const bool sameNames = sink == known.defaultSinkName && source == known.defaultSourceName;
+            const bool same = known.defaultsKnown && sameNames;
             if (!same || retrySettings) {
                 if (same) {
                     --settingsRetries;
-                } else {
+                } else if (!sameNames) {
                     diagnosticLog(LOG_NOTICE, "event=mic.default_changed output=%s input=%s",
                                   sink.empty() ? "none" : sink.c_str(), source.empty() ? "none" : source.c_str());
                 }

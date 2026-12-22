@@ -268,6 +268,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     struct Link {
         const NoiseRouteNode* source;
         bool active;
+        bool paused;
     };
     std::multimap<std::string, std::string> idsByName;
     bool hasCapture = false;
@@ -288,7 +289,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     std::map<std::string, std::vector<Link>> inputs;
     for (const auto& link : links) {
         const auto from = nodes.find(link.output);
-        inputs[link.input].push_back({from == nodes.end() ? nullptr : &from->second, link.active});
+        inputs[link.input].push_back({from == nodes.end() ? nullptr : &from->second, link.active, link.paused});
     }
 
     // PipeWire links end at stream boundaries. Follow each filter's matching capture stream upstream.
@@ -343,7 +344,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         const auto found = inputs.find(id);
         if (found == inputs.end()) {
             // A running stream can briefly have no links while WirePlumber reconnects it.
-            if (frameRouteSource(recorder.target) || (recorder.target.empty() && recorder.running)) {
+            if (recorder.running && (recorder.target.empty() || frameRouteSource(recorder.target))) {
                 graph.frameRecorders.insert(recorder.identity);
                 graph.route = NoiseRoute::Unfiltered;
             }
@@ -353,6 +354,9 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         // An idle client can keep its links while paused. A running client with
         // no active links may still be reconnecting.
         if (!recorder.running && std::none_of(links.begin(), links.end(), [](const Link& link) { return link.active; })) {
+            if (std::any_of(links.begin(), links.end(), [](const Link& link) { return link.paused; })) {
+                graph.recorders.erase(recorder.identity);
+            }
             continue;
         }
         const bool recordsFrame = std::any_of(links.begin(), links.end(), [](const Link& link) {
@@ -404,7 +408,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         const JsonValue* input = info->get("input-node-id");
         const JsonValue* output = info->get("output-node-id");
         if (!state || !input || !output) continue;
-        links.push_back({output->text, input->text, state->text == "active"});
+        links.push_back({output->text, input->text, state->text == "active", state->text == "paused"});
     }
     return classifyNoiseGraph(nodes, links, mode, recorderId);
 }
@@ -582,7 +586,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
            a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError &&
-           a.lastSkippedWrite == b.lastSkippedWrite;
+           a.lastSkippedWrite == b.lastSkippedWrite && a.lastSkippedProfile == b.lastSkippedProfile;
 }
 
 double clampNsVad(double value) {
@@ -918,8 +922,8 @@ NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before) {
         route = now.route;
         if (route == NoiseRoute::Unavailable) break;
         if (route == NoiseRoute::Active || route == NoiseRoute::Idle) {
-            // A recorder can disappear during the switch. A surviving recorder
-            // must regain its mic link before we report success.
+            // Recorders can close or pause during the switch. A continuing
+            // recorder must regain its mic link before we report success.
             if (std::all_of(before.frameRecorders.begin(), before.frameRecorders.end(), [&](const std::string& id) {
                     return now.frameRecorders.count(id) || !now.recorders.count(id);
                 })) return route;

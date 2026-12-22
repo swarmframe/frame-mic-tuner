@@ -19,6 +19,7 @@ struct NoiseRouteLink {
     std::string output;
     std::string input;
     bool active;
+    bool paused = false;
 };
 
 using NoiseRouteNodes = std::map<std::string, NoiseRouteNode>;

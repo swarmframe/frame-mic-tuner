@@ -103,6 +103,7 @@ void OutputSync::noteWrite(uint64_t ticket) {
 
 bool OutputSync::noticeApplied(const MicState& state) const {
     return notice_.shown && state.writesDone >= waitTicket_ && state.lastSkippedWrite < waitTicket_ &&
+           (profileTicket_ == 0 || state.lastSkippedProfile != profileTicket_) &&
            state.writeError == MicError::None && state.pendingNoiseOutput != notice_.key &&
            (!checksNoiseRoute(state.noiseMode()) || state.noiseRoute == NoiseRoute::Active ||
             state.noiseRoute == NoiseRoute::Idle);
@@ -114,6 +115,7 @@ bool OutputSync::apply(const std::string& key, const OutputProfile& profile, boo
     command.outputKey = key;
     const uint64_t ticket = request_(command);
     if (ticket == 0) return false;
+    profileTicket_ = onlyIfChanged ? ticket : 0;
     if (ticket > waitTicket_) waitTicket_ = ticket;
     panelWrite_ = false;
     return true;
@@ -133,7 +135,8 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
     const bool liveKnown = state.echoKnown && state.nsKnown;
     // 頼んだ書き込みが終わり、その後に読んだ状態か（自動でかけた直後の値を「外からの変化」と読み違えない）
     const bool skipped = waitTicket_ != 0 && state.lastSkippedWrite >= waitTicket_;
-    const bool settled = state.writesDone >= waitTicket_ && state.writeError == MicError::None && !skipped;
+    const bool profileSkipped = profileTicket_ != 0 && state.lastSkippedProfile == profileTicket_;
+    const bool settled = state.writesDone >= waitTicket_ && state.writeError == MicError::None && !skipped && !profileSkipped;
     bool changed = false;
 
     if (!config.outputsSaved) {
@@ -198,6 +201,7 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
     // 同じ出口: 外から変わった値（ほかのツール・aux ボタン・wpctl settings）と、パネルのバーを動かしている途中の値
     // （離すまで保存しない）を覚える
     OutputProfile& profile = ensureProfile(config, key, state.devices, changed);
+    if (profileSkipped && liveKnown) apply(key, profile, true);
     if (liveKnown && settled) {
         OutputProfile live = liveProfile(state, profile);
         if (state.pendingNoiseOutput == key) live.setNoiseMode(profile.noiseMode());

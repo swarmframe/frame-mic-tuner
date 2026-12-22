@@ -173,10 +173,12 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(removal.tracker_start_ready([obj for obj in graph if obj is not speaker], "123"))
         self.assertTrue(removal.tracker_start_ready(graph, "123"))
         recorder = node(13, "recorder", "Stream/Input/Audio", **{"target.object": shared.FRAME_MIC})
-        self.assertFalse(removal.tracker_start_ready([*graph, recorder], "123"))
+        recorder["info"]["state"] = "suspended"
+        self.assertTrue(removal.tracker_start_ready([*graph, recorder], "123"))
         parked = {"type": "PipeWire:Interface:Link", "info": {"input-node-id": 13, "state": "paused"}}
         self.assertTrue(removal.tracker_start_ready([*graph, recorder, parked], "123"))
         recorder["info"]["state"] = "running"
+        self.assertFalse(removal.tracker_start_ready([*graph, recorder], "123"))
         self.assertFalse(removal.tracker_start_ready([*graph, recorder, parked], "123"))
         parked["info"]["state"] = "active"
         self.assertTrue(removal.tracker_start_ready([*graph, recorder, parked], "123"))
@@ -576,14 +578,14 @@ class UninstallTests(unittest.TestCase):
         self.write(path / "vendor/frame-updater/frame-update.sh", version)
         return path / "install.py"
 
-    def install_package(self, entry, *args):
+    def install_package(self, entry, *args, read_graph=None):
         with patch.object(sys, "platform", "linux"), \
                 patch.object(sys, "argv", [str(entry), *args]), \
                 patch.object(installer, "__file__", str(entry)), \
                 patch.object(installer, "check_requirements"), \
                 patch.object(Path, "home", return_value=self.home), \
                 patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.paths["cache"])}), \
-                patch.object(shared, "graph", return_value=self.install_graph):
+                patch.object(shared, "graph", return_value=self.install_graph, side_effect=read_graph):
             return installer.main()
 
     def record_flat_fork_install(self):
@@ -748,6 +750,47 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(panel.read_bytes(), old_unit)
         self.assertEqual(os.readlink(filter_link), old_target)
         self.assertFalse(shared.present(panel_link))
+
+    def test_update_retries_a_temporary_tracker_graph_failure(self):
+        self.record_flat_fork_install()
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        self.filter_active = True
+        self.system_calls.clear()
+        graph = [
+            {"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}},
+            {"info": {"props": {"node.name": "frame_mic_denoise_capture"}}},
+        ]
+        with patch.object(installer, "stage_tracker", return_value="custom.frame-mic-tracker\n"), \
+                patch.object(shared, "wait_for_graph", self.check_graph):
+            self.assertEqual(self.install_package(new, read_graph=[shared.OperationError("pw-dump timed out"),
+                                                                   graph, graph]), 0)
+        self.assertEqual(self.binary.read_text(), "new version")
+        self.assertIn(("restart", shared.FILTER), self.system_calls)
+        self.assertNotIn(("stop", shared.FILTER), self.system_calls)
+        self.assertTrue(self.filter_active)
+
+    def test_update_keeps_running_filter_if_tracker_graph_stays_unreadable(self):
+        self.record_flat_fork_install()
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        self.filter_active = True
+        self.system_calls.clear()
+        store = self.state_path.parent / "installations"
+        old_release = (store / "current").readlink()
+
+        with patch.object(installer, "stage_tracker", return_value="custom.frame-mic-tracker\n"), \
+                patch.object(shared, "wait_for_graph", self.check_graph), \
+                self.assertRaisesRegex(shared.OperationError, "pw-dump timed out"):
+            self.install_package(new, read_graph=shared.OperationError("pw-dump timed out"))
+        self.assertEqual((store / "current").readlink(), old_release)
+        self.assertEqual(self.binary.read_text(), "old version")
+        self.assertTrue(self.filter_active)
+        self.assertNotIn(("stop", shared.FILTER), self.system_calls)
+        self.assertNotIn(("restart", shared.FILTER), self.system_calls)
+        self.assertFalse((store / "pending-activation.json").exists())
 
     def test_filter_failure_rolls_back_and_does_not_report_install_success(self):
         self.record_flat_fork_install()

@@ -159,13 +159,10 @@ def tracker_start_ready(objects, pid):
     mic_targets.discard("")
     mic_targets.add(shared.FRAME_MIC.removeprefix("alsa_loopback_device."))
     active_inputs = set()
-    linked_inputs = set()
     for obj in objects:
         if obj.get("type") != "PipeWire:Interface:Link":
             continue
         link = obj.get("info") or {}
-        if link.get("state") in ("active", "paused"):
-            linked_inputs.add(link.get("input-node-id"))
         if link.get("state") == "active":
             active_inputs.add(link.get("input-node-id"))
     using_frame = node_name(shared.metadata(objects, "default").get("default.audio.source")) == shared.FRAME_MIC
@@ -173,13 +170,11 @@ def tracker_start_ready(objects, pid):
         props = shared.node_props(obj)
         if props.get("media.class") != "Stream/Input/Audio" or props.get("node.virtual") in (True, "true"):
             continue
+        if (obj.get("info") or {}).get("state") != "running":
+            continue
         target = props.get("target.object")
-        if str(target) in mic_targets or (using_frame and target is None):
-            if (obj.get("info") or {}).get("state") == "running":
-                if obj.get("id") not in active_inputs:
-                    return False
-            elif target is not None and obj.get("id") not in linked_inputs:
-                return False
+        if (str(target) in mic_targets or (using_frame and target is None)) and obj.get("id") not in active_inputs:
+            return False
 
     # The Lua marker confirms the expected values. Verify that pw-dump can see
     # the boolean entries for the current node IDs, including newly added nodes.

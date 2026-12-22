@@ -242,6 +242,35 @@ void outputSelfTests(const Expect& expect) {
                    worker.commands.back().outputKey == kAb13xKey);
     }
     {
+        FakeWorker worker;
+        OutputSync sync(worker.request());
+        Config config;
+        config.outputsSaved = true;
+        MicState state = stateWith(frame, true, false);
+        sync.update(state, config, "2026-10-10");
+        state.writesDone = worker.ticket;
+        state.devices = other;
+        sync.update(state, config, "2026-10-10");
+
+        state.devices.defaultsKnown = false;
+        state.lastSkippedProfile = worker.ticket;
+        state.writesDone = state.lastSkippedWrite = ++worker.ticket;
+        sync.update(state, config, "2026-10-10");
+        expect("A skipped profile waits for a verified output", worker.commands.size() == 2 && !sync.noticeApplied(state));
+
+        state.devices.defaultsKnown = true;
+        sync.update(state, config, "2026-10-10");
+        expect("A skipped profile is retried for the recovered output even after another skip",
+               worker.commands.size() == 3 && worker.commands.back().outputKey == kAb13xKey &&
+                   !worker.commands.back().value && !config.outputs.at(kAb13xKey).echo && !sync.noticeApplied(state));
+
+        state.writesDone = worker.ticket;
+        state.echo = false;
+        sync.update(state, config, "2026-10-10");
+        expect("A successful retry completes the switch without another write",
+               worker.commands.size() == 3 && sync.noticeApplied(state));
+    }
+    {
         // 起動: 覚えた設定（スピーカー = エコー除去オン）と今（オフ）が違う → かけて、知らせ（元に戻す = オフ）
         FakeWorker worker;
         OutputSync sync(worker.request());

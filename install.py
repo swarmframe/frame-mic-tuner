@@ -268,16 +268,18 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
             if status != "enabled":
                 raise shared.OperationError(f"{unit} did not become enabled ({status or 'unknown'}).")
 
+        # A read failure does not tell us whether the running tracker is ready.
+        # Keep the previous release and its running filter if we cannot check.
+        try:
+            objects = shared.graph()
+        except (shared.OperationError, ValueError):
+            objects = shared.wait_for_graph(lambda _: True, "the running PipeWire graph before activation", timeout=5)
+        tracker_active = shared.tracker_ready(objects)
         old_release = current.readlink()
         point_to(previous, old_release)
         point_to(current, Path(release.name))
         rollback["filter_may_have_changed"] = True
         shared.write_state(journal, rollback)
-        try:
-            tracker_active = shared.tracker_ready(shared.graph())
-        except (shared.OperationError, ValueError) as error:
-            shared.log(f"Could not check the running microphone tracker: {error}")
-            tracker_active = False
         if tracker_active:
             shared.systemctl("restart" if unit_changed or denoise_changed else "start", shared.FILTER)
             shared.systemctl("is-active", "--quiet", shared.FILTER)

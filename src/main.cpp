@@ -1492,10 +1492,12 @@ int runSelfTest() {
         expect("XiphRNN: a suspended recorder with a paused mic link leaves the route idle",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + pausedRecorder + link(1, 2) + link(3, 16, "paused") + "]") ==
                    NoiseRoute::Idle);
-        const std::string unlinked = R"json(,{"id":10,"type":"PipeWire:Interface:Node","info":{"state":"suspended","props":
-            {"node.name":"reconnecting","media.class":"Stream/Input/Audio","target.object":"alsa_input.platform-sound.HiFi__Mic__source"}}})json";
-        expect("XiphRNN: a Frame recorder with no link is still waiting for its input",
-               parseNoiseRoute(NoiseMode::XiphRnn, graph + unlinked + "]") == NoiseRoute::Unfiltered);
+        const std::string idleTargeted = R"json(,{"id":10,"type":"PipeWire:Interface:Node","info":{"state":"suspended","props":
+            {"node.name":"idle-targeted","media.class":"Stream/Input/Audio","target.object":"alsa_input.platform-sound.HiFi__Mic__source"}}})json";
+        expect("XiphRNN: an unlinked suspended recorder can target the built-in mic without blocking the switch",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + idleTargeted + "]") == NoiseRoute::Idle);
+        expect("XiphRNN: a running recorder with no link is still waiting for its input",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + runningRecorder + "]") == NoiseRoute::Unfiltered);
         expect("XiphRNN: confirm the Frame microphone through upstream filters",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + link(1, 7) + link(8, 5) + link(6, 2) + link(3, 4) + "]") ==
                    NoiseRoute::Active);
@@ -1514,8 +1516,8 @@ int runSelfTest() {
                    NoiseRoute::Active &&
                parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + link(1, 2) + link(3, 4) + "]") ==
                    NoiseRoute::Unfiltered);
-        expect("FFT-v2: a paused recorder does not invalidate another app's filtered recording",
-               parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + pausedRecorder +
+        expect("FFT-v2: idle and paused recorders do not invalidate another app's filtered recording",
+               parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + idleTargeted + pausedRecorder +
                    link(1, 11) + link(12, 2) + link(3, 4) + link(3, 16, "paused") + "]") == NoiseRoute::Active);
         const std::string builtinRnn = R"json(,
             {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_capture"}}},
@@ -2322,7 +2324,8 @@ int runOverlay(const Options& options) {
      */
     const auto viewingLive = [&]() {
         const std::string& key = panel.viewedOutputKey();
-        return !key.empty() && key == outputSync.activeKey() && key == state.devices.defaultOutputKey;
+        return state.devices.defaultsKnown && !key.empty() && key == outputSync.activeKey() &&
+               key == state.devices.defaultOutputKey;
     };
     const auto writeViewed = [&](MicCommand command) {
         command.outputKey = panel.viewedOutputKey();

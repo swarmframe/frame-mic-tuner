@@ -312,13 +312,12 @@ local function recording_routes ()
         end
       end
       local target = by_name[node.target] or by_serial[node.target]
-      if tracks_frame or (not incoming and (frame_recorders[node.serial] or
-          frame_route_source (target and target.name or node.target) or
-          (node.autoconnect and not node.target))) then
-        if active or node.node:get_state () == "running" or (not incoming and frame_recorders[node.serial]) then
-          current[node.serial] = true
-        end
-        if not incoming or current[node.serial] then monitored[#monitored + 1] = incoming or {} end
+      local reconnecting = not incoming and frame_recorders[node.serial]
+      local recording = active or node.node:get_state () == "running" or reconnecting
+      if recording and (tracks_frame or (not incoming and (reconnecting or
+          frame_route_source (target and target.name or node.target) or (node.autoconnect and not node.target)))) then
+        current[node.serial] = true
+        monitored[#monitored + 1] = incoming or {}
       end
     end
   end

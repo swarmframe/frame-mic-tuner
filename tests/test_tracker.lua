@@ -132,11 +132,20 @@ link (raw, "frame_mic_ec_capture")
 link ("frame_mic_ec_source", loopback)
 link (mic, "recorder")
 link ("frame_mic_ec_filter_chain_playback", "speaker")
+add_node ("idle-default", "Stream/Input/Audio")
+audio.objects[ids["idle-default"]].state = "suspended"
+add_node ("idle-targeted", "Stream/Input/Audio", nil, false, mic)
+audio.objects[ids["idle-targeted"]].state = "suspended"
 advance (250)
 assert (ready == "true", "a complete recording path should pass the startup check")
-advance (1000)
+advance (2000)
+assert (enabled ("frame_mic_ec_source") and enabled ("eq_source"), "idle streams must not trigger filter fallback")
 logged ("event=tracker.ready", 1)
 logged ("event=route.verified recorders=1", 1)
+for _, name in ipairs ({ "idle-default", "idle-targeted" }) do
+  streams:remove (ids[name])
+  audio:remove (ids[name])
+end
 
 audio:remove (ids.frame_mic_ec_sink)
 filters:remove (ids.frame_mic_ec_sink)
