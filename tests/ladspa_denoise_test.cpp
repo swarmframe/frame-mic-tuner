@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -376,6 +377,53 @@ void checkFftSubBassVoice(const char* v2) {
             "FFT-v2 removed the fundamental of a low voice over stationary sub-bass");
 }
 
+void checkFftRumblingAirflow(const char* v2) {
+    for (unsigned seed : {167u, 803u}) {
+        auto airflow = whiteNoise(7 * kRate, 1.0f, seed);
+        shapeNoise(airflow, 26);
+        setRms(airflow, 0.0025f);
+        auto noise = whiteNoise(airflow.size(), 0.00025f, seed + 1);
+        auto mouth = whiteNoise(airflow.size(), 1.0f, seed + 2);
+        shapeNoise(mouth, 480, true);
+        shapeNoise(mouth, 1900);
+        setRms(mouth, 0.0010f);
+        auto mix = noise;
+        Audio voice(mix.size());
+        Audio suction(mix.size());
+        double motorPhase = 0;
+        double voicePhase = 0;
+        constexpr int stop = 6 * kRate;
+        for (int i = 0; i < stop; ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            motorPhase += 2 * kPi * (55.7 + 0.16 * std::sin(2 * kPi * 0.75 * time)) / kRate;
+            const double motorLevel = 0.0040 * (1.0 + 0.22 * std::sin(2 * kPi * 1.3 * time));
+            noise[i] += airflow[i] + static_cast<float>(motorLevel * std::sin(motorPhase));
+            if (time >= 3.2 && time < 4.6) {
+                voicePhase += 2 * kPi * (82 + 4 * std::sin(2 * kPi * 2.7 * time)) / kRate;
+                const double envelope = std::min({1.0, (time - 3.2) / 0.07, (4.6 - time) / 0.11});
+                for (int harmonic = 1; harmonic <= 5; ++harmonic) {
+                    voice[i] += static_cast<float>(0.0012 * envelope * std::sin(harmonic * voicePhase) / harmonic);
+                }
+            }
+            if (time >= 4.9 && time < 5.3) {
+                const double envelope = std::min({1.0, (time - 4.9) / 0.03, (5.3 - time) / 0.09});
+                suction[i] = static_cast<float>(mouth[i] * envelope);
+            }
+            mix[i] = noise[i] + voice[i] + suction[i];
+        }
+        std::fill(mix.begin() + stop, mix.end(), 0.0f);
+        const auto output = process(v2, mix, 137);
+        require(level(noise, output, 2.0, 3.1) < -12, "FFT-v2 retained rumbling airflow");
+        require(level(voice, output, 3.4, 4.4, true) > -7, "FFT-v2 suppressed a quiet low voice above a rumbling bed");
+        require(level(suction, output, 4.95, 5.23, true) > -6,
+                "FFT-v2 suppressed a low-level mouth sound above a rumbling bed");
+        require(level(noise, output, 5.42, 5.85) < -12, "FFT-v2 reopened rumbling airflow after foreground");
+        require(std::all_of(output.audio.begin() + stop + kRate / 5 + output.delay, output.audio.end(),
+                           [](float sample) { return std::abs(sample) <= 1e-12f; }),
+                "FFT-v2 rumble removal rang after the source muted");
+    }
+}
+
 void checkFftImpulseRecovery(const char* v2) {
     const auto noise = whiteNoise(3 * kRate, 0.002f, 225);
     const auto pulse = whiteNoise(noise.size(), 0.20f, 228);
@@ -395,6 +443,99 @@ void checkFftImpulseRecovery(const char* v2) {
             require(level(noise, output, time + 0.05, time + 0.20) < -16,
                     "FFT-v2 reopened background after a short isolated transient");
         }
+    }
+}
+
+void checkFftDriftingFanWithMouthClick(const char* v2) {
+    std::array<float, 7> harmonics;
+    for (std::size_t h = 0; h < harmonics.size(); ++h) {
+        harmonics[h] = static_cast<float>(0.010 / std::pow(h + 1, 1.3));
+    }
+    for (unsigned seed : {23u, 342u, 421u}) {
+        auto air = whiteNoise(6 * kRate, 1.0f, seed);
+        shapeNoise(air, 60, true);
+        shapeNoise(air, 700);
+        setRms(air, 0.003f);
+        auto hiss = whiteNoise(air.size(), 1.0f, seed + 1);
+        shapeNoise(hiss, 700, true);
+        shapeNoise(hiss, 6500);
+        setRms(hiss, 0.0008f);
+        auto jet = whiteNoise(air.size(), 1.0f, seed + 2);
+        shapeNoise(jet, 1100, true);
+        shapeNoise(jet, 7100);
+        setRms(jet, 0.008f);
+
+        Audio noise(air.size());
+        Audio click(noise.size());
+        auto mix = noise;
+        constexpr int start = 4 * kRate + 201;
+        constexpr int length = 336;
+        double phase = 0;
+        for (std::size_t i = 0; i < noise.size(); ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            phase += 2 * kPi * (143 + 0.9 * std::sin(2 * kPi * 0.8 * time)) / kRate;
+            noise[i] = air[i] + hiss[i];
+            for (std::size_t h = 0; h < harmonics.size(); ++h) {
+                const double harmonic = h + 1;
+                noise[i] += static_cast<float>(harmonics[h] * std::sin(harmonic * (phase + 0.27 * harmonic)));
+            }
+            if (i >= start && i < start + length) {
+                const double offset = static_cast<double>(i - start);
+                const double envelope = std::min({1.0, offset / 43, (length - offset) / 144});
+                click[i] = static_cast<float>(jet[i] * envelope);
+            }
+            mix[i] = noise[i] + click[i];
+        }
+        const auto output = process(v2, mix, 137);
+        require(level(noise, output, 2.5, 3.8) < -14, "FFT-v2 retained a slightly drifting fan");
+        const double onset = static_cast<double>(start) / kRate;
+        require(level(click, output, onset, onset + 0.007, true) > -6,
+                "FFT-v2 lost a faint mouth click over a fan");
+        require(level(noise, output, onset - 0.010, onset + 0.025, true) < -10,
+                "FFT-v2 let a faint mouth click reopen the fan");
+        require(level(noise, output, 4.15, 4.5) < -14, "FFT-v2 stopped tracking a fan after a mouth click");
+
+        const auto restarted = process(v2, mix, 513, 20, kRate, true, &mix);
+        require(restarted.audio == output.audio, "FFT-v2 motor tracking depends on activation history or host buffers");
+    }
+}
+
+void checkFftQuietBreathBesideFan(const char* v2) {
+    constexpr int start = 3 * kRate;
+    constexpr int length = 39 * kRate / 100;
+    for (unsigned seed : {347u, 856u, 912u}) {
+        auto noise = whiteNoise(6 * kRate, 0.0006f, seed);
+        auto air = whiteNoise(noise.size(), 1.0f, seed + 1);
+        shapeNoise(air, 80, true);
+        shapeNoise(air, 930);
+        setRms(air, 0.0021f);
+        auto breath = whiteNoise(noise.size(), 1.0f, seed + 2);
+        shapeNoise(breath, 290, true);
+        shapeNoise(breath, 680);
+        setRms(breath, 0.0016f);
+
+        auto mix = noise;
+        double phase = 0;
+        for (std::size_t i = 0; i < mix.size(); ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            phase += 2 * kPi * (154.0 + 0.72 * std::sin(2 * kPi * 0.45 * time)) / kRate;
+            noise[i] += air[i] + static_cast<float>(0.005 * std::sin(phase));
+            if (i >= start && i < start + length) {
+                const double offset = static_cast<double>(i - start) / kRate;
+                const double envelope = std::min({1.0, offset / 0.06, (0.39 - offset) / 0.10});
+                breath[i] *= static_cast<float>(envelope);
+            } else {
+                breath[i] = 0;
+            }
+            mix[i] = noise[i] + breath[i];
+        }
+        const auto output = process(v2, mix, 137);
+        require(level(breath, output, 3.0, 3.39, true) > -10,
+                "FFT-v2 obscured a quiet breath next to a fan");
+        require(level(noise, output, 3.0, 3.39, true) < -15,
+                "FFT-v2 opened the fan band during a quiet breath");
+        require(level(noise, output, 3.65, 4.75) < -17,
+                "FFT-v2 left the floor open after a quiet breath");
     }
 }
 
@@ -584,7 +725,10 @@ int main(int argc, char** argv) {
         checkFftUnvoicedStart(argv[2]);
         checkFftNoiseDrop(argv[2]);
         checkFftSubBassVoice(argv[2]);
+        checkFftRumblingAirflow(argv[2]);
         checkFftImpulseRecovery(argv[2]);
+        checkFftDriftingFanWithMouthClick(argv[2]);
+        checkFftQuietBreathBesideFan(argv[2]);
         checkFftStationaryPeaks(argv[2]);
         checkFftHarmonicHum(argv[2]);
         checkFftColoredNoiseStep(argv[2]);

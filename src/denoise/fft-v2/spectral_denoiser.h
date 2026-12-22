@@ -20,6 +20,11 @@ private:
     static constexpr int kMaxBands = 8;
     static constexpr int kPitchSamples = 512;
     static constexpr int kBassPitchSamples = 1024;
+    static constexpr int kCoherentHistory = 8;
+    static constexpr int kCoherentBins = 128;
+    static constexpr int kLowestRumbleHz = 34;
+    static constexpr int kHighestRumbleHz = 63;
+    static constexpr int kRumbleFrequencies = kHighestRumbleHz - kLowestRumbleHz + 3;
     using Bins = std::array<float, kMaxBins>;
     using Bands = std::array<float, kMaxBands>;
     using BandFlags = std::array<bool, kMaxBands>;
@@ -29,11 +34,34 @@ private:
         int age = 0;
     };
 
+    struct CoherentBin {
+        std::array<std::complex<float>, kCoherentHistory> history = {};
+        std::complex<float> advance = {};
+        std::complex<float> averageAdvance = {};
+        std::complex<float> longAdvance = {};
+        std::complex<float> estimate = {};
+        float recentPower = 0;
+        float power = 0;
+        float longPower = 0;
+        float evidence = 0;
+    };
+
     struct HumLine {
         double feedback = 0;
         double delay1 = 0;
         double delay2 = 0;
         float power = 0;
+
+        double filter(float input, double feed, double decay) noexcept;
+    };
+
+    struct RumbleTone {
+        HumLine line;
+        float frequency = 0;
+        float gain = 0;
+        int confirmations = 0;
+        int misses = 0;
+        bool active = false;
     };
     struct HumFamily {
         std::array<HumLine, 4> lines;
@@ -42,6 +70,8 @@ private:
     };
 
     void processFrame() noexcept;
+    void reduceCoherentNoise(bool transient) noexcept;
+    void applyTransientGains() noexcept;
     void fft(bool inverse) noexcept;
     void resetNoiseEstimator() noexcept;
     void updateGains(bool completeLevelDrop) noexcept;
@@ -54,6 +84,8 @@ private:
     void adaptNoiseBands(const Bins& tone, float power, const BandFlags& protectedBands) noexcept;
     float noiseFloorAt(int bin) const noexcept;
     void suppressStationarySubBass(Bins& stationary) noexcept;
+    void trackRumbleTone() noexcept;
+    void removeRumbleTone() noexcept;
     void suppressStationaryHarmonics(Bins& stationary) noexcept;
     void removeMainsHum() noexcept;
     void resetMainsHum() noexcept;
@@ -82,8 +114,11 @@ private:
     int bassMinLag_;
     int bassMaxLag_;
     int humHoldHops_;
+    int coherentDelay_;
     int numNoiseBands_ = 0;
+    int detailRadius_;
     float smoothStep_;
+    float shortPowerStep_;
     float slowRise_;
     float fastRise_;
     float openStep_;
@@ -95,6 +130,10 @@ private:
     float onsetThresholdScale_;
     float pitchLowPassStep_;
     float humPowerStep_;
+    float coherentPhaseStep_;
+    float coherentEvidenceStep_;
+    float coherentLearnStep_;
+    float coherentRise_;
     double humFeed_ = 0;
     double humDecay_ = 0;
 
@@ -109,11 +148,15 @@ private:
     std::array<int, kMaxFrame> bitReverse_;
     std::array<Bins, kHistory> history_;
     Bins smoothed_;
+    Bins shortPower_;
+    Bins previousLocalRatio_;
     Bins noise_;
     Bins localFloor_;
     Bins gain_;
     Bins linePersistence_;
     Bins lineShape_;
+    std::array<CoherentBin, kCoherentBins> coherentBins_;
+    std::array<bool, kCoherentHistory> coherentFrameValid_;
     Bands bandLevel_;
     Bands bandBaseline_;
     std::array<int, kMaxBands + 1> noiseBandEdges_;
@@ -121,7 +164,10 @@ private:
     std::array<UnvoicedBand, kMaxBands> unvoicedBands_;
     std::array<float, kPitchSamples> pitchSignal_;
     std::array<float, kBassPitchSamples> bassPitchSignal_;
+    std::array<float, kBassPitchSamples> rumbleWindow_;
+    std::array<float, kRumbleFrequencies> rumbleFeedback_;
     std::array<HumFamily, 2> hum_;
+    RumbleTone rumbleTone_;
     float humReference_ = 0;
     float pitchSum_ = 0;
     float pitchLow_ = 0;
@@ -135,10 +181,14 @@ private:
     float bassFilterDelay2_ = 0;
     float subBassLevel_ = 0;
     float subBassPersistence_ = 0;
+    float rumbleBedPersistence_ = 0;
     float stationaryPitchHz_ = 0;
+    float motorPresence_ = 0;
+    float stableMotorPresence_ = 0;
     int stationaryPitchBlocks_ = 0;
     float confirmedStationaryPitchHz_ = 0;
     int stationaryPitchMemoryBlocks_ = 0;
+    int coherentPosition_ = 0;
     int pitchCount_ = 0;
     int pitchPosition_ = 0;
     int bassPosition_ = 0;
