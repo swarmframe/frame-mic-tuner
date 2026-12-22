@@ -1,6 +1,6 @@
 // 声のチェック: アプリに届く最終の音（既定の入力）を最大 10 秒録って、メモリの中に 5 件まで残し、既定の出力で再生する。
 // libpipewire-0.3 の pw_stream をアプリの中で使う（pw-record / pw-play は使わない）。PipeWire のループは専用のスレッド。
-// 音声はメモリの中だけ。ディスクにもログにも書かない。
+// 音声は、履歴から明示的にエクスポートしたときだけディスクに書く。
 #pragma once
 
 #include "mic_state.h"
@@ -30,6 +30,7 @@ struct VoiceClip {
     bool echo = false;
     bool gain = true;             ///< 録ったときにエコー除去の自動音量調整がかかっていたか（オフでも、自動音量調整なしの方が動いていなければ true）
     NoiseMode noiseMode = NoiseMode::Off;
+    bool noiseKnown = false;
     bool nsParamsKnown = false;   ///< 録ったときのノイズ除去の強さが読めていたか
     double nsVad = 0.0;           ///< 判定の厳しさ（%）
     double nsGrace = 0.0;         ///< 余韻（ms）
@@ -38,6 +39,7 @@ struct VoiceClip {
     bool outputKnown = false;     ///< 録ったときの音の出口が分かっているか
     bool outputSpeaker = false;   ///< その出口が Frame のスピーカーか
     std::string outputName;       ///< その出口の機器の名前（Frame のスピーカーのときは使わない）
+    bool inputKnown = false;
     bool externalMic = false;     ///< 外付けのマイクで録った（エコー除去・ノイズ除去はかかっていない）
     std::string micName;          ///< そのマイクの機器の名前
     std::vector<int16_t> samples;  ///< mono・int16・kVoiceRate
@@ -53,6 +55,7 @@ enum class VoiceError {
     None,
     Record,  ///< 録音を始められない・途中で止まった
     Play,    ///< 再生できない
+    Export,  ///< WAV を保存できない
 };
 
 /** 描画用の写し。 */
@@ -65,6 +68,7 @@ struct VoiceView {
     double playSec = 0.0;      ///< 再生位置（秒）
     std::vector<std::shared_ptr<const VoiceClip>> clips;  ///< 新しい順
     VoiceError error = VoiceError::None;
+    bool exported = false;
 };
 
 /**
@@ -98,6 +102,9 @@ public:
      * @return 始められたら true
      */
     bool play(uint64_t id);
+
+    /** Save an explicitly selected clip from the panel. */
+    void exportRecording(const VoiceClip& clip);
 
     /** 再生を止める。 */
     void stopPlayback();
@@ -134,6 +141,7 @@ public:
 private:
     pw_thread_loop* loop_ = nullptr;
     VoiceError error_ = VoiceError::None;
+    bool exported_ = false;
     std::deque<std::shared_ptr<const VoiceClip>> clips_;
     uint64_t nextId_ = 1;
 

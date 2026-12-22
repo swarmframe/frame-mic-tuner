@@ -2024,9 +2024,12 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
             strokeRounded(cr, bar, 7, kBorder, 1.5);
         }
     } else if (voice.error != VoiceError::None) {
-        const std::string message = voice.error == VoiceError::Record ? t.errRecord : t.errPlay;
+        const std::string message = voice.error == VoiceError::Record ? t.errRecord :
+                                    voice.error == VoiceError::Play ? t.errPlay : t.errExportWav;
         const double size = ui.fit(message, 15, 11, right - x, true);
         ui.text(x, lineBaseline, ui.ellipsize(message, size, right - x, true), size, rgb(kDangerText), true);
+    } else if (voice.exported) {
+        ui.text(x, lineBaseline, t.exportedWav, 15, rgb(kTextSoft), true);
     } else {
         const double size = ui.fit(t.voiceIdle, 14, 11, right - x);
         ui.text(x, lineBaseline, ui.ellipsize(t.voiceIdle, size, right - x), size, rgb(kTextMuted));
@@ -2093,7 +2096,8 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
 
         // 波形（3px の棒を 2px おき）。再生中は再生済みの部分をピンクに
         const double waveX = tx + textW + 14;
-        const double waveW = right - waveX;
+        const Rect exportButton {right - 124, cy - 24, 124, 48};
+        const double waveW = exportButton.x - 14 - waveX;
         const int bars = std::max(1, static_cast<int>((waveW + 2) / 5));
         const double playedX = playing ? waveX + waveW * std::clamp(voice.playSec / std::max(0.01, clip.seconds()), 0.0, 1.0)
                                        : waveX;
@@ -2108,6 +2112,8 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
             const double bh = std::max(6.0, amplitude * 44);
             fillRounded(cr, {bx, cy - bh / 2, 3, bh}, 1.5, playing && bx < playedX ? kAccent : kTextMuted);
         }
+        addButton({PanelAction::ExportRecording, index, std::to_string(clip.id)},
+                  frame_ui::drawButton(ui, exportButton, t.exportWav));
     }
 }
 

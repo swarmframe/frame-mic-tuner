@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/14b5e180-f417-4d90-85f5-6ba1dc573546
 - **Two tabs**. **Quick** has presets for earphones and Frame speakers. **Fine-tune** lets you switch echo cancellation and auto gain and choose **Off**, **Built-in RNN**, **FFT-Legacy**, **FFT-v2**, or **XiphRNN (experimental)**. The panel opens on the tab you used last.
 - **Signal path**: shows whether an app is using the mic and which filters the sound actually goes through (mic → EQ → echo cancellation → noise suppression or steady noise → apps), read from the live PipeWire links. **Auto gain** hangs under the echo cancellation step, because it runs inside it; on the Fine-tune tab, a line under the switches says it only works while echo cancellation is on.
 - **Mute**: the header shows "In use", "Not in use" or a red "Muted" (muted from Steam, `wpctl`, an aux button or anywhere else), and a **Mute** / **Unmute** button right next to it.
-- **Voice check**: records up to 10 seconds of the final sound that apps receive, keeps the last 5 recordings, and plays them back through the current output. Each recording shows the time, length, the output and setting it was made with (for example "AB13X · Echo cancel off") and a small waveform.
+- **Voice check**: records up to 10 seconds of the final sound apps receive, keeps the last 5 recordings in the panel, and plays them through the current output. Each clip can be exported as a WAV.
 - **Apps & updates** (button at the top right; a pink dot means there's something to look at): the running version, **Check now** and **Update**, the **Check for updates** switch, and the author's other Steam Frame apps. The one this app works with, frame-aux-shortcuts (toggles the mic mute with the aux button), is listed first; the others are one tap away. Installing opens the installer in Konsole after showing you the exact command.
 - Japanese, English, Simplified Chinese, German, French, Spanish and Italian UI. Text and controls meet WCAG 2.x AA contrast.
 
@@ -114,7 +114,7 @@ The application list, icons and update files use `~/.cache/frame-mic-tuner/` by 
 3. **Output** (top left): opens "Choose the output". Press a row to show that output's settings (you can change the settings of an output that isn't connected now; they are used when it comes back). **Play sound here** makes that output the default, as SteamVR's audio settings do. **Forget** deletes the remembered settings of an output that isn't connected. **Stop cut-off** (every row except the Frame's speakers) switches the inaudible tone for that output. Scroll with the stick or by dragging.
 4. **Mic** (next to Output): **Use this mic** picks the mic apps record from. With anything other than the Frame's built-in mic, echo cancellation and noise suppression don't apply, and the settings card offers **Use the built-in mic**.
 5. **Mute** / **Unmute** (top, next to the status): mutes or unmutes the default mic at once, without asking.
-6. **Voice check**: press **Record**, say something, and press **Stop** (it stops by itself after 10 seconds). Switch the setting, record again, and use ▶ on each row to compare. Recording stops as soon as you close the panel.
+6. **Voice check**: press **Record**, say something, and press **Stop** (it stops by itself after 10 seconds). Switch the setting, record again, and use ▶ on each row to compare. Select **Export WAV** on a row to save the clip. Recording stops as soon as you close the panel.
 7. **Start with SteamVR** (bottom row): turn it on to have the app start automatically with SteamVR from now on. You can also enable it with `./install.sh --autostart`.
 8. **Language**: the panel starts in your Steam Frame's language (Japanese, Simplified Chinese, German, French, Spanish or Italian when Steam is set to that language, English otherwise). Change it with the menu at the bottom left (日本語, English, 简体中文, Deutsch, Français, Español, Italiano); your choice is saved.
 9. **Quit**: press it twice, or hover over the Mic icon in the dashboard and choose Close.
@@ -173,9 +173,15 @@ A change made this way (or by an aux button) is noticed while the panel is open,
 - **The start of sounds is cut off with USB-C earphones**: turn on **Stop cut-off** for that output in **Output**. If it doesn't help, it doesn't work for that adapter, so turn it off again.
 - **"Couldn't open Konsole"** when installing another app: Konsole needs Developer Mode (Steam Settings → System → Enable Developer Mode).
 
+## Collect diagnostics from a computer
+
+Run `just logs` in the repository on your computer with Python 3 and OpenSSH installed. Enter the Steam Frame IP on the first run, then enter the `steamos` user's password at the OpenSSH prompt. The IP is saved to `temp/steam-frame-ip` after a successful collection. Run `just logs <new-ip>` to change it.
+
+Each run saves a bundle under `temp/logs/<UTC timestamp>/` with application and audio service logs, the PipeWire graph, WirePlumber settings, a sample of live audio node statistics, app configuration and install state, and previously exported WAVs in `recordings/`. See `manifest.json` for the collection results. To diagnose a live route, reproduce the issue and run the command while the microphone is still in use. The bundle is streamed over SSH without writing temporary files on the headset.
+
 ## Privacy
 
-- Voice check recordings are kept only in the app's memory. They are never written to disk or to logs, and never sent anywhere. They are gone when the app quits.
+- Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the devices, EC/AGC, noise mode, and available parameters at the start of recording. The headset keeps the 20 most recent exports and removes them on uninstall.
 - While it records, the panel shows "● Recording". Recording stops as soon as you close the panel.
 - The microphone may pick up the voices of people around you. Keep that in mind before recording.
 - To pick the default language it reads the `language` line of Steam's `~/.steam/registry.vdf` once at startup (read only).

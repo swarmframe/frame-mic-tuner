@@ -130,6 +130,9 @@ struct UiText {
     const char* noClips;           ///< 履歴が空
     const char* clipExternalFormat;///< 外付けのマイクで録った履歴（%s はマイクの短い名前）
     const char* unknownSetting;    ///< 録ったときの設定が分からない
+    const char* exportWav;
+    const char* exportedWav;
+    const char* errExportWav;
     // ---- 一番下の行の注意書き ----
     const char* footer;            ///< 押すとすぐ反映される旨
     const char* autostartMissing;  ///< ユニットファイルが無いときの説明

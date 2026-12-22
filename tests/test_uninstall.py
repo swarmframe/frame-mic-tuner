@@ -28,10 +28,11 @@ class UninstallTests(unittest.TestCase):
         self.config = self.paths["config"] / shared.APP / "config.json"
         self.dropin = shared.wp_dropin(self.paths["config"])
         self.denoise = self.paths["data"] / shared.APP / "frame-mic-denoise.conf"
+        self.recording = self.denoise.parent / "recordings/voice-example.wav"
         self.cache = self.paths["cache"] / shared.APP / "update.log"
         self.catalog = self.cache.parent / "apps.json"
         self.icon = self.cache.parent / "icons/companion.png"
-        for file in (self.script, self.installed, self.binary, self.config, self.denoise, self.cache,
+        for file in (self.script, self.installed, self.binary, self.config, self.denoise, self.recording, self.cache,
                      self.catalog, self.icon):
             self.write(file, "application file\n")
         self.write(self.dropin, "custom.frame-mic-tracker\n")
@@ -105,7 +106,7 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(guard.exists())
         self.assertFalse(marker.parent.exists())
         self.assertTrue(unrelated_guard.is_file())
-        for path in (self.script, self.installed, self.binary, self.config, self.dropin, self.denoise, self.cache,
+        for path in (self.script, self.installed, self.binary, self.config, self.dropin, self.denoise, self.recording, self.cache,
                      self.catalog, self.icon, self.state_path):
             self.assertFalse(path.exists(), str(path))
         self.assertLess(self.system_calls.index(("stop", shared.UPDATE)),

@@ -8,3 +8,7 @@ build:
 # Bump the app version in VERSION.
 up-version part="patch":
     python3 scripts/version.py bump -- {{quote(part)}}
+
+# Fetch Steam Frame diagnostics and exported WAVs into temp/logs.
+logs ip="":
+    python3 -B scripts/logs.py {{quote(ip)}}

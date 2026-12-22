@@ -1,5 +1,6 @@
 // 声のチェックの実装。
 #include "voice_check.h"
+#include "voice_export.h"
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
@@ -242,6 +243,7 @@ void VoiceCheck::destroyStream(pw_stream*& stream) {
 }
 
 bool VoiceCheck::startRecording(const MicState& settings, const std::function<bool()>& canRecord) {
+    exported_ = false;
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden()) return false;
     if (recordStream_ != nullptr) return true;
@@ -257,6 +259,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     // 自動音量調整なしの方は frame-mic-tuner-denoise.service のプロセスにある（そのプロセスが動いていなければ Valve のまま）
     pending_.gain = !(settings.gainKnown && !settings.gain && settings.echoKnown && settings.echo && settings.ownEchoKnown);
     pending_.noiseMode = settings.noiseMode();
+    pending_.noiseKnown = settings.noiseSelection > 0 || settings.nsKnown;
     pending_.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
     pending_.nsVad = settings.nsParams.vad;
     pending_.nsGrace = settings.nsParams.grace;
@@ -268,9 +271,10 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     const AudioEndpoint* input = devices.findInput(devices.defaultInputKey);
     pending_.outputKnown = !devices.defaultOutputKey.empty();
     pending_.outputSpeaker = isBuiltinSpeaker(devices.defaultOutputKey);
-    pending_.outputName = output != nullptr ? output->name : std::string();
-    pending_.externalMic = !devices.defaultInputKey.empty() && !isBuiltinMic(devices.defaultInputKey);
-    pending_.micName = input != nullptr ? input->name : std::string();
+    pending_.outputName = output != nullptr ? output->name : devices.defaultOutputKey;
+    pending_.inputKnown = !devices.defaultInputKey.empty();
+    pending_.externalMic = pending_.inputKnown && !isBuiltinMic(devices.defaultInputKey);
+    pending_.micName = input != nullptr ? input->name : devices.defaultInputKey;
     recordBuffer_.assign(static_cast<size_t>(kVoiceMaxSec * kVoiceRate), 0);
     recordCount_ = 0;
     recordSkip_ = static_cast<size_t>(kWarmupSec * kVoiceRate);
@@ -336,6 +340,7 @@ void VoiceCheck::stopRecording() {
 }
 
 bool VoiceCheck::play(uint64_t id) {
+    exported_ = false;
     stopRecording();
     stopPlayback();
     std::shared_ptr<const VoiceClip> clip;
@@ -427,10 +432,24 @@ bool VoiceCheck::update() {
     return changed;
 }
 
+void VoiceCheck::exportRecording(const VoiceClip& clip) {
+    try {
+        const auto path = exportVoiceWav(clip);
+        std::fprintf(stderr, "[voice] Exported WAV: %s\n", path.c_str());
+        error_ = VoiceError::None;
+        exported_ = true;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[voice] WAV export failed: %s\n", error.what());
+        error_ = VoiceError::Export;
+        exported_ = false;
+    }
+}
+
 VoiceView VoiceCheck::view() {
     VoiceView view;
     view.clips.assign(clips_.begin(), clips_.end());
     view.error = error_;
+    view.exported = exported_;
     if (loop_ == nullptr) return view;
     pw_thread_loop_lock(loop_);
     view.recording = recordStream_ != nullptr;

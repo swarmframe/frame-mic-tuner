@@ -2697,6 +2697,11 @@ int runOverlay(const Options& options) {
                 }
                 break;
             }
+            case PanelAction::ExportRecording:
+                if (vr.panelVisible() && hit.index >= 0 && hit.index < static_cast<int>(voiceView.clips.size()) &&
+                    hit.key == std::to_string(voiceView.clips[hit.index]->id))
+                    voice.exportRecording(*voiceView.clips[hit.index]);
+                break;
             case PanelAction::UpdateCheckNow:
                 std::fprintf(stderr, "[更新] 確認します\n");
                 updater.checkNow();

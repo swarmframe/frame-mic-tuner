@@ -53,6 +53,7 @@ enum class PanelAction {
     UseBuiltinMic,    ///< 「Frame 内蔵マイクに戻す」
     Record,           ///< 録音の開始・停止
     Play,             ///< 履歴の再生・停止（index = 履歴の何件目か。新しい順）
+    ExportRecording,  ///< Save one history row as WAV
     // ---- 重ねた画面 ----
     CloseOverlay,     ///< ✕（パネルの中で閉じる）
     OutputView,       ///< 出口の行: その出口の設定を表示する（key。パネルの中で切り替えて閉じる）
