@@ -387,14 +387,18 @@ def clean_wp_state(roots, state, mute_root):
     return sorted(resolved)
 
 
-def native_audio(objects):
+def native_audio_running(objects):
     settings = shared.metadata(objects, "sm-settings")
-    # WirePlumber can omit this metadata object when no preferences are saved.
-    persistent = shared.metadata(objects, "persistent-sm-settings") or {}
     filters_gone = not any(str(shared.node_props(obj).get("node.name", "")).startswith(("frame_mic_", shared.APP + "-"))
                            for obj in objects)
     return (live_audio_defaults(objects) and settings is not None and filters_gone
-            and not SETTINGS.intersection(settings) and not SETTINGS.intersection(persistent))
+            and not SETTINGS.intersection(settings))
+
+
+def native_audio(objects):
+    # Uninstall also verifies that WirePlumber no longer publishes the saved settings.
+    persistent = shared.metadata(objects, "persistent-sm-settings") or {}
+    return native_audio_running(objects) and not SETTINGS.intersection(persistent)
 
 
 def restore_audio(state):
@@ -703,7 +707,7 @@ def main():
             return 1
     if args.tracker_native:
         try:
-            shared.wait_for_graph(native_audio, "SteamOS audio after the tracker startup fallback", timeout=8)
+            shared.wait_for_graph(native_audio_running, "SteamOS audio after the tracker startup fallback", timeout=8)
         except (shared.OperationError, ValueError) as error:
             shared.log(f"frame-mic-diag level=warning event=tracker.native_recovery_failed detail={error}")
             return 1

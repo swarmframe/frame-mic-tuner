@@ -987,6 +987,19 @@ class UninstallTests(unittest.TestCase):
         objects.append({"info": {"props": {"node.name": "frame_mic_denoise_source"}}})
         self.assertFalse(removal.native_audio(objects))
 
+    def test_tracker_startup_fallback_accepts_saved_settings_when_native_audio_is_live(self):
+        objects = self.native_audio_graph()
+        saved_setting = {"subject": 0, "key": shared.NOISE_MODE_KEY, "value": 5}
+        objects[2]["metadata"].append(saved_setting)
+        with patch.object(sys, "argv", [str(self.script), "--tracker-native"]), \
+                patch.object(shared, "user_paths", return_value=(self.home, self.paths, self.state_path)), \
+                patch.object(shared, "graph", return_value=objects), \
+                patch.object(shared, "wait_for_graph", side_effect=self.check_graph):
+            self.assertEqual(removal.main(), 0)
+            self.assertFalse(removal.native_audio(objects))
+            objects[1]["metadata"].append(saved_setting)
+            self.assertEqual(removal.main(), 1)
+
     def test_uninstall_removes_plugins_and_unit_without_persistent_settings_metadata(self):
         objects = [obj for obj in self.native_audio_graph()
                    if obj.get("props", {}).get("metadata.name") != "persistent-sm-settings"]

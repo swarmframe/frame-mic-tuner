@@ -394,6 +394,7 @@ local function watch_recording_route ()
       bypass_ready_checks = bypass_ready_checks + 1
       if bypass_ready_checks == ROUTE_CONFIRM_CHECKS then
         bypass_filters, bypass_retry_recorders, bypass_ready_checks = false, frame_recorders, 0
+        ec_fallback, noise_fallback = false, false
         Log.notice ("frame-mic-diag level=notice event=route.retry reason=bypass_reconnected")
         apply_all ()
         return true

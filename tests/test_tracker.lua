@@ -175,21 +175,23 @@ add_node ("frame_mic_fft_v2_capture", "Audio/Sink", "fft")
 assert (enabled ("frame_mic_fft_v2_source") and not enabled ("ns_source"))
 audio:remove (ids.frame_mic_fft_v2_capture)
 assert (enabled ("ns_source") and settings["frame-mic.noise-mode"] == 4)
-set ("frame-mic.noise-mode", 1)
+add_node ("frame_mic_fft_v2_capture", "Audio/Sink", "fft")
 
 links:remove (loopback)
-advance (1000)
-assert (not enabled ("echo_cancel_source") and not enabled ("eq_source"), "a failed native relink should bypass")
+advance (2000)
+assert (not enabled ("echo_cancel_source") and not enabled ("eq_source") and not enabled ("ns_source"),
+    "a failed native relink should bypass")
 advance (2500)
 logged ("event=route.bypassed", 1)
 logged ("event=route.unverified", 1)
 link (raw, loopback)
 advance (1000)
-logged ("noise_fallback=none ec_fallback=link_failed bypass=true", 1)
-assert (enabled ("echo_cancel_source") and enabled ("eq_source"), "a stable bypass route should retry the filters")
+logged ("noise_fallback=link_failed ec_fallback=link_failed bypass=true", 1)
+assert (enabled ("frame_mic_ec_source") and enabled ("frame_mic_fft_v2_source"),
+    "a stable bypass route should retry both requested filters")
 
 links:remove (loopback)
-advance (1000)
+advance (2000)
 assert (not enabled ("echo_cancel_source") and not enabled ("eq_source"), "a failed retry should go back to bypass")
 link (raw, loopback)
 audio.objects[ids.recorder].state = "suspended"
@@ -203,10 +205,11 @@ assert (not enabled ("echo_cancel_source") and not enabled ("eq_source"), "the s
 add_node ("second-recorder", "Stream/Input/Audio", nil, false, mic)
 link (mic, "second-recorder")
 advance (1000)
-assert (enabled ("echo_cancel_source") and enabled ("eq_source"), "a new recorder should get its own retry")
+assert (enabled ("frame_mic_ec_source") and enabled ("frame_mic_fft_v2_source"),
+    "a new recorder should get its own retry")
 
 links:remove (loopback)
-advance (1000)
+advance (2000)
 link (raw, loopback)
 advance (2000)
 assert (not enabled ("echo_cancel_source"), "the second recorder's retry should also be bounded")
