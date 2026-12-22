@@ -118,7 +118,7 @@ The application list, icons and update files use `~/.cache/frame-mic-tuner/` by 
 7. **Start with SteamVR** (bottom row): turn it on to have the app start automatically with SteamVR from now on. You can also enable it with `./install.sh --autostart`.
 8. **Language**: the panel starts in your Steam Frame's language (Japanese, Simplified Chinese, German, French, Spanish or Italian when Steam is set to that language, English otherwise). Change it with the menu at the bottom left (日本語, English, 简体中文, Deutsch, Français, Español, Italiano); your choice is saved.
 9. **Quit**: press it twice, or hover over the Mic icon in the dashboard and choose Close.
-10. **Apps & updates** (top right; **← Mic settings** goes back). **This app** shows the running version, for example "Up to date (0.4.1)". **Check now** looks for a newer release right away (this works even if **Check for updates** is off).
+10. **Apps & updates** (top right; **← Mic settings** goes back). **This app** shows the running version. **Check now** looks for a newer release right away (this works even if **Check for updates** is off).
     - When one is available, the box gets an accent-colored border and says "Version X is available". Press **Update**; it asks "Update to X?" with **Cancel** and **Update** (the question goes away by itself after 3 seconds). Press **Update** again to start. The box then shows the progress ("Updating: Downloading", and so on).
     - The panel stays open and keeps running the old version while it installs. When it says "X is installed. Quit and start the app again to use it", press **Quit** twice and start the app again from **+** (or restart SteamVR), then **Close** the message if it's still shown. If the new version changed the WirePlumber script, restart the headset too (the box reminds you, and the update log says whether it changed).
     - If it says "This version can't be installed from here" (the release has no `SHA256SUMS` or no package), update by hand as described under Install; the box shows the release page.
@@ -203,7 +203,6 @@ Build on the headset:
 ```sh
 cmake -G Ninja -S . -B build && ninja -C build
 ./build/frame-mic-tuner --help
-scripts/package.sh   # release build: dist/frame-mic-tuner-<version>.tar.gz, dist/SHA256SUMS
 ```
 
 Useful options that don't need SteamVR: `--print`, `--set-ns-vad N` / `--set-ns-grace N` (apply a noise filter strength right away without saving it), `--set-steady on|off` and `--set-steady-db N` (switch Steady noise / apply its strength right away; the strength isn't saved), `--set-gain on|off` (switch the echo canceller's Auto gain), `--dump-png PATH` (render the panel, with `--fake-*` states for screenshots, such as `--fake-output`, `--fake-switched`, `--fake-external-mic`, `--fake-steady on`, `--fake-steady-missing`, `--fake-gain off`, `--fake-gain-missing`, `--fake-denoise-stopped`, `--fake-update STATE`, and `--view` / `--overlay` for the other screens), `--test-record 3` (record 3 seconds and play them back), `--contrast-report` (WCAG contrast of every color pair) and `--version`. Design notes, how the switch script works and test results are in [docs/DEVELOPMENT.ja.md](docs/DEVELOPMENT.ja.md) (Japanese).
@@ -214,13 +213,9 @@ Release builds keep the compiler's speed optimization and enable link-time optim
 
 ### Releasing
 
-`scripts/package.sh` runs the `verify.sh` of the three copies under `vendor/`, builds a Release binary, and writes `dist/frame-mic-tuner-<version>.tar.gz` and `dist/SHA256SUMS` (required for the panel's **Update** button to accept the release). It prints the command that creates the GitHub release (and its tag) with both files attached; write the release notes in a file outside the repository first:
+On macOS or Linux with Docker and `just` installed, run `just build`. It uses the same Linux ARM64 container as GitHub Actions, checks the vendored files, runs the C++ and Python tests, and writes `dist/frame-mic-tuner-<version>.tar.gz` and `dist/SHA256SUMS`. Copy the archive to the Steam Frame, extract it, and run `./install.sh` inside the extracted directory. The panel updater also needs `SHA256SUMS` attached to the release.
 
-```sh
-gh release create v<version> dist/frame-mic-tuner-<version>.tar.gz dist/SHA256SUMS --title v<version> --notes-file <release-notes-file>
-```
-
-Don't make it a draft or a prerelease: the panel looks at GitHub's latest release, which skips both.
+Run `just up-version major`, `just up-version minor`, or `just up-version patch` to bump the app version in the root `VERSION` file. The default is `patch`. Add a `## x.y.z (YYYY-MM-DD)` section with release changes to `CHANGELOG.md` and commit both files. Run **Build Release** manually in GitHub Actions with `version` set to the value in `VERSION`. The workflow validates the version and the changelog in the archive, then publishes both files with `vx.y.z` as the tag, title, and release notes. Select `prerelease` for a testing release, which GitHub excludes from latest-release checks.
 
 ## License
 

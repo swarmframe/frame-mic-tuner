@@ -39,10 +39,6 @@
 #include <thread>
 #include <vector>
 
-#ifndef FRAME_MIC_TUNER_VERSION
-#define FRAME_MIC_TUNER_VERSION "unknown"  // CMake を通さずにビルドしたとき
-#endif
-
 namespace {
 
 volatile std::sig_atomic_t gStopRequested = 0;

@@ -118,7 +118,7 @@ cd frame-mic-tuner
 7. **随 SteamVR 启动**（底部一行）：打开后，以后会随 SteamVR 自动启动。也可以用 `./install.sh --autostart` 启用。
 8. **语言**：面板一开始跟随 Steam Frame 的语言（Steam 设为日语、简体中文、德语、法语、西班牙语或意大利语时用该语言，否则用英语）。用左下角的菜单更改（日本語、English、简体中文、Deutsch、Français、Español、Italiano），选择会被保存。
 9. **退出**：按两次，或者把指针放在仪表盘的 Mic 图标上选择关闭。
-10. **应用与更新**（右上；**麦克风设置** 返回）。**本应用** 显示正在运行的版本，例如「已是最新（0.4.1）」。**立即检查** 会马上查找更新（**检查新版本** 关掉时也能用）。
+10. **应用与更新**（右上；**麦克风设置** 返回）。**本应用** 显示正在运行的版本。**立即检查** 会马上查找更新（**检查新版本** 关掉时也能用）。
     - 有新版本时，方框会出现强调色边框，并写着「有新版本 X」。按 **更新**，它会问「要更新到 X 吗？」，并给出 **取消** 和 **更新**（3 秒后问题会自己消失）。再按一次 **更新** 开始。方框随后显示进度（「更新中：正在下载」等）。
     - 安装过程中面板保持打开，继续运行旧版本。出现「已安装 X。重启应用后生效」后，按两次 **退出**，再从 **＋** 重新启动（重启 SteamVR 也一样）。如果那条提示还在，用 **关闭** 去掉。新版本如果改了 WirePlumber 脚本，也要重启头显（方框会提醒，更新日志会写明有没有改）。
     - 如果显示「这个版本不能从这里安装」（发布里没有 `SHA256SUMS` 或没有安装包），请按「安装」一节手动更新；方框会给出发布页。
@@ -203,7 +203,6 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 ```sh
 cmake -G Ninja -S . -B build && ninja -C build
 ./build/frame-mic-tuner --help
-scripts/package.sh   # 发布构建：dist/frame-mic-tuner-<version>.tar.gz、dist/SHA256SUMS
 ```
 
 不需要 SteamVR 的常用选项：`--print`、`--set-ns-vad N` / `--set-ns-grace N`（立刻应用降噪强度，不保存）、`--set-steady on|off` 和 `--set-steady-db N`（切换消除持续噪声 / 立刻应用其强度，强度不保存）、`--set-gain on|off`（切换回声消除的自动增益）、`--dump-png 路径`（把面板画成 PNG，可用 `--fake-output`、`--fake-switched`、`--fake-external-mic`、`--fake-steady on`、`--fake-steady-missing`、`--fake-gain off`、`--fake-gain-missing`、`--fake-denoise-stopped`、`--fake-update STATE` 等 `--fake-*` 做截图状态，并用 `--view` / `--overlay` 画其他画面）、`--test-record 3`（录 3 秒再播放）、`--contrast-report`（每一对颜色的 WCAG 对比度）和 `--version`。设计笔记、切换脚本的原理和测试结果在 [docs/DEVELOPMENT.ja.md](docs/DEVELOPMENT.ja.md)（日文）。
@@ -214,13 +213,9 @@ Release 构建保留编译器的速度优化，并在支持时启用链接时优
 
 ### 发布
 
-`scripts/package.sh` 会运行 `vendor/` 下三份副本的 `verify.sh`，以 Release 构建，并写出 `dist/frame-mic-tuner-<version>.tar.gz` 和 `dist/SHA256SUMS`（面板的 **更新** 要接受这个发布，这两样是必需的）。最后会打印一条命令，用来创建带这两个文件的 GitHub 发布（及其标签）。请先把发布说明写到仓库外面的文件里：
+在装有 Docker 和 `just` 的 macOS 或 Linux 上运行 `just build`。它使用与 GitHub Actions 相同的 Linux ARM64 容器，校验内置依赖，运行 C++ 和 Python 测试，并生成 `dist/frame-mic-tuner-<version>.tar.gz` 和 `dist/SHA256SUMS`。将安装包复制到 Steam Frame，解压后在目录内运行 `./install.sh`。面板更新还需要发布附件中的 `SHA256SUMS`。
 
-```sh
-gh release create v<version> dist/frame-mic-tuner-<version>.tar.gz dist/SHA256SUMS --title v<version> --notes-file <发布说明文件>
-```
-
-不要做成草稿或预发布：面板看的是 GitHub 的最新发布，这两种都不会被看到。
+运行 `just up-version major`、`just up-version minor` 或 `just up-version patch` 更新根目录 `VERSION` 中的应用版本号，省略参数时默认升级补丁版本。在 `CHANGELOG.md` 新增 `## x.y.z (YYYY-MM-DD)` 小节，写明本次改动并提交这两个文件。在 GitHub Actions 手动运行 **Build Release**，将 `version` 填为 `VERSION` 中的值。流程会检查版本和包内的更新记录，然后上传两个文件，标签、标题和发布说明均为 `vx.y.z`。测试版可勾选 `prerelease`，GitHub 的最新发布查询会跳过预发布。
 
 ## 许可证
 

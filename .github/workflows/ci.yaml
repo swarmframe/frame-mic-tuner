@@ -1,0 +1,111 @@
+name: Build Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version in x.y.z format without v. Must match the root VERSION file."
+        required: true
+        type: string
+      prerelease:
+        description: "Mark this release as a prerelease for testing."
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+
+jobs:
+  build:
+    name: Build Steam Frame ARM64
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version and changelog
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          version=$(python3 scripts/version.py check -- "$REQUESTED_VERSION")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up just
+        uses: extractions/setup-just@v3
+
+      - name: Cache C++ compilation
+        uses: actions/cache@v4
+        with:
+          path: build/ccache
+          key: frame-arm64-ccache-${{ hashFiles('scripts/steam-frame.Dockerfile') }}-${{ github.sha }}
+          restore-keys: frame-arm64-ccache-${{ hashFiles('scripts/steam-frame.Dockerfile') }}-
+
+      - name: Build and test
+        run: just build
+
+      - name: Check packaged changelog and checksum
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 scripts/version.py check --archive "dist/frame-mic-tuner-$VERSION.tar.gz" -- "$VERSION"
+          cd dist
+          sha256sum --check SHA256SUMS
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: steam-frame-release
+          path: |
+            dist/frame-mic-tuner-${{ steps.version.outputs.version }}.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      PRERELEASE: ${{ inputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release files
+        uses: actions/download-artifact@v4
+        with:
+          name: steam-frame-release
+          path: release-assets
+
+      - name: Create release
+        shell: bash
+        run: |
+          tag="v$VERSION"
+          tag_ref="refs/tags/$tag"
+          release_flags=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            release_flags+=(--prerelease)
+          fi
+
+          # gh uses an existing tag as-is, ignoring --target.
+          tag_refs=$(git ls-remote origin "$tag_ref" "$tag_ref^{}")
+          if [[ -n "$tag_refs" ]]; then
+            git fetch --no-tags origin "$tag_ref"
+            if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$GITHUB_SHA" ]]; then
+              echo "Tag $tag already points to a different commit." >&2
+              exit 1
+            fi
+            release_flags+=(--verify-tag)
+          fi
+
+          gh release create "$tag" "${release_flags[@]}" \
+            --target "$GITHUB_SHA" --title "$tag" --notes "$tag" \
+            "release-assets/frame-mic-tuner-$VERSION.tar.gz" release-assets/SHA256SUMS

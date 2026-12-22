@@ -341,7 +341,7 @@ tar --exclude=build --exclude=out --exclude=.git -cf - . | ssh steamos@<headset-
 ssh steamos@<headset-ip> 'cd ~/frame-mic-tuner && cmake -G Ninja -S . -B build && ninja -C build'
 ```
 
-実行ファイルは `build/frame-mic-tuner`。OpenVR ライブラリの場所は rpath に入っているので、別の場所にコピーしてもそのまま動く。`-Wall -Wextra` で警告ゼロ。版は `CMakeLists.txt` の `project(... VERSION ...)` で、`--version` で出る（`CHANGELOG.md` と合わせる）。
+実行ファイルは `build/frame-mic-tuner`。OpenVR ライブラリの場所は rpath に入っているので、別の場所にコピーしてもそのまま動く。`-Wall -Wextra` で警告ゼロ。版はリポジトリ直下の `VERSION` にあり、`--version` で確認できる（`CHANGELOG.md` と合わせる）。
 
 ## 手動で動かす
 

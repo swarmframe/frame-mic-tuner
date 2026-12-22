@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# リリースの tar.gz を作る。Steam Frame の上で実行する（本体の cairo・FreeType・PipeWire・SteamVR の OpenVR にリンクするため）。
+# Linux ARM64 でテストを実行し、Steam Frame 用のリリース tar.gz を作る。macOS / Linux では just build を使う。
 #   scripts/package.sh   → dist/frame-mic-tuner-<バージョン>.tar.gz, dist/SHA256SUMS
 # 中身: 実行ファイル、ノイズ除去のプラグイン（frame-mic-denoise.so）、install.sh（tar.gz からならビルドせずそのまま入れられる）、vendor/frame-updater/frame-update.sh
 # （install.sh が ~/.local/share/frame-mic-tuner/ に置く更新スクリプト）、contrib（WirePlumber・.desktop・.service・
@@ -9,12 +9,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 name="frame-mic-tuner"
-build_dir="build-release"
+build_dir="${FRAME_MIC_BUILD_DIR:-build-release}"
 
-if [[ "$(uname -m)" != "aarch64" ]]; then
-    echo "Run this on the Steam Frame (aarch64). This machine is $(uname -m)." >&2
+if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "aarch64" ]]; then
+    echo "Packaging requires Linux ARM64. Run just build to use Docker." >&2
     exit 1
 fi
+
+version="$(python3 scripts/version.py show)"
 
 # 同梱する vendor/frame-updater/ が、手で書き換えられていない・frame-updater 本体とずれていないかを確かめる
 sh vendor/frame-updater/verify.sh
@@ -24,8 +26,10 @@ sh vendor/frame-ui/verify.sh
 sh vendor/frame-apps/verify.sh
 
 # 開発用の build/ とは別のフォルダで、Release でビルドし直す
-cmake -G Ninja -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-cmake --build "$build_dir" --clean-first
+cmake -G Ninja -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build "$build_dir"
+ctest --test-dir "$build_dir" --output-on-failure
+python3 -B -m unittest discover -s tests
 
 # 安定版 SteamOS（glibc 2.39）でも起動するか: 要求する glibc の版が 2.38 を超えていたら止める
 # （ベータの Frame でビルドすると、関数によっては新しい版につながる。0.3.6 の前に log10f が GLIBC_2.43 になった）
@@ -45,9 +49,8 @@ for built in "$build_dir/$name" "$build_dir/frame-mic-denoise.so"; do
     echo "glibc: $(basename "$built") needs up to GLIBC_$need_glibc (allowed up to $max_glibc)"
 done
 
-version="$("$build_dir/$name" --version | awk '{print $2}')"
-if [[ -z "$version" || "$version" == "unknown" ]]; then
-    echo "Could not read the version from $build_dir/$name --version" >&2
+if [[ "$("$build_dir/$name" --version)" != "$name $version" ]]; then
+    echo "$build_dir/$name --version does not match VERSION ($version)." >&2
     exit 1
 fi
 
@@ -79,12 +82,4 @@ out="dist/$name-$version.tar.gz"
 # 持ち主の名前は入れない（uid 0 にそろえる）
 tar -C "$stage" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out" "$name"
 (cd dist && sha256sum "$(basename "$out")" > SHA256SUMS)
-echo
-tar -tzvf "$out"
-echo
-cat dist/SHA256SUMS
-echo
-echo "リリースにする（タグ v$version は gh release create が作る。リリースノートはリポジトリの外のファイルに書いて渡す）:"
-echo "  gh release create v$version $out dist/SHA256SUMS --title v$version --notes-file <リリースノートのファイル>"
-echo "下書き（--draft）・プレリリース（--prerelease）にはしない: パネルの更新は /releases/latest を見るので、見つけられなくなる。"
-echo "SHA256SUMS も必ず添付する（無いと更新ボタンから入れられず、手で更新してもらうことになる）。"
+echo "Created $out and dist/SHA256SUMS"

@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
-project(frame-mic-tuner VERSION 0.4.1 LANGUAGES CXX)
+set(version_file "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_file}")
+file(READ "${version_file}" app_version)
+string(STRIP "${app_version}" app_version)
+project(frame-mic-tuner VERSION "${app_version}" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,8 +66,8 @@ check_ipo_supported(RESULT FRAME_MIC_IPO_SUPPORTED OUTPUT FRAME_MIC_IPO_ERROR)
 if(FRAME_MIC_IPO_SUPPORTED)
   set_property(TARGET frame-mic-tuner PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 endif()
-# --version で出す版（CHANGELOG.md と合わせる）
-target_compile_definitions(frame-mic-tuner PRIVATE FRAME_MIC_TUNER_VERSION="${PROJECT_VERSION}")
+# --version、パネルの版表示、更新チェックで使う版
+set_property(SOURCE src/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS FRAME_MIC_TUNER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(frame-mic-tuner PRIVATE
   PkgConfig::CAIRO
   PkgConfig::FREETYPE
@@ -73,9 +77,9 @@ target_link_libraries(frame-mic-tuner PRIVATE
   Threads::Threads
   "${OPENVR_LIB_DIR}/libopenvr_api.so"
 )
-# 実行時も SteamVR 同梱のライブラリを使う
+# ビルドした実行ファイルをそのまま配布するので、最初からインストール時の RPATH を使う
 set_target_properties(frame-mic-tuner PROPERTIES
-  BUILD_RPATH "${OPENVR_LIB_DIR}"
+  BUILD_WITH_INSTALL_RPATH TRUE
   INSTALL_RPATH "${OPENVR_LIB_DIR}"
 )
 

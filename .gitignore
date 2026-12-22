@@ -1,4 +1,6 @@
 build/
+/build-release/
+/dist/
 out/
 *.log
 # Internal notes (legal pre-check); not part of the published repository.

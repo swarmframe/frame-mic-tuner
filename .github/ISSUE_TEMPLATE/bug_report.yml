@@ -20,7 +20,7 @@ body:
     attributes:
       label: Version / 版
       description: Shown in the panel's Apps & updates (top right), or run `~/.local/bin/frame-mic-tuner --version` on the Frame. / パネル右上の「アプリと更新」、または Frame で `~/.local/bin/frame-mic-tuner --version`
-      placeholder: "0.3.1"
+      placeholder: "x.y.z"
     validations:
       required: true
   - type: input
