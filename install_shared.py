@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -189,6 +190,15 @@ def metadata(objects, name):
     if entries is None:
         return None
     return {entry["key"]: entry.get("value") for entry in entries if entry.get("subject") == 0}
+
+
+def metadata_object_present(objects, name):
+    if metadata_entries(objects, name) is not None:
+        return True
+    # pw-dump can omit registered metadata objects that have no entries.
+    listing = run("pw-metadata", "--list", timeout=2).stdout
+    entry = re.compile(rf'Found "{re.escape(name)}" metadata [0-9]+')
+    return any(entry.fullmatch(line.strip()) for line in listing.splitlines())
 
 
 def node_props(obj):

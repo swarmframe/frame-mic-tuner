@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import stat
 import subprocess
@@ -87,11 +86,7 @@ def prepare_install(path, state, paths, source, panel_update=False):
 def tracker_install_compatible(objects):
     if not shared.tracker_graph_compatible(objects):
         return False
-    if shared.metadata_entries(objects, "filters") is not None:
-        return True
-    # pw-dump can omit empty metadata objects while the stock tracker is idle.
-    listing = shared.run("pw-metadata", "--list", timeout=2).stdout
-    if not any(re.fullmatch(r'Found "filters" metadata [0-9]+', line.strip()) for line in listing.splitlines()):
+    if not shared.metadata_object_present(objects, "filters"):
         raise shared.OperationError('PipeWire did not list the "filters" metadata object')
     return True
 

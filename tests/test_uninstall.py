@@ -780,6 +780,48 @@ class UninstallTests(unittest.TestCase):
         self.assertNotIn(("start", removal.PIPEWIRE_PULSE), self.system_calls)
         self.assertFalse(self.state_path.exists())
 
+    def test_uninstall_keeps_preexisting_optional_pulse_failures_from_blocking_a_retry(self):
+        units = (removal.PIPEWIRE_PULSE_SOCKET, removal.PIPEWIRE_PULSE)
+
+        def systemctl(*args, **kwargs):
+            if args[:2] == ("show", "--property=LoadState,ActiveState,ControlPID,MainPID") and args[-1] in units:
+                return SimpleNamespace(stdout="LoadState=loaded\nActiveState=failed\nControlPID=0\nMainPID=0\n")
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", systemctl), patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            with patch.object(removal, "verify_wp_state", side_effect=shared.OperationError("state check failed")):
+                with self.assertRaisesRegex(shared.OperationError, "state check failed"):
+                    self.run_uninstall()
+            state = shared.read_state(self.state_path)
+            self.assertEqual(state["preexisting_pulse_failures"], list(units))
+            self.assertFalse(state["pulse_socket_active"] or state["pulse_active"])
+            self.run_uninstall()
+
+        self.assertFalse(any(call in self.system_calls for unit in units
+                             for call in (("start", unit), ("stop", unit))))
+        self.assertFalse(self.state_path.exists())
+
+    def test_uninstall_rejects_a_new_pulse_failure_after_restoring_the_socket(self):
+        self.pulse_socket_active = True
+        listener_restored = False
+
+        def systemctl(*args, **kwargs):
+            nonlocal listener_restored
+            if args == ("start", removal.PIPEWIRE_PULSE_SOCKET):
+                listener_restored = True
+            if listener_restored and args == (
+                    "show", "--property=LoadState,ActiveState,ControlPID,MainPID", removal.PIPEWIRE_PULSE):
+                return SimpleNamespace(stdout="LoadState=loaded\nActiveState=failed\nControlPID=0\nMainPID=0\n")
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", systemctl), patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            with self.assertRaisesRegex(shared.OperationError, "Could not verify native audio service pipewire-pulse"):
+                self.run_uninstall()
+        state = shared.read_state(self.state_path)
+        self.assertEqual(state["preexisting_pulse_failures"], [])
+        self.assertFalse(state["pulse_active"] or state["audio_reloaded"])
+        self.assertTrue(self.installed.exists())
+
     def test_connected_microphone_restores_previous_mute_only_for_that_node(self):
         state = shared.make_state(False)
         state["mutes"]["source"] = {"name": "usb-mic", "file": None, "key": None,
@@ -1378,30 +1420,58 @@ class UninstallTests(unittest.TestCase):
                 shared.write_state(self.state_path, state)
                 with self.assertRaisesRegex(shared.OperationError, "Could not verify native SteamOS audio"):
                     self.run_uninstall()
-                self.assertEqual(shared.read_state(self.state_path)["mutes"]["microphone"], change)
+                pending = shared.read_state(self.state_path)
+                self.assertFalse(pending["audio_reloaded"])
+                self.assertEqual(pending["mutes"]["microphone"], change)
                 self.assertTrue(self.installed.is_file())
             mute.assert_not_called()
 
+            self.system_calls.clear()
             graph.return_value = objects
             mute.side_effect = [True, False]
             self.run_uninstall()
+            self.assertIn(("restart", removal.PIPEWIRE), self.system_calls)
             run.assert_called_once_with("wpctl", "set-mute", "10", "0")
         self.assertFalse(self.state_path.exists())
 
+    def test_uninstall_retries_if_restoring_preferences_fails_after_audio_verification(self):
+        state = shared.make_state(False)
+        state.update(audio_reloaded=True, uninstalling=True, vad=[23.0, 500.0])
+        shared.write_state(self.state_path, state)
+        self.dropin.unlink()
+        with patch.object(removal, "restore_audio", side_effect=shared.OperationError("PipeWire graph disappeared")):
+            with self.assertRaisesRegex(shared.OperationError, "PipeWire graph disappeared"):
+                self.run_uninstall()
+        pending = shared.read_state(self.state_path)
+        self.assertFalse(pending["audio_reloaded"])
+        self.assertEqual(pending["vad"], [23.0, 500.0])
+        self.assertNotIn(("restart", removal.PIPEWIRE), self.system_calls)
+        self.assertTrue(self.installed.exists())
+
+        with patch.object(removal, "restore_audio") as restore:
+            self.run_uninstall()
+        restore.assert_called_once()
+        self.assertIn(("restart", removal.PIPEWIRE), self.system_calls)
+        self.assertFalse(self.state_path.exists())
+
     def test_uninstall_requires_the_stock_filter_metadata_observed_before_install(self):
-        stock = {"props": {"metadata.name": shared.STEAMOS_FILTERS}, "metadata": []}
+        stock = {"props": {"metadata.name": shared.STEAMOS_FILTERS}, "metadata": [
+            {"subject": 0, "key": shared.FRAME_MIC, "value": {"ns": True, "aec": True}},
+        ]}
         objects = self.native_audio_graph()
         shared.write_state(self.state_path, shared.make_state(False, [*objects, stock]))
 
-        with patch.object(shared, "graph", return_value=objects) as graph, \
-                patch.object(shared, "wait_for_graph", self.check_graph):
+        with patch.object(shared, "graph", return_value=objects), \
+                patch.object(shared, "wait_for_graph", self.check_graph), patch.object(shared, "run") as registry:
+            registry.return_value.stdout = 'Found "filters" metadata 50\nFound "steamos-filters-other" metadata 79\n'
             with self.assertRaisesRegex(shared.OperationError, "Could not verify native SteamOS audio"):
                 self.run_uninstall()
             self.assertTrue(self.installed.exists())
             self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
 
-            graph.return_value = [*objects, stock]
+            registry.return_value.stdout = 'Found "filters" metadata 50\nFound "steamos-filters" metadata 78\n'
             self.run_uninstall()
+            registry.assert_called_with("pw-metadata", "--list", timeout=2)
         self.assertFalse(self.installed.exists())
 
     def test_uninstall_reloads_again_when_application_state_reappears_after_restart(self):

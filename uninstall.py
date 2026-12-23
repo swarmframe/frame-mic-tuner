@@ -272,21 +272,36 @@ def audio_unit_ready(unit, status):
             and (unit.endswith(".socket") or status["MainPID"].isdigit() and status["MainPID"] != "0"))
 
 
+def snapshot_pulse_state(state):
+    failed = []
+    for unit, key in PULSE_UNITS:
+        active = unit_status(unit)["ActiveState"]
+        if key not in state:
+            state[key] = (active in ("active", "activating", "reloading")
+                          or unit == PIPEWIRE_PULSE and active == "failed" and state["pulse_socket_active"])
+        if active == "failed":
+            failed.append(unit)
+    state["preexisting_pulse_failures"] = failed
+
+
 def verify_audio_services(state):
     required = {PIPEWIRE, shared.WIREPLUMBER}
+    known_failures = None
     if state is not None:
         required.update(unit for unit, key in PULSE_UNITS if state.get(key))
+        known_failures = set(state["preexisting_pulse_failures"])
     for unit in (PIPEWIRE, shared.WIREPLUMBER, PIPEWIRE_PULSE_SOCKET, PIPEWIRE_PULSE):
         status = unit_status(unit)
+        new_failure = known_failures is not None and status["ActiveState"] == "failed" and unit not in known_failures
         if ((unit in required and not audio_unit_ready(unit, status))
-                or status["ActiveState"] == "failed"):
+                or new_failure):
             raise shared.OperationError(f"Could not verify native audio service {unit}: {status}")
 
 
 def verify_audio_stack(state, description):
     expect_stock_filters = state is not None and state.get("stock_filter_metadata")
     shared.wait_for_graph(lambda objects: native_audio(objects) and (
-        not expect_stock_filters or shared.metadata(objects, shared.STEAMOS_FILTERS) is not None),
+        not expect_stock_filters or shared.metadata_object_present(objects, shared.STEAMOS_FILTERS)),
         description)
     verify_audio_services(state)
 
@@ -313,12 +328,6 @@ def start_audio_services(units):
 
 
 def reload_audio(state_path, state, state_roots, mute_root):
-    for unit, key in PULSE_UNITS:
-        if key not in state:
-            status = unit_status(unit)
-            state[key] = (status["ActiveState"] in ("active", "activating", "reloading")
-                          or unit == PIPEWIRE_PULSE and status["ActiveState"] == "failed"
-                          and state["pulse_socket_active"])
     # Older installs did not record stock filter metadata. Retain the expectation
     # when it can still be observed before the live audio graph is replaced.
     if "stock_filter_metadata" not in state:
@@ -747,6 +756,9 @@ def uninstall(home, state_path, current, script):
             shared.systemctl("show", "--property=Environment", "--value", shared.WIREPLUMBER).stdout)
         mute_root = shared.locations({**manager_env, **service_env}, home)["wp_state"]
         state_roots = {dirs["wp_state"] for dirs in roots} | {mute_root}
+        if state is not None and "preexisting_pulse_failures" not in state:
+            snapshot_pulse_state(state)
+            shared.write_state(state_path, state)
         if state is not None and not state["audio_reloaded"]:
             shared.log("Reloading SteamOS audio. Active games or streaming sessions may need to reconnect.")
             reload_audio(state_path, state, state_roots, mute_root)
@@ -768,11 +780,13 @@ def uninstall(home, state_path, current, script):
         remaining_files.discard(installed_script)
         verify_removed(files | trees | remaining_files | remaining_trees)
 
-        if state is not None:
-            if state["legacy"]:
-                shared.log("Legacy installation: settings changed before audio tracking was added cannot be reconstructed.")
-            restore_audio(state)
         try:
+            if state is not None:
+                if state["legacy"]:
+                    shared.log("Legacy installation: settings changed before audio tracking was added cannot be reconstructed.")
+                if state["mutes"] or state["vad"] is not None:
+                    verify_audio_stack(state, "native SteamOS audio before restoring preferences")
+                restore_audio(state)
             verify_audio_stack(state, "native SteamOS audio after cleanup")
             verify_wp_state(state_roots)
         except (shared.OperationError, OSError, ValueError):
