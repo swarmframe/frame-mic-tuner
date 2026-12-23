@@ -394,6 +394,9 @@ void parseSettingsList(const std::string& text, MicState& state);
  */
 MicState readMicState(bool withAutostart = true);
 
+/** Whether the active release was installed by the panel during this boot. */
+bool panelUpdateNeedsRestart();
+
 /**
  * 画面に出す中身が同じか（描き直しが要らないか）。
  * @param a 状態

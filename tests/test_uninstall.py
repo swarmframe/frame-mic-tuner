@@ -1170,6 +1170,36 @@ with open(sys.argv[1], "r+b") as source:
             self.assertEqual(self.install_package(update), 0)
             self.assertFalse(marker.exists())
 
+    def test_panel_update_restart_marker_follows_successful_activations_in_the_current_boot(self):
+        self.record_flat_fork_install()
+        boot = self.write(self.home / "boot_id", "update-boot\n")
+        update = self.fake_release(self.cache.parent / "update/2/files", "panel update")
+        manual = self.fake_release(self.home / "manual", "manual install")
+        marker = self.state_path.parent / "installations/current" / installer.PANEL_UPDATE_BOOT
+        publish = shared.atomic_write
+
+        def fail_launcher_write(path, *args, **kwargs):
+            if path == self.paths["data"] / f"applications/{shared.APP}.desktop":
+                raise OSError("launcher write failed")
+            publish(path, *args, **kwargs)
+
+        with patch.object(installer, "BOOT_ID", boot):
+            self.assertEqual(self.install_package(manual), 0)
+            self.assertFalse(marker.exists())
+            with patch.object(shared, "atomic_write", fail_launcher_write), self.assertRaisesRegex(
+                    OSError, "launcher write failed"):
+                self.install_package(update)
+            self.assertFalse(marker.exists())
+
+            self.assertEqual(self.install_package(update), 0)
+            self.assertEqual(marker.read_text(), "update-boot\n")
+            self.assertEqual(self.install_package(manual), 0)
+            self.assertEqual(marker.read_text(), "update-boot\n")
+
+            boot.write_text("next-boot\n")
+            self.assertEqual(self.install_package(manual), 0)
+            self.assertFalse(marker.exists())
+
     def test_install_replaces_legacy_launcher_symlink_with_a_file(self):
         self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")

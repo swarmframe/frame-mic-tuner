@@ -2331,7 +2331,8 @@ void MicPanel::drawUpdates(const frame_ui::Canvas& ui, const UiText& t, const Co
 // 一番下の行
 // ============================================================================
 
-void MicPanel::drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const MicState& state) {
+void MicPanel::drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model) {
+    const MicState& state = model.state;
     cairo_t* cr = ui.cr;
     const Rect r = kFooterRect;
     const double controlY = r.y + (frame_ui::kFooterRowH - frame_ui::kControlH) / 2;
@@ -2402,10 +2403,17 @@ void MicPanel::drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Con
     } else if (state.loaded && !autoEnabled) {
         note = state.autostart == Autostart::Missing ? t.autostartMissing : t.autostartUnknown;
     }
-    if (!note.empty()) {
-        const double size = ui.fit(note, frame_ui::kHintSize, 12, r.w, noteIsError);
-        ui.text(r.x, r.y + frame_ui::kFooterRowH + 8 + 15, ui.ellipsize(note, size, r.w, noteIsError), size,
-                rgb(noteIsError ? kDangerText : kTextMuted), noteIsError);
+    const double noteBaseline = r.y + frame_ui::kFooterRowH + 8 + 15;
+    const auto drawNote = [&](const std::string& text, double baseline, bool danger) {
+        const double size = ui.fit(text, frame_ui::kHintSize, 12, r.w, danger);
+        ui.text(r.x, baseline, ui.ellipsize(text, size, r.w, danger), size,
+                rgb(danger ? kDangerText : kTextMuted), danger);
+    };
+    if (model.updateNeedsRestart) {
+        drawNote(t.updateNeedsRestart, noteBaseline, true);
+        if (noteIsError) drawNote(note, noteBaseline + 20, true);
+    } else if (!note.empty()) {
+        drawNote(note, noteBaseline, noteIsError);
     }
 }
 
@@ -2732,7 +2740,7 @@ void MicPanel::render(const Config& config, const PanelModel& model) {
         drawUpdates(back, t, config, model);
     }
     drawHeader(back, t, model);
-    drawFooter(back, t, config, model.state);
+    drawFooter(back, t, config, model);
 
     if (modal) {
         languageOpen_ = false;

@@ -21,6 +21,7 @@ import install_shared as shared
 VALVE_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 FIRST_INSTALL_BOOT = "first-install-boot"
+PANEL_UPDATE_BOOT = "panel-update-boot"
 
 
 def check_install_conflict(home, paths, state_path, state):
@@ -273,23 +274,23 @@ def filters_ready(objects):
                for _, capture in required)
 
 
-def first_install_boot(current, binary):
+def read_boot_id(path):
     try:
-        boot_id = BOOT_ID.read_text(encoding="ascii").strip()
-        if binary.is_file():
-            with (current / FIRST_INSTALL_BOOT).open(encoding="utf-8") as marker:
-                if marker.readline().strip() != boot_id:
-                    return ""
+        with path.open(encoding="utf-8") as marker:
+            return marker.readline().strip()
     except (OSError, UnicodeError):
         return ""
-    return boot_id
 
 
-def activate_release(home, paths, release, source, autostart, denoise_changed, journal, destinations, known_destinations):
+def activate_release(home, paths, release, source, autostart, panel_update, denoise_changed,
+                     journal, destinations, known_destinations):
     store = release.parent
     current = store / "current"
     previous = store / "previous"
-    install_boot_id = first_install_boot(current, destinations[shared.APP])
+    boot_id = read_boot_id(BOOT_ID)
+    first_install = (not destinations[shared.APP].is_file() or
+                     read_boot_id(current / FIRST_INSTALL_BOOT) == boot_id)
+    update_pending = panel_update or read_boot_id(current / PANEL_UPDATE_BOOT) == boot_id
     unit_dir = paths["config"] / "systemd/user"
     guard = paths["config"] / shared.TRACKER_GUARD
     contrib = source / "contrib"
@@ -354,10 +355,12 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
         except (shared.OperationError, ValueError):
             objects = shared.wait_for_graph(lambda _: True, "the running PipeWire graph before activation", timeout=5)
         tracker_active = shared.tracker_ready(objects)
-        if install_boot_id and not tracker_active and policy != shared.NATIVE_POLICY:
-            # Keep the marker in the activated release so rollback and uninstall remove it with that release.
+        # Keep restart markers in the release so they follow activation and rollback.
+        if boot_id and first_install and not tracker_active and policy != shared.NATIVE_POLICY:
             fragment = shared.wp_dropin(paths["config"])
-            (release / FIRST_INSTALL_BOOT).write_text(f"{install_boot_id}\n{fragment}", encoding="utf-8")
+            (release / FIRST_INSTALL_BOOT).write_text(f"{boot_id}\n{fragment}", encoding="utf-8")
+        if boot_id and update_pending:
+            (release / PANEL_UPDATE_BOOT).write_text(f"{boot_id}\n", encoding="utf-8")
         sync_release(release)
         old_release = current.readlink()
         point_to(previous, old_release)
@@ -461,7 +464,7 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
                           for root in state["roots"]]
     shared.check_tracker_fragment(shared.wp_dropin(paths["config"]))
     # Older panel updaters may pass the original install arguments.
-    previous, policy = activate_release(home, paths, release, source, autostart and not panel_update,
+    previous, policy = activate_release(home, paths, release, source, autostart and not panel_update, panel_update,
                                         denoise_changed, journal, destinations, known_destinations)
     try:
         for old in store.glob("release-*"):

@@ -102,6 +102,7 @@ const UiText kEnglish = {
     "Export", "Delete", "WAV saved to %s", "Couldn’t export WAV",
     // Footer note
     "Changes apply at once and are remembered per output. Use Export to keep a WAV recording",
+    "Software updated. Restart the headset to enable some features.",
     "Autostart is not installed (run ./install.sh)", "Can't read the autostart state",
     // Errors
     "Read failed (wpctl)", "Mic switch is not installed (run ./install.sh, then reboot)",
@@ -185,6 +186,7 @@ const UiText kSimplifiedChinese = {
     "导出", "删除", "WAV已保存到 %s 目录", "无法导出 WAV",
     // 底部说明
     "各输出分别保存，即时生效。要保留 WAV 录音，请使用「导出」",
+    "软件已升级，部分功能需要重启后才能生效",
     "重新安装后可设置自启动", "无法读取自启动状态",
     // 错误
     "无法读取设置", "设置不可用，请重新安装并重启 Frame",

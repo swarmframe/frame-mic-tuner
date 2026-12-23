@@ -140,6 +140,7 @@ struct UiText {
     const char* errExportWav;
     // ---- 一番下の行の注意書き ----
     const char* footer;            ///< 押すとすぐ反映される旨
+    const char* updateNeedsRestart;
     const char* autostartMissing;  ///< ユニットファイルが無いときの説明
     const char* autostartUnknown;  ///< 状態を読めないときの説明
     // ---- 失敗 ----

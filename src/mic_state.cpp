@@ -543,24 +543,42 @@ void parseSettingsList(const std::string& text, MicState& state) {
 namespace {
 bool readOwnEchoPresent();  // 下（parseNodePresent のあと）で定義
 
-bool firstInstallNeedsRestart() {
-    namespace fs = std::filesystem;
-    const char* home = std::getenv("HOME");
-    if (home == nullptr || home[0] == '\0') return false;
-    const fs::path store = fs::path(home) / ".local/state/frame-mic-tuner/installations";
-    const fs::path current = store / "current";
-    std::error_code ec;
-    if (fs::exists(store / "pending-activation.json", ec) || ec) return false;
+namespace fs = std::filesystem;
 
-    std::ifstream marker(current / "first-install-boot");
+fs::path activeReleasePath() {
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || home[0] == '\0') return {};
+    const fs::path store = fs::path(home) / ".local/state/frame-mic-tuner/installations";
+    std::error_code ec;
+    if (fs::exists(store / "pending-activation.json", ec) || ec) return {};
+    return store / "current";
+}
+
+bool markerMatchesBoot(std::ifstream& marker) {
+    std::string markerBootId;
+    if (!std::getline(marker, markerBootId) || markerBootId.empty()) return false;
     std::ifstream boot("/proc/sys/kernel/random/boot_id");
-    std::string bootId, installBootId, fragment;
-    return std::getline(boot, bootId) && !bootId.empty() &&
-           std::getline(marker, installBootId) && installBootId == bootId &&
-           std::getline(marker, fragment, '\0') && !fragment.empty() &&
+    std::string bootId;
+    return std::getline(boot, bootId) && markerBootId == bootId;
+}
+
+bool firstInstallNeedsRestart() {
+    const fs::path current = activeReleasePath();
+    if (current.empty()) return false;
+    std::ifstream marker(current / "first-install-boot");
+    std::string fragment;
+    std::error_code ec;
+    return markerMatchesBoot(marker) && std::getline(marker, fragment, '\0') && !fragment.empty() &&
            fs::equivalent(fragment, current / "90-frame-mic.conf", ec);
 }
 }  // namespace
+
+bool panelUpdateNeedsRestart() {
+    const fs::path current = activeReleasePath();
+    if (current.empty()) return false;
+    std::ifstream marker(current / "panel-update-boot");
+    return markerMatchesBoot(marker);
+}
 
 MicState readMicState(bool withAutostart) {
     MicState state;

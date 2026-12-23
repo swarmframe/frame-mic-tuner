@@ -1110,6 +1110,8 @@ int runDumpPng(const Options& options) {
         }
         model.voice = fakeVoiceView(options);
         model.update = fakeUpdateStatus(options);
+        model.updateNeedsRestart = options.fake ? model.update.state == frame_updater::UpdateState::Installed
+                                                : panelUpdateNeedsRestart();
         if (options.fakeSwitched) {
             model.switchNotice = true;
             model.switchKey = model.activeOutputKey;
@@ -2321,6 +2323,7 @@ int runOverlay(const Options& options) {
     updaterConfig.assetPattern = kUpdateAssetPattern;
     frame_updater::UpdateChecker updater(updaterConfig);
     uint64_t drawnUpdateRevision = updater.revision();
+    bool updateNeedsRestart = panelUpdateNeedsRestart();
 
     // SteamVR を待つ
     std::string lastMessage;
@@ -2359,6 +2362,7 @@ int runOverlay(const Options& options) {
         model.state = state;
         model.voice = voice.view();
         model.update = updater.status();
+        model.updateNeedsRestart = updateNeedsRestart;
         model.activeOutputKey = outputSync.activeKey();
         model.switchNotice = outputSync.noticeApplied(state);
         model.switchKey = outputSync.notice().key;
@@ -2834,7 +2838,11 @@ int runOverlay(const Options& options) {
         if (events.panelWasHidden || (!visible && wasVisible)) closePanel();
 
         // 新しい版の確認・更新の状態を進める（見えていない間も。GitHub に行くのはスクリプトのキャッシュが切れたときだけ）
+        const auto previousUpdateState = updater.status().state;
         updater.tick(config.updateCheck);
+        if (!updateNeedsRestart && updater.status().state != previousUpdateState) {
+            updateNeedsRestart = panelUpdateNeedsRestart();
+        }
         if (updater.revision() != drawnUpdateRevision) dirty = true;
         // ワーカーの状態が変わったら写しを取り、出口の設定を合わせる（閉じている間も: 出口が変わったら、その出口の設定をかける）
         if (worker.version() != drawnVersion) {
