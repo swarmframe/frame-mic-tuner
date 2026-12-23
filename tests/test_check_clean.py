@@ -174,11 +174,20 @@ class CleanupCheckTests(unittest.TestCase):
         response = CompletedProcess([], 0, stdout=("Server Name: PulseAudio (on PipeWire 1.6.8)\n"
                                                    "Default Sink: speakers\nDefault Source: mic\n"))
         audit = check_frame_clean.Audit()
-        with patch.object(shared, "run", return_value=response) as command:
+        with (patch.object(shared, "run", return_value=response) as command,
+              patch.object(services.uninstall, "unit_status", return_value=active)):
             services.inspect_audio_units(audit, fields, {})
             services.inspect_pulse(audit, fields)
             command.assert_called_once_with("pactl", "--server=unix:/run/user/1000/pulse/native", "info")
         self.assertFalse(audit.health or audit.unknown)
+
+        audit = check_frame_clean.Audit()
+        stopped = {**active, "ActiveState": "inactive", "MainPID": "0"}
+        with (patch.object(shared, "run") as command,
+              patch.object(services.uninstall, "unit_status", side_effect=[active, stopped])):
+            services.inspect_pulse(audit, fields)
+            command.assert_not_called()
+        self.assertTrue(any("Skipped PulseAudio probe" in item for item in audit.unknown))
 
         fields[services.uninstall.PIPEWIRE_PULSE_SOCKET] = active
         audit = check_frame_clean.Audit()
@@ -255,6 +264,8 @@ class CleanupCheckTests(unittest.TestCase):
             for name in ("eq_source", "echo_cancel_source", "echo_cancel_sink", "ns_source")
         )]
         with (patch.object(check_frame_clean, "STOCK_TRACKER", Path(__file__)),
+              patch.object(check_frame_clean.uninstall, "unit_status",
+                           return_value={"LoadState": "loaded", "ActiveState": "active", "MainPID": "123"}),
               patch.object(shared, "graph", return_value=client),
               patch.object(check_frame_clean, "manager_graph", return_value=manager) as dump):
             audit = check_frame_clean.Audit()
@@ -271,6 +282,34 @@ class CleanupCheckTests(unittest.TestCase):
             check_frame_clean.inspect_audio(audit)
             self.assertTrue(audit.unknown)
             self.assertFalse(audit.residues)
+
+    def test_live_graph_probes_skip_a_stopped_service(self):
+        active = {"LoadState": "loaded", "ActiveState": "active", "MainPID": "123"}
+        inactive = {"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"}
+        module = check_frame_clean
+        with (patch.object(module, "STOCK_TRACKER", Path(__file__)),
+              patch.object(module.uninstall, "unit_status", side_effect=[active, active, inactive]),
+              patch.object(shared, "graph", return_value=[]) as graph,
+              patch.object(module, "manager_graph") as manager):
+            audit = module.Audit()
+            self.assertIsNone(module.inspect_audio(audit))
+            graph.assert_called_once()
+            manager.assert_not_called()
+            self.assertTrue(any("Skipped PipeWire manager graph check" in item for item in audit.unknown))
+        with (patch.object(module, "STOCK_TRACKER", Path(__file__)),
+              patch.object(module.uninstall, "unit_status", return_value=inactive),
+              patch.object(shared, "graph") as graph):
+            audit = module.Audit()
+            self.assertIsNone(module.inspect_audio(audit))
+            graph.assert_not_called()
+            self.assertTrue(any("Skipped live audio graph check" in item for item in audit.unknown))
+
+    def test_audio_stability_detects_a_changed_systemd_invocation(self):
+        audit = check_frame_clean.Audit()
+        before = {"ActiveState": "active", "MainPID": "123", "InvocationID": "first"}
+        with patch.object(check_frame_clean, "unit_properties", return_value={**before, "InvocationID": "second"}):
+            check_frame_clean.confirm_audio_stability(audit, {"pipewire.service": before})
+        self.assertTrue(any("changed state or restarted" in item for item in audit.unknown))
 
     def test_saved_audio_preferences_are_compared_to_recorded_values(self):
         audit = check_frame_clean.Audit()

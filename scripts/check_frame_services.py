@@ -52,6 +52,16 @@ def socket_ready(fields):
             and fields.get("SubState") in ("listening", "running") and bool(fields.get("Listen")))
 
 
+def probe_units_running(audit, probe, *units):
+    # Connecting to an idle activation socket can start its service.
+    for unit in units:
+        status = audit.attempt(f"Status before {probe} of {unit}", uninstall.unit_status, unit)
+        if status is None or not uninstall.audio_unit_ready(unit, status):
+            audit.unknown.add(f"Skipped {probe} because {unit} was not confirmed running")
+            return False
+    return True
+
+
 def inspect_audio_units(audit, fields, before):
     for unit in AUDIO_UNITS:
         current = fields.get(unit)
@@ -100,6 +110,8 @@ def inspect_pulse(audit, fields):
     match = re.search(r"(/\S+) \(Stream\)", socket.get("Listen", ""))
     if not match:
         audit.unknown.add("Could not identify the native PulseAudio Unix socket")
+        return
+    if not probe_units_running(audit, "PulseAudio probe", uninstall.PIPEWIRE, uninstall.PIPEWIRE_PULSE):
         return
     result = audit.attempt("PulseAudio compatibility endpoint", shared.run,
                            "pactl", f"--server=unix:{match[1]}", "info")

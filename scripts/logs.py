@@ -98,6 +98,8 @@ def save_headset_ip(address, saved):
 def headset_ssh(address):
     return [
         "ssh", "-T", "-o", "BatchMode=no", "-o", "ControlPath=none",
+        "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+        "-o", "PermitLocalCommand=no",
         "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
         "-o", "ServerAliveCountMax=3", "-o", "PubkeyAuthentication=no",
         "-o", "PreferredAuthentications=keyboard-interactive,password", f"steamos@{address}",

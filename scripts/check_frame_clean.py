@@ -308,7 +308,7 @@ def inspect_state(audit, roots, mute_root):
 
 def unit_properties(unit):
     properties = ("LoadState,ActiveState,SubState,MainPID,Result,UnitFileState,NeedDaemonReload,Listen,"
-                  "NRestarts,ActiveEnterTimestampMonotonic,"
+                  "NRestarts,InvocationID,ActiveEnterTimestampMonotonic,ActiveExitTimestampMonotonic,"
                   "FragmentPath,DropInPaths,Environment,EnvironmentFiles,ExecCondition,ExecStartPre,ExecStart,"
                   "ExecStartPost,ExecReload,ExecStop,ExecStopPost,Wants,WantedBy,Requires,RequiredBy,Requisite,"
                   "PartOf,ConsistsOf,BindsTo,BoundBy,Conflicts,OnFailure,OnSuccess,Triggers,TriggeredBy,"
@@ -383,7 +383,8 @@ def active_audio_files(audit, units):
 
 
 def confirm_audio_stability(audit, units):
-    keys = ("ActiveState", "SubState", "MainPID", "NRestarts", "ActiveEnterTimestampMonotonic")
+    keys = ("ActiveState", "SubState", "MainPID", "NRestarts", "InvocationID",
+            "ActiveEnterTimestampMonotonic", "ActiveExitTimestampMonotonic")
     stable = True
     for unit, before in units.items():
         after = audit.attempt(f"Final status of {unit}", unit_properties, unit)
@@ -419,10 +420,14 @@ def manager_graph():
 def inspect_audio(audit):
     if not STOCK_TRACKER.is_file():
         audit.unknown.add(f"SteamOS microphone tracker unavailable at {STOCK_TRACKER}")
+    if not services.probe_units_running(audit, "live audio graph check", uninstall.PIPEWIRE, shared.WIREPLUMBER):
+        return None
     client = shared.graph()
     inspect_graph(audit, client, "PipeWire")
     manager = client
     if shared.metadata_entries(client, "filters") is None:
+        if not services.probe_units_running(audit, "PipeWire manager graph check", uninstall.PIPEWIRE, shared.WIREPLUMBER):
+            return None
         manager = audit.attempt("PipeWire manager graph", manager_graph)
         if manager is not None:
             inspect_graph(audit, manager, "PipeWire manager")
@@ -465,9 +470,10 @@ def check_preferences(audit, objects, baseline, saved_mutes):
         readings = []
         node = shared.microphone(objects, name)
         if node is not None and (not key[1] or uninstall.mute_state_key(objects, node) == key):
-            muted = audit.attempt(f"Live mute for {name}", uninstall.mute_value, node["id"])
-            if muted is not None:
-                readings.append(("live input", muted))
+            if services.probe_units_running(audit, f"live mute check of {name}", uninstall.PIPEWIRE, shared.WIREPLUMBER):
+                muted = audit.attempt(f"Live mute for {name}", uninstall.mute_value, node["id"])
+                if muted is not None:
+                    readings.append(("live input", muted))
         for path, value in saved_mutes.get(key, ()):
             payload = audit.attempt(f"Saved mute in {path} for {name}", json.loads, value)
             if isinstance(payload, dict) and isinstance(payload.get("mute"), bool):
