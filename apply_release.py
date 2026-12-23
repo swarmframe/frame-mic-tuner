@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -83,6 +84,18 @@ def prepare_install(path, state, paths, source, panel_update=False):
     return state
 
 
+def tracker_install_compatible(objects):
+    if not shared.tracker_graph_compatible(objects):
+        return False
+    if shared.metadata_entries(objects, "filters") is not None:
+        return True
+    # pw-dump can omit empty metadata objects while the stock tracker is idle.
+    listing = shared.run("pw-metadata", "--list", timeout=2).stdout
+    if not any(re.fullmatch(r'Found "filters" metadata [0-9]+', line.strip()) for line in listing.splitlines()):
+        raise shared.OperationError('PipeWire did not list the "filters" metadata object')
+    return True
+
+
 def stage_tracker(source, paths):
     fragment = shared.wp_dropin(paths["config"])
     guard = paths["config"] / shared.TRACKER_GUARD
@@ -100,7 +113,7 @@ def stage_tracker(source, paths):
     try:
         if not VALVE_TRACKER.is_file():
             raise shared.OperationError("Valve's microphone tracker was not found")
-        shared.wait_for_graph(shared.tracker_graph_compatible, "the Steam Frame microphone filter layout", timeout=5)
+        shared.wait_for_graph(tracker_install_compatible, "the Steam Frame microphone filter layout", timeout=5)
         install_integration(guard, guard_text)
         shared.systemctl("daemon-reload")
         phases = ("ExecStartPre", "ExecStartPost", "ExecStopPost")
@@ -343,7 +356,10 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
             shared.wait_for_graph(filters_ready, f"the {shared.FILTER} PipeWire nodes", timeout=5)
         else:
             shared.systemctl("stop", shared.FILTER)
-            shared.log("Noise removal will start when the custom microphone tracker is ready.")
+            if policy == shared.NATIVE_POLICY:
+                shared.log("Custom noise removal is unavailable with the SteamOS microphone tracker.")
+            else:
+                shared.log("Noise removal will start when WirePlumber loads the custom microphone tracker.")
         launcher = destinations[desktop]
         shared.durable_mkdir(launcher.parent)
         shared.atomic_write(launcher, (release / desktop).read_text(encoding="utf-8"), mode=0o644)

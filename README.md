@@ -170,6 +170,10 @@ Each run saves a bundle under `temp/logs/<UTC timestamp>/` with application and 
 
 Start with `diagnostics/summary.json` for service status, the tracker's readiness flag, and the warnings observed during the collection window. `diagnostics/events.txt` lists up to 2,000 app-specific events from the past seven days of accessible journal history. A verified route confirms that active recording streams reach the built-in microphone through any selected custom filters. For a voice check, use the overlay PID and clip ID to follow the recording through playback and WAV export. Export events include the WAV filename.
 
+After uninstalling, run `just check-clean` on your computer. It shares `temp/steam-frame-ip` with `just logs` and accepts `just check-clean <new-ip>`. The read-only SSH check inspects installation and update files, processes, autostart, saved WirePlumber state, and the live PipeWire graph for default devices and native SteamOS microphone filters. Exit code `0` means the inspected scope passed, `1` means remnants or audio differences were found, and `2` means verification was incomplete.
+
+To compare historical paths, VAD and mute values, pass an `app/restore.json` collected with `just logs` before uninstalling the same installation on the same headset. Use `just check-clean "" temp/logs/<timestamp>/app/restore.json` to keep the cached IP. Source checkouts, downloaded archives and exported WAVs appear as related files. SteamOS manages shared log retention.
+
 ## Privacy
 
 - Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the output at the start of recording and the audio processing verified on the recording path. If the input or noise mode changes, or the route cannot be verified throughout the clip, the filename uses `mic-unknown` and `ns-unknown`. If only echo cancellation changes or cannot be confirmed, it uses `ec-unknown` and `agc-unknown`. The headset keeps the 20 most recent exports and removes them on uninstall.

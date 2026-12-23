@@ -238,8 +238,7 @@ def tracker_graph_compatible(objects):
     has_fallback_sink = "echo_cancel_fallback_sink" in filters
     standard_filters = {"eq_source", "echo_cancel_source", "echo_cancel_sink", "ns_source"}
     legacy_dsp = not has_fallback_source and "dsp_source" in filters
-    return (metadata(objects, "filters") is not None
-            and metadata(objects, "default") is not None
+    return (metadata(objects, "default") is not None
             and microphone(objects, FRAME_MIC) is not None
             and has_fallback_source == has_fallback_sink
             and (standard_filters <= filters or legacy_dsp))

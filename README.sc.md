@@ -170,6 +170,10 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 先看 `diagnostics/summary.json`，其中汇总了采集时的服务状态、tracker 就绪标记，以及采集窗口内出现过的警告。`diagnostics/events.txt` 保留最近七天系统日志中可读取的最多 2,000 条关键事件。路由验证确认正在录音的流能连到内置麦克风，并经过已选用的自定义滤镜。排查试录时，可以用面板进程 PID 和片段编号串起录音、回放和导出，导出事件里会附上 WAV 文件名。
 
+卸载后，在电脑上运行 `just check-clean`。它使用同一个 `temp/steam-frame-ip`，也接受 `just check-clean <新 IP>`。脚本通过 SSH 只读检查安装和更新残留、进程和自启、WirePlumber 的磁盘状态，以及 PipeWire 中的默认设备和 SteamOS 原生麦克风滤镜。退出码 `0` 表示检查范围内通过，`1` 表示发现残留或音频值有差异，`2` 表示无法完成验证。
+
+如有同一头显、同一次安装在卸载前用 `just logs` 保存的 `app/restore.json`，可运行 `just check-clean "" temp/logs/<时间戳>/app/restore.json`。空的 IP 参数复用缓存。这份记录可用于核对历史安装路径、VAD 和静音。源码、下载的压缩包和手动导出的 WAV 会作为相关文件提示。共享日志仍按系统规则保留。
+
 ## 隐私
 
 - 收音测试的录音默认只保存在内存中，退出应用后消失。手动导出的 48 kHz 单声道 WAV 存在 `~/.local/share/frame-mic-tuner/recordings/`。文件名包含录音开始时的输出设备，以及从实际录音链路确认的音频处理。如果录音中途更换了输入设备或降噪模式，或者有一段路由无法验证，文件名会标记为 `mic-unknown` 和 `ns-unknown`。如果只有回声消除发生变化或无法确认，文件名会标记为 `ec-unknown` 和 `agc-unknown`。头显保留最近导出的 20 条，卸载时会一起清理。

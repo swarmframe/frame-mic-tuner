@@ -147,7 +147,8 @@ def change_mute(path, muted):
 
 def tracker_start_ready(objects, pid):
     settings = shared.metadata(objects, "sm-settings")
-    if (settings is None or not LEGACY_SETTINGS <= settings.keys()
+    filters = shared.metadata_entries(objects, "filters")
+    if (settings is None or not LEGACY_SETTINGS <= settings.keys() or filters is None
             or not shared.tracker_ready(objects, pid) or not shared.tracker_graph_compatible(objects)):
         return False
 
@@ -178,7 +179,7 @@ def tracker_start_ready(objects, pid):
 
     # The Lua marker confirms the expected values. Verify that pw-dump can see
     # the boolean entries for the current node IDs, including newly added nodes.
-    observed = {entry.get("subject") for entry in shared.metadata_entries(objects, "filters")
+    observed = {entry.get("subject") for entry in filters
                 if entry.get("key") == "filter.smart.disabled"
                 and (isinstance(entry.get("value"), bool) or entry.get("value") in ("true", "false"))}
     return all(obj.get("id") in observed for obj in shared.tracker_filter_nodes(objects))
