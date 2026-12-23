@@ -98,7 +98,7 @@ const UiText kEnglish = {
     // Voice check
     "Voice check", "Record what apps hear, then compare", "Record", "Stop", "Recording", "s", "%.1f s · %.1f s left",
     "Record up to 10 s with the mic in use", "No recordings yet", "%s mic (no processing)", "Unknown setting",
-    "Export WAV", "WAV saved to the app’s recordings folder", "Couldn’t export WAV",
+    "Export WAV", "Delete", "WAV saved to %s", "Couldn’t export WAV",
     // Footer note
     "Changes apply at once and are remembered per output. Use Export WAV to keep a recording",
     "Autostart is not installed (run ./install.sh)", "Can't read the autostart state",
@@ -180,7 +180,7 @@ const UiText kSimplifiedChinese = {
     // 收音测试
     "收音测试", "录一段，听听收音效果", "录音", "停止", "录音中", "秒", "%.1f 秒 · 剩余 %.1f 秒",
     "按“录音”试录，最长 10 秒", "暂无录音", "%s 麦克风（未处理）", "设置未知",
-    "导出 WAV", "WAV 已保存到应用录音目录", "无法导出 WAV",
+    "导出 WAV", "删除", "WAV已保存到 %s 目录", "无法导出 WAV",
     // 底部说明
     "各输出分别保存，即时生效。要保留录音，请使用「导出 WAV」",
     "重新安装后可设置自启动", "无法读取自启动状态",

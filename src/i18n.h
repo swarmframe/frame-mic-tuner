@@ -133,7 +133,8 @@ struct UiText {
     const char* clipExternalFormat;///< 外付けのマイクで録った履歴（%s はマイクの短い名前）
     const char* unknownSetting;    ///< 録ったときの設定が分からない
     const char* exportWav;
-    const char* exportedWav;
+    const char* deleteRecording;
+    const char* exportedWavFormat;
     const char* errExportWav;
     // ---- 一番下の行の注意書き ----
     const char* footer;            ///< 押すとすぐ反映される旨

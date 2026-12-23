@@ -10,6 +10,7 @@
 #include "project_repository.h"
 
 #include <cairo.h>
+#include <fontconfig/fontconfig.h>
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,7 @@
 #include <ctime>
 #include <functional>
 #include <initializer_list>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -55,7 +57,7 @@ constexpr double kFineToggleX = 200;   ///< 細かく調整: エコー除去の�
 constexpr double kFineToggleW = 170;   ///< オン / オフの切り替えの幅（エコー除去・自動音量調整とも。「✓ Oui」が縮まない幅）
 constexpr double kSliderLabelW = 170;  ///< 細かく調整: バーの見出しと説明の幅
 constexpr Rect kVoiceCard {kRightX, 92, kRightW, 568};
-constexpr double kClipLabelW = 300;   ///< 声のチェックの履歴の 2 行目の幅（残りは波形）
+constexpr double kMaxClipLabelW = 280;  ///< Leave room for the waveform and both row actions.
 // ---- 更新 ----
 constexpr Rect kUpdateCard {(kWidth - kLeftW) / 2.0, 92, kLeftW, 512};
 constexpr Rect kUpdateBox {kUpdateCard.x + frame_ui::kCardPadX, 244, kInnerW, 112};
@@ -598,6 +600,66 @@ std::string format1(const char* format, const std::string& arg) {
     char text[640];
     std::snprintf(text, sizeof(text), format, arg.c_str());
     return text;
+}
+
+std::string pathForDisplay(const std::string& path) {
+    std::string display;
+    size_t first = 0;
+    if (const char* homeEnv = std::getenv("HOME"); homeEnv != nullptr && homeEnv[0] == '/') {
+        std::string_view home(homeEnv);
+        while (home.size() > 1 && home.back() == '/') home.remove_suffix(1);
+        if (path.compare(0, home.size(), home) == 0 &&
+            (path.size() == home.size() || home == "/" || path[home.size()] == '/')) {
+            display = '~';
+            first = path.find_first_not_of('/', home.size());
+            if (first == std::string::npos) return display;
+            display += '/';
+        }
+    }
+
+    // Linux paths can contain bytes that Cairo cannot render as UTF-8.
+    constexpr char hex[] = "0123456789abcdef";
+    for (size_t i = first; i < path.size();) {
+        const auto* bytes = reinterpret_cast<const FcChar8*>(path.data() + i);
+        FcChar32 codepoint = 0;
+        const int length = FcUtf8ToUcs4(bytes, &codepoint, static_cast<int>(path.size() - i));
+        FcChar8 canonical[FC_UTF8_MAX_LEN];
+        if (length > 0 && codepoint >= 0x20 && (codepoint < 0x7f || codepoint > 0x9f) &&
+            (codepoint < 0xd800 || codepoint > 0xdfff) && codepoint <= 0x10ffff &&
+            length == FcUcs4ToUtf8(codepoint, canonical) && std::memcmp(bytes, canonical, length) == 0) {
+            display.append(path, i, length);
+            i += length;
+        } else {
+            display += "\\x";
+            display += hex[*bytes >> 4];
+            display += hex[*bytes & 0xf];
+            ++i;
+        }
+    }
+    return display;
+}
+
+void drawWavSaved(const frame_ui::Canvas& ui, const UiText& t, const std::string& directory,
+                  double x, double baseline, double width) {
+    const auto withPath = [&](const std::string& path) {
+        std::string message = t.exportedWavFormat;
+        message.replace(message.find("%s"), 2, path);
+        return message;
+    };
+    const std::string path = pathForDisplay(directory);
+    std::string message = withPath(path);
+    const double size = ui.fit(message, 15, 12, width - 2, true);
+    const size_t split = path.rfind('/');
+    if (split != std::string::npos && ui.measure(message, size, true) > width - 2) {
+        const std::string folder = path.substr(split);
+        const double room = width - 2 - ui.measure(withPath(folder), size, true);
+        message = withPath(ui.ellipsize(path.substr(0, split), size, room, true) + folder);
+    }
+    cairo_save(ui.cr);
+    cairo_rectangle(ui.cr, x, baseline - 18, width, 23);
+    cairo_clip(ui.cr);
+    ui.text(x, baseline, ui.ellipsize(message, size, width - 2, true), size, rgb(kTextSoft), true);
+    cairo_restore(ui.cr);
 }
 
 /**
@@ -1965,7 +2027,8 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
     addButton({PanelAction::Record, 0, voice.recording ? "stop" : "start"}, recordHit);
 
     // 録音のボタンの下の行: 録音中は「● 録音中」・経過と残り・ピークのメーター、失敗は赤、ほかは説明
-    const double lineTop = 180;
+    const bool hasNotice = voice.error != VoiceError::None || !voice.exportedDirectory.empty();
+    const double lineTop = voice.recording && hasNotice ? 168 : 180;
     const double lineH = 28;
     const double lineBaseline = frame_ui::centerBaseline(lineTop, lineH, 14);
     if (voice.recording) {
@@ -1989,14 +2052,16 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
             if (fraction > 0) fillRounded(cr, {bar.x, bar.y, std::max(bar.h, bar.w * fraction), bar.h}, 7, kAccent);
             strokeRounded(cr, bar, 7, kBorder, 1.5);
         }
-    } else if (voice.error != VoiceError::None) {
+    }
+    const double noticeBaseline = voice.recording ? 209 : lineBaseline;
+    if (voice.error != VoiceError::None) {
         const std::string message = voice.error == VoiceError::Record ? t.errRecord :
                                     voice.error == VoiceError::Play ? t.errPlay : t.errExportWav;
         const double size = ui.fit(message, 15, 11, right - x, true);
-        ui.text(x, lineBaseline, ui.ellipsize(message, size, right - x, true), size, rgb(kDangerText), true);
-    } else if (voice.exported) {
-        ui.text(x, lineBaseline, t.exportedWav, 15, rgb(kTextSoft), true);
-    } else {
+        ui.text(x, noticeBaseline, ui.ellipsize(message, size, right - x, true), size, rgb(kDangerText), true);
+    } else if (!voice.exportedDirectory.empty()) {
+        drawWavSaved(ui, t, voice.exportedDirectory, x, noticeBaseline, right - x);
+    } else if (!voice.recording) {
         const double size = ui.fit(t.voiceIdle, 14, 11, right - x);
         ui.text(x, lineBaseline, ui.ellipsize(t.voiceIdle, size, right - x), size, rgb(kTextMuted));
     }
@@ -2004,12 +2069,15 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
     // 履歴（新しい順に 5 件まで）
     fillRounded(cr, {x, 216, right - x, 1}, 0, kDivider);
     if (voice.clips.empty()) ui.text(x, 226 + 40, t.noClips, 16, rgb(kTextMuted));
+    const double deleteW = frame_ui::buttonWidth(ui, t.deleteRecording, 82);
+    const double exportW = frame_ui::buttonWidth(ui, t.exportWav, 124);
     for (size_t i = 0; i < voice.clips.size() && i < kVoiceHistory; ++i) {
         const VoiceClip& clip = *voice.clips[i];
         const double top = 226 + i * 84.0;
         const double cy = top + 36;
         const bool playing = voice.playing && voice.playingId == clip.id;
         const int index = static_cast<int>(i);
+        const std::string clipKey = std::to_string(clip.id);
         // ▶ / ■ のボタン（丸）
         const Rect play {x, cy - 26, 52, 52};
         const int l = look(play);
@@ -2025,11 +2093,13 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
             cairo_stroke(cr);
             drawPlayIcon(cr, play.x + 27, cy, 16, kText);
         }
-        addButton({PanelAction::Play, index, std::to_string(clip.id)}, play);
+        addButton({PanelAction::Play, index, clipKey}, play);
 
         // 時刻・長さ（1 行目）と、録ったときの出口と設定（2 行目。例:「AB13X・エコー除去オフ」）
         const double tx = play.right() + 14;
-        const double textW = kClipLabelW;
+        const Rect deleteButton {right - deleteW, cy - 24, deleteW, 48};
+        const Rect exportButton {deleteButton.x - 8 - exportW, cy - 24, exportW, 48};
+        const double textW = std::min(kMaxClipLabelW, exportButton.x - tx - 108);
         const double timeW = ui.text(tx, top + 31, clockText(clip.recordedAt), 18, rgb(kText), true);
         char length[32];
         std::snprintf(length, sizeof(length), "%.1f %s", clip.seconds(), t.seconds);
@@ -2062,7 +2132,6 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
 
         // 波形（3px の棒を 2px おき）。再生中は再生済みの部分をピンクに
         const double waveX = tx + textW + 14;
-        const Rect exportButton {right - 124, cy - 24, 124, 48};
         const double waveW = exportButton.x - 14 - waveX;
         const int bars = std::max(1, static_cast<int>((waveW + 2) / 5));
         const double playedX = playing ? waveX + waveW * std::clamp(voice.playSec / std::max(0.01, clip.seconds()), 0.0, 1.0)
@@ -2078,8 +2147,9 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
             const double bh = std::max(6.0, amplitude * 44);
             fillRounded(cr, {bx, cy - bh / 2, 3, bh}, 1.5, playing && bx < playedX ? kAccent : kTextMuted);
         }
-        addButton({PanelAction::ExportRecording, index, std::to_string(clip.id)},
-                  frame_ui::drawButton(ui, exportButton, t.exportWav));
+        addButton({PanelAction::ExportRecording, index, clipKey}, frame_ui::drawButton(ui, exportButton, t.exportWav));
+        addButton({PanelAction::DeleteRecording, index, clipKey},
+                  frame_ui::drawButton(ui, deleteButton, t.deleteRecording, frame_ui::ButtonKind::Danger));
     }
 }
 

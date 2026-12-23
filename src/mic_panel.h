@@ -54,6 +54,7 @@ enum class PanelAction {
     Record,           ///< 録音の開始・停止
     Play,             ///< 履歴の再生・停止（index = 履歴の何件目か。新しい順）
     ExportRecording,  ///< Save one history row as WAV
+    DeleteRecording,  ///< Remove one history row from memory
     // ---- 重ねた画面 ----
     CloseOverlay,     ///< ✕（パネルの中で閉じる）
     OutputView,       ///< 出口の行: その出口の設定を表示する（key。パネルの中で切り替えて閉じる）

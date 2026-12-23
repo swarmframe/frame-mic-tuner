@@ -69,7 +69,7 @@ struct VoiceView {
     double playSec = 0.0;      ///< 再生位置（秒）
     std::vector<std::shared_ptr<const VoiceClip>> clips;  ///< 新しい順
     VoiceError error = VoiceError::None;
-    bool exported = false;
+    std::string exportedDirectory;
 };
 
 /**
@@ -106,6 +106,9 @@ public:
 
     /** Save an explicitly selected clip from the panel. */
     void exportRecording(const VoiceClip& clip);
+
+    /** Remove a clip from memory, stopping playback of that clip first. */
+    void deleteRecording(uint64_t id);
 
     /** 再生を止める。 */
     void stopPlayback();
@@ -147,7 +150,7 @@ private:
     };
     pw_thread_loop* loop_ = nullptr;
     VoiceError error_ = VoiceError::None;
-    bool exported_ = false;
+    std::string exportedDirectory_;
     std::deque<std::shared_ptr<const VoiceClip>> clips_;
     uint64_t nextId_ = 1;
 

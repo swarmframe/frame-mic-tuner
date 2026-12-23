@@ -2339,7 +2339,6 @@ int runOverlay(const Options& options) {
     MicState state;
     uint64_t drawnVersion = worker.snapshot(state);
     if (outputSync.update(state, config, todayText())) saveNow();  // ワーカーが SteamVR を待つ間に読み終えていたとき
-    VoiceView voiceView;
     /**
      * 今の状態からパネルに渡すものを作る。
      * @return 描くときに渡すもの
@@ -2347,7 +2346,7 @@ int runOverlay(const Options& options) {
     const auto makeModel = [&]() {
         PanelModel model;
         model.state = state;
-        model.voice = voiceView;
+        model.voice = voice.view();
         model.update = updater.status();
         model.activeOutputKey = outputSync.activeKey();
         model.switchNotice = outputSync.noticeApplied(state);
@@ -2686,7 +2685,8 @@ int runOverlay(const Options& options) {
                 }
                 break;
             case PanelAction::Play:
-            case PanelAction::ExportRecording: {
+            case PanelAction::ExportRecording:
+            case PanelAction::DeleteRecording: {
                 if (!vr.panelVisible()) break;
                 const auto& clips = voice.clips();
                 const auto clip = std::find_if(clips.begin(), clips.end(), [&](const auto& item) {
@@ -2696,6 +2696,10 @@ int runOverlay(const Options& options) {
                 const uint64_t id = (*clip)->id;
                 if (action == PanelAction::ExportRecording) {
                     voice.exportRecording(**clip);
+                    break;
+                }
+                if (action == PanelAction::DeleteRecording) {
+                    voice.deleteRecording(id);
                     break;
                 }
                 if (voice.playingId() == id) {
@@ -2782,7 +2786,6 @@ int runOverlay(const Options& options) {
         if (vr.ensureOverlay(closePanel) != OverlayRepair::Repaired) return;
         thumbnailPending = true;
         drawnUpdateRevision = updater.revision();
-        voiceView = voice.view();
         panel.render(config, makeModel());
         panel.toRgba();
         panelPending = true;
@@ -2900,7 +2903,6 @@ int runOverlay(const Options& options) {
 
         // パネルは見えているときだけ、変化があったときだけ描く
         if (visible && (dirty || !wasVisible)) {
-            voiceView = voice.view();
             lastVoiceFrame = nowSeconds();
             drawnUpdateRevision = updater.revision();
             panel.render(config, makeModel());

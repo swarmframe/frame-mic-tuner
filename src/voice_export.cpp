@@ -8,10 +8,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -67,35 +69,60 @@ std::string exportStem(const VoiceClip& clip) {
     return name;
 }
 
-void appendLe(std::vector<unsigned char>& bytes, uint32_t value, int count) {
+[[noreturn]] void exportError(const char* operation, int code = errno) {
+    throw std::system_error(code, std::generic_category(), operation);
+}
+
+void writeAll(int fd, const unsigned char* bytes, size_t length) {
+    while (length > 0) {
+        const ssize_t written = ::write(fd, bytes, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) exportError("Write WAV", written == 0 ? EIO : errno);
+        bytes += written;
+        length -= static_cast<size_t>(written);
+    }
+}
+
+void appendLe(unsigned char*& bytes, uint32_t value, int count) {
     for (int i = 0; i < count; ++i) {
-        bytes.push_back(static_cast<unsigned char>(value));
+        *bytes++ = static_cast<unsigned char>(value);
         value >>= 8;
     }
 }
 
-std::vector<unsigned char> encodeWav(const VoiceClip& clip) {
-    const uint32_t dataBytes = clip.samples.size() * sizeof(int16_t);
-    std::vector<unsigned char> bytes;
-    bytes.reserve(44 + dataBytes);
-    bytes.insert(bytes.end(), {'R', 'I', 'F', 'F'});
-    appendLe(bytes, 36 + dataBytes, 4);
-    bytes.insert(bytes.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
-    appendLe(bytes, 16, 4);             // PCM format chunk size
-    appendLe(bytes, 1, 2);              // PCM
-    appendLe(bytes, 1, 2);              // Mono
-    appendLe(bytes, kVoiceRate, 4);
-    appendLe(bytes, kVoiceRate * 2, 4); // Byte rate
-    appendLe(bytes, 2, 2);              // Block alignment
-    appendLe(bytes, 16, 2);             // Bits per sample
-    bytes.insert(bytes.end(), {'d', 'a', 't', 'a'});
-    appendLe(bytes, dataBytes, 4);
-    for (int16_t sample : clip.samples) appendLe(bytes, static_cast<uint16_t>(sample), 2);
-    return bytes;
-}
+void writeWav(int fd, const VoiceClip& clip) {
+    const uint32_t dataBytes = static_cast<uint32_t>(clip.samples.size() * sizeof(int16_t));
+    constexpr size_t kChunkBytes = 8192;
+    std::array<unsigned char, kChunkBytes> bytes;
+    auto* cursor = bytes.data();
+    const auto tag = [&](const char (&name)[5]) {
+        std::memcpy(cursor, name, 4);
+        cursor += 4;
+    };
+    tag("RIFF");
+    appendLe(cursor, 36 + dataBytes, 4);
+    tag("WAVE");
+    tag("fmt ");
+    appendLe(cursor, 16, 4);             // PCM format chunk size
+    appendLe(cursor, 1, 2);              // PCM
+    appendLe(cursor, 1, 2);              // Mono
+    appendLe(cursor, kVoiceRate, 4);
+    appendLe(cursor, kVoiceRate * 2, 4); // Byte rate
+    appendLe(cursor, 2, 2);              // Block alignment
+    appendLe(cursor, 16, 2);             // Bits per sample
+    tag("data");
+    appendLe(cursor, dataBytes, 4);
+    writeAll(fd, bytes.data(), cursor - bytes.data());
 
-[[noreturn]] void exportError(const char* operation) {
-    throw std::system_error(errno, std::generic_category(), operation);
+    constexpr size_t kSamplesPerChunk = kChunkBytes / sizeof(int16_t);
+    for (size_t first = 0; first < clip.samples.size();) {
+        const size_t count = std::min(kSamplesPerChunk, clip.samples.size() - first);
+        cursor = bytes.data();
+        for (size_t i = first; i < first + count; ++i)
+            appendLe(cursor, static_cast<uint16_t>(clip.samples[i]), 2);
+        writeAll(fd, bytes.data(), cursor - bytes.data());
+        first += count;
+    }
 }
 
 void rotateExports(const fs::path& directory) {
@@ -137,24 +164,22 @@ std::filesystem::path exportVoiceWav(const VoiceClip& clip) {
         filename = stem + "_copy-" + std::to_string(copy) + ".wav";
     if (errno != ENOENT) exportError("Choose WAV filename");
 
-    const auto bytes = encodeWav(clip);
+    auto path = directory / filename;
     const int fd = ::openat(dir.fd, kStagingName, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) exportError("Create WAV");
     try {
         const ScopedFd staging {fd};
-        size_t offset = 0;
-        while (offset < bytes.size()) {
-            const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) exportError("Write WAV");
-            offset += static_cast<size_t>(n);
-        }
-        if (::fsync(fd) < 0) exportError("Flush WAV");
+        writeWav(staging.fd, clip);
+        int status;
+        do {
+            status = ::fsync(staging.fd);
+        } while (status < 0 && errno == EINTR);
+        if (status < 0) exportError("Flush WAV");
         rotateExports(directory);
         if (::renameat(dir.fd, kStagingName, dir.fd, filename.c_str()) < 0) exportError("Publish WAV");
     } catch (...) {
         ::unlinkat(dir.fd, kStagingName, 0);
         throw;
     }
-    return directory / filename;
+    return path;
 }

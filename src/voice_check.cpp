@@ -20,6 +20,7 @@
 #include <cstring>
 #include <new>
 #include <optional>
+#include <utility>
 
 namespace {
 
@@ -290,9 +291,9 @@ bool VoiceCheck::ensureLoop() {
     sigaddset(&blocked, SIGTERM);
     sigaddset(&blocked, SIGINT);
     sigaddset(&blocked, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    const bool maskSaved = pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0;
     const int started = pw_thread_loop_start(loop_);
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+    if (maskSaved) pthread_sigmask(SIG_SETMASK, &previous, nullptr);
     if (started != 0) {
         diagnosticLog(LOG_WARNING, "event=voice.setup_failed stage=start_loop code=%d", started);
         pw_thread_loop_destroy(loop_);
@@ -319,7 +320,7 @@ const pw_stream_events& VoiceCheck::recordEvents() {
             if (stream == nullptr) return;
             pw_buffer* buffer = pw_stream_dequeue_buffer(stream);
             if (buffer == nullptr) return;
-            if (buffer->buffer->n_datas > 0) {
+            if (buffer->buffer != nullptr && buffer->buffer->n_datas > 0 && buffer->buffer->datas != nullptr) {
                 const spa_data& d = buffer->buffer->datas[0];
                 if (d.data != nullptr && d.chunk != nullptr && d.maxsize > 0) {
                     constexpr size_t sampleBytes = sizeof(int16_t);
@@ -389,7 +390,7 @@ const pw_stream_events& VoiceCheck::playEvents() {
             if (stream == nullptr) return;
             pw_buffer* buffer = pw_stream_dequeue_buffer(stream);
             if (buffer == nullptr) return;
-            if (buffer->buffer->n_datas == 0) {
+            if (buffer->buffer == nullptr || buffer->buffer->n_datas == 0 || buffer->buffer->datas == nullptr) {
                 pw_stream_queue_buffer(stream, buffer);
                 return;
             }
@@ -426,6 +427,10 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
                                              PW_KEY_NODE_DESCRIPTION, "Frame Mic Tuner", PW_KEY_APP_NAME,
                                              "Frame Mic Tuner", "state.restore-props", "false",
                                              "state.restore-target", "false", nullptr);
+    if (props == nullptr) {
+        diagnosticLog(LOG_WARNING, "event=voice.setup_failed stream=%s stage=properties errno=%d", name, errno);
+        return nullptr;
+    }
     // node.virtual は付けない（録音は tracker にマイク使用中と数えてもらう）。target も付けない（既定の入力・出力）
     pw_stream* stream = pw_stream_new_simple(pw_thread_loop_get_loop(loop_), name, props,
                                              capture ? &recordEvents() : &playEvents(), this);
@@ -458,7 +463,7 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
 }
 
 bool VoiceCheck::startRecording(const MicState& settings, const std::function<bool()>& canRecord) {
-    exported_ = false;
+    exportedDirectory_.clear();
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden()) return false;
     if (recordStream_ != nullptr) return true;
@@ -467,26 +472,37 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
         error_ = VoiceError::Record;
         return false;
     }
-    pending_ = VoiceClip();
-    pending_.recordedAt = std::time(nullptr);
-    pending_.noiseMode = settings.noiseMode();
-    pending_.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
-    pending_.nsVad = settings.nsParams.vad;
-    pending_.nsGrace = settings.nsParams.grace;
-    pending_.steadyDbKnown = settings.steadyParams.dbKnown;
-    pending_.steadyDb = settings.steadyParams.db;
+    VoiceClip pending;
+    pending.recordedAt = std::time(nullptr);
+    pending.noiseMode = settings.noiseMode();
+    pending.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
+    pending.nsVad = settings.nsParams.vad;
+    pending.nsGrace = settings.nsParams.grace;
+    pending.steadyDbKnown = settings.steadyParams.dbKnown;
+    pending.steadyDb = settings.steadyParams.db;
     // 音の出口とマイク（履歴に「AB13X・エコー除去オフ」「AB13X のマイク（処理なし）」などと出す）
     const AudioDevices& devices = settings.devices;
     const AudioEndpoint* output = devices.findOutput(devices.defaultOutputKey);
     const AudioEndpoint* input = devices.findInput(devices.defaultInputKey);
-    pending_.outputKnown = !devices.defaultOutputKey.empty();
-    pending_.outputSpeaker = isBuiltinSpeaker(devices.defaultOutputKey);
-    pending_.outputName = output != nullptr ? output->name : devices.defaultOutputKey;
-    pending_.inputKnown = !devices.defaultInputKey.empty();
-    pending_.externalMic = pending_.inputKnown && !isBuiltinMic(devices.defaultInputKey);
-    pending_.micName = input != nullptr ? input->name : devices.defaultInputKey;
-    recordSourceName_ = devices.defaultSourceName;
-    recordBuffer_.assign(kRecordFrames, 0);
+    pending.outputKnown = !devices.defaultOutputKey.empty();
+    pending.outputSpeaker = isBuiltinSpeaker(devices.defaultOutputKey);
+    pending.inputKnown = !devices.defaultInputKey.empty();
+    pending.externalMic = pending.inputKnown && !isBuiltinMic(devices.defaultInputKey);
+    std::string sourceName;
+    std::vector<int16_t> samples;
+    try {
+        pending.outputName = output != nullptr ? output->name : devices.defaultOutputKey;
+        pending.micName = input != nullptr ? input->name : devices.defaultInputKey;
+        sourceName = devices.defaultSourceName;
+        samples.resize(kRecordFrames);
+    } catch (const std::bad_alloc&) {
+        diagnosticLog(LOG_WARNING, "event=voice.setup_failed stream=record stage=allocate");
+        error_ = VoiceError::Record;
+        return false;
+    }
+    pending_ = std::move(pending);
+    recordSourceName_ = std::move(sourceName);
+    recordBuffer_ = std::move(samples);
     recordFrames_ = 0;
     lastRecordFrames_ = 0;
     recordFailure_ = {};
@@ -507,8 +523,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
             cancelled = hidden();
         }
         if (recordStream_ != nullptr && (cancelled || activationResult < 0)) {
-            pw_stream_destroy(recordStream_);
-            recordStream_ = nullptr;
+            pw_stream_destroy(recordStream_.exchange(nullptr));
         }
     }
     if (recordStream_ != nullptr) {
@@ -516,18 +531,16 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
         if (recordRoute_) recordRoute_->attach(recordStream_);
     }
     pw_thread_loop_unlock(loop_);
-    if (cancelled) {
-        std::vector<int16_t>().swap(recordBuffer_);
-        shutdown();
-        return false;
-    }
     if (activationResult < 0) {
         diagnosticLog(LOG_WARNING, "event=voice.setup_failed stream=record stage=activate code=%d detail=%s",
                       activationResult, std::strerror(-activationResult));
     }
     if (recordStream_ == nullptr) {
         std::vector<int16_t>().swap(recordBuffer_);
-        error_ = VoiceError::Record;
+        std::string().swap(recordSourceName_);
+        pending_ = {};
+        if (cancelled) shutdown();
+        else error_ = VoiceError::Record;
         return false;
     }
     pending_.id = nextId_++;
@@ -558,56 +571,64 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
         verifiedRoute = recordRoute_->takeVerifiedRoute();
     }
     recordRoute_.reset();
-    pw_stream_destroy(recordStream_);
-    recordStream_ = nullptr;
+    pw_stream_destroy(recordStream_.exchange(nullptr));
     pw_thread_loop_unlock(loop_);
+
+    // Move the capture state into local owners only after callbacks have stopped.
+    auto samples = std::exchange(recordBuffer_, {});
+    auto pending = std::exchange(pending_, {});
+    const auto sourceName = std::exchange(recordSourceName_, {});
     const size_t frames = recordFrames_.load(std::memory_order_acquire);
     const size_t count = frames - std::min(kWarmupFrames, frames);
     if (verifiedRoute && verifiedRoute->noiseMode) {
-        const bool expectedBuiltin = pending_.inputKnown && !pending_.externalMic;
-        pending_.inputKnown = true;
-        pending_.externalMic = false;
+        const bool expectedBuiltin = pending.inputKnown && !pending.externalMic;
+        pending.inputKnown = true;
+        pending.externalMic = false;
         if (const auto echoMode = verifiedRoute->echoMode) {
-            pending_.echoKnown = true;
-            pending_.echo = *echoMode != RecordingEchoMode::Off;
-            pending_.gain = *echoMode == RecordingEchoMode::Valve;
+            pending.echoKnown = true;
+            pending.echo = *echoMode != RecordingEchoMode::Off;
+            pending.gain = *echoMode == RecordingEchoMode::Valve;
         }
-        pending_.steadyDbKnown &= expectedBuiltin && *verifiedRoute->noiseMode == pending_.noiseMode;
-        pending_.noiseMode = *verifiedRoute->noiseMode;
-        pending_.noiseKnown = true;
+        pending.steadyDbKnown &= expectedBuiltin && *verifiedRoute->noiseMode == pending.noiseMode;
+        pending.noiseMode = *verifiedRoute->noiseMode;
+        pending.noiseKnown = true;
     } else {
-        const bool verifiedBypass = pending_.externalMic && verifiedRoute &&
-            !recordSourceName_.empty() && recordSourceName_ == verifiedRoute->externalSource;
-        pending_.inputKnown = verifiedBypass;
-        pending_.externalMic = verifiedBypass;
+        const bool verifiedBypass = pending.externalMic && verifiedRoute &&
+            !sourceName.empty() && sourceName == verifiedRoute->externalSource;
+        pending.inputKnown = verifiedBypass;
+        pending.externalMic = verifiedBypass;
     }
     if (failure.reason) reason = failure.reason;
     if (failed || failure.reason) {
         diagnosticLog(LOG_WARNING, "event=voice.record_interrupted clip=%llu reason=%s detail=%s",
-                      static_cast<unsigned long long>(pending_.id), reason, failure.detail);
+                      static_cast<unsigned long long>(pending.id), reason, failure.detail);
     }
     if (count < kMinClipFrames) {
-        std::vector<int16_t>().swap(recordBuffer_);
         diagnosticLog(LOG_NOTICE, "event=voice.record_finished clip=%llu outcome=too_short reason=%s frames=%zu",
-                      static_cast<unsigned long long>(pending_.id), reason, count);
+                      static_cast<unsigned long long>(pending.id), reason, count);
         return;
     }
-    auto clip = std::make_shared<VoiceClip>(std::move(pending_));
-    // Transfer long recordings directly. Pack short clips so history does
-    // not retain the full ten-second allocation per entry.
-    if (count >= kRecordFrames * 3 / 4) {
-        recordBuffer_.resize(count);
-        clip->samples = std::move(recordBuffer_);
-    } else {
-        clip->samples.assign(recordBuffer_.begin(), recordBuffer_.begin() + count);
-        std::vector<int16_t>().swap(recordBuffer_);
+    std::shared_ptr<VoiceClip> clip;
+    try {
+        clip = std::make_shared<VoiceClip>(std::move(pending));
+        // Compact short clips and transfer the buffer directly for long ones.
+        if (count >= kRecordFrames * 3 / 4) {
+            samples.resize(count);
+            clip->samples = std::move(samples);
+        } else {
+            clip->samples.assign(samples.begin(), samples.begin() + count);
+        }
+        buildWave(*clip);
+        clips_.push_front(clip);
+    } catch (const std::bad_alloc&) {
+        diagnosticLog(LOG_WARNING, "event=voice.record_finished outcome=allocation_failed");
+        error_ = VoiceError::Record;
+        return;
     }
-    buildWave(*clip);
     diagnosticLog(LOG_NOTICE, "event=voice.record_finished clip=%llu node=%u outcome=retained reason=%s"
                   " frames=%zu peak_dbfs=%.1f noise_start=%s noise_end=%s noise_verified=%d",
                   static_cast<unsigned long long>(clip->id), nodeId, reason, count, clip->peakDb,
                   startMode, endMode, clip->noiseKnown || clip->externalMic);
-    clips_.push_front(clip);
     while (clips_.size() > kVoiceHistory) {
         if (playingId() == clips_.back()->id) stopPlayback();
         clips_.pop_back();  // いちばん古いものを消す（メモリから消えるだけ）
@@ -615,7 +636,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
 }
 
 bool VoiceCheck::play(uint64_t id) {
-    exported_ = false;
+    exportedDirectory_.clear();
     finishRecording("playback_requested", false);
     finishPlayback("new_playback", false);
     std::shared_ptr<const VoiceClip> clip;
@@ -637,8 +658,7 @@ bool VoiceCheck::play(uint64_t id) {
     pw_thread_loop_lock(loop_);
     playStream_ = connectStream("frame-mic-tuner-play", false);
     if (playStream_ != nullptr && pw_stream_set_active(playStream_, true) < 0) {
-        pw_stream_destroy(playStream_);
-        playStream_ = nullptr;
+        pw_stream_destroy(playStream_.exchange(nullptr));
     }
     pw_thread_loop_unlock(loop_);
     if (playStream_ == nullptr) {
@@ -661,9 +681,8 @@ void VoiceCheck::finishPlayback(const char* reason, bool failed) {
     const auto clipId = static_cast<unsigned long long>(playingId());
     pw_thread_loop_lock(loop_);
     const StreamFailure failure = playDrained_ ? StreamFailure{} : playFailure_;
-    pw_stream_destroy(playStream_);
+    pw_stream_destroy(playStream_.exchange(nullptr));
     const size_t frames = playPos_.load(std::memory_order_relaxed);
-    playStream_ = nullptr;
     pw_thread_loop_unlock(loop_);
     playClip_.reset();
     if (failure.reason) reason = failure.reason;
@@ -744,21 +763,28 @@ void VoiceCheck::exportRecording(const VoiceClip& clip) {
         const auto path = exportVoiceWav(clip);
         diagnosticLog(LOG_NOTICE, "event=voice.exported clip=%llu file=%s",
                       static_cast<unsigned long long>(clip.id), path.filename().c_str());
+        exportedDirectory_ = path.parent_path().string();
         error_ = VoiceError::None;
-        exported_ = true;
     } catch (const std::exception& error) {
         diagnosticLog(LOG_WARNING, "event=voice.export_failed clip=%llu detail=%s",
                       static_cast<unsigned long long>(clip.id), error.what());
         error_ = VoiceError::Export;
-        exported_ = false;
+        exportedDirectory_.clear();
     }
+}
+
+void VoiceCheck::deleteRecording(uint64_t id) {
+    const auto clip = std::find_if(clips_.begin(), clips_.end(), [id](const auto& item) { return item->id == id; });
+    if (clip == clips_.end()) return;
+    if (playingId() == id) finishPlayback("clip_deleted", false);
+    clips_.erase(clip);
 }
 
 VoiceView VoiceCheck::view() {
     VoiceView view;
     view.clips.assign(clips_.begin(), clips_.end());
     view.error = error_;
-    view.exported = exported_;
+    view.exportedDirectory = exportedDirectory_;
     if (loop_ == nullptr) return view;
     view.recording = recordStream_ != nullptr;
     if (view.recording) {
