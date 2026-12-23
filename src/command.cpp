@@ -72,6 +72,7 @@ std::string audioPreferencesHelper() {
 CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, std::size_t stdoutLimit) {
     CommandResult result;
     if (argv.empty()) return result;
+    const long long started = nowMs();
 
     // exec に渡す配列は fork の前に作っておく（子プロセスではメモリを確保しない）
     std::vector<char*> args;
@@ -130,7 +131,8 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, st
     bool timedOut = false;
     int status = 0;
     bool childExited = false;
-    bool waitFailed = false;
+    int waitError = 0;
+    int pollError = 0;
     while (outOpen || errOpen || !childExited) {
         const long long left = deadline - nowMs();
         if (left <= 0) {
@@ -141,7 +143,7 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, st
             const pid_t waited = ::waitpid(pid, &status, WNOHANG);
             if (waited < 0) {
                 if (errno == EINTR) continue;
-                waitFailed = true;
+                waitError = errno;
                 break;
             }
             childExited = waited == pid;
@@ -157,7 +159,7 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, st
         const int ready = ::poll(fds, 2, waitMs);
         if (ready < 0) {
             if (errno == EINTR) continue;
-            timedOut = true;  // poll が使えないときも、待ち続けずに止める
+            pollError = errno;
             break;
         }
         if (outOpen && fds[0].revents != 0) outOpen = drain(outPipe[0], result.out, stdoutLimit, outTruncated);
@@ -165,14 +167,18 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, st
     }
     closePipe(outPipe);
     closePipe(errPipe);
-    if (timedOut && !childExited) {
+    if ((timedOut || pollError != 0) && !childExited) {
         ::kill(pid, SIGKILL);
         while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
     }
-    if (timedOut) {
+    if (waitError != 0 || pollError != 0) {
+        result.status = CommandResult::Status::MonitorFailed;
+        const char* operation = waitError != 0 ? "waitpid: " : "poll: ";
+        result.err.insert(0, std::string(operation) + std::strerror(waitError != 0 ? waitError : pollError) + "\n");
+    } else if (timedOut) {
         result.status = CommandResult::Status::Timeout;
-    } else if (!waitFailed && WIFEXITED(status)) {
+    } else if (WIFEXITED(status)) {
         result.exitCode = WEXITSTATUS(status);
         result.status = result.exitCode != 0 ? CommandResult::Status::Failed
                      : outTruncated ? CommandResult::Status::OutputLimit : CommandResult::Status::Ok;
@@ -182,8 +188,10 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, st
         }
     } else {
         result.status = CommandResult::Status::Failed;
+        if (WIFSIGNALED(status)) result.termSignal = WTERMSIG(status);
     }
     if (errTruncated) result.err += "\n[stderr truncated]";
+    result.elapsedMs = nowMs() - started;
     return result;
 }
 
@@ -193,12 +201,20 @@ std::string describeCommand(const std::vector<std::string>& argv, const CommandR
     switch (result.status) {
         case CommandResult::Status::Ok: line += " -> 成功"; break;
         case CommandResult::Status::Failed:
-            line += result.exitCode >= 0 ? " -> 終了コード " + std::to_string(result.exitCode) : " -> シグナルで終了";
+            if (result.exitCode >= 0) {
+                line += " -> 終了コード " + std::to_string(result.exitCode);
+            } else if (result.termSignal != 0) {
+                line += " -> シグナル " + std::to_string(result.termSignal) + " で終了";
+            } else {
+                line += " -> 終了状態を取得できません";
+            }
             break;
         case CommandResult::Status::Timeout: line += " -> 時間切れで止めました"; break;
         case CommandResult::Status::SpawnFailed: line += " -> 起動できません"; break;
+        case CommandResult::Status::MonitorFailed: line += " -> 子プロセスの監視に失敗"; break;
         case CommandResult::Status::OutputLimit: line += " -> stdout exceeded capture limit"; break;
     }
+    line += " (" + std::to_string(result.elapsedMs) + " ms)";
     std::string err = result.err;
     while (!err.empty() && (err.back() == '\n' || err.back() == ' ')) err.pop_back();
     const size_t newline = err.find('\n');

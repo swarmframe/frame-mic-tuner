@@ -12,10 +12,13 @@ struct CommandResult {
         Failed,       ///< 0 以外の終了コード・シグナルで終わった
         Timeout,      ///< 時間内に終わらなかったので SIGKILL で止めた
         SpawnFailed,  ///< 起動できなかった（パイプ・fork・exec の失敗）
+        MonitorFailed, ///< waitpid or poll failed.
         OutputLimit,  ///< The command succeeded but stdout exceeded the capture limit.
     };
     Status status = Status::SpawnFailed;
     int exitCode = -1;       ///< 終了コード（シグナルで終わったときは -1）
+    int termSignal = 0;      ///< Signal that terminated the child, if observed by waitpid.
+    long long elapsedMs = 0; ///< Time spent running and collecting the command.
     std::string out;         ///< 標準出力
     std::string err;         ///< 標準エラー（ログ用）
 

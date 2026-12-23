@@ -567,7 +567,18 @@ MicState readMicState(bool withAutostart) {
     state.loaded = true;
     // 3 つの設定は、一覧表示 1 回でまとめて読む（wpctl の起動 1 回ぶん、キーごとに呼ぶのと同じ重さ）
     const std::vector<std::string> settingsArgv = {"wpctl", "settings"};
-    const CommandResult settings = runCommand(settingsArgv);
+    CommandResult settings = runCommand(settingsArgv);
+    constexpr int retryTimeoutMs = 300;
+    const bool retry = settings.elapsedMs <= retryTimeoutMs &&
+                       (settings.status == CommandResult::Status::Failed ||
+                        settings.status == CommandResult::Status::MonitorFailed);
+    std::string initialFailure;
+    if (retry) {
+        // Keep the last published settings while a short read failure has time to clear.
+        initialFailure = describeCommand(settingsArgv, settings);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        settings = runCommand(settingsArgv, retryTimeoutMs);
+    }
     if (settings.ok()) {
         parseSettingsList(settings.out, state);
     } else {
@@ -576,10 +587,13 @@ MicState readMicState(bool withAutostart) {
     const char* settingsStatus = !settings.ok() ? "command_failed" : state.readError == MicError::NotInstalled
         ? "keys_missing" : state.hasNoiseSelector && state.gainKnown ? "ready" : "legacy_schema";
     static thread_local DiagnosticState settingsHealth;
-    if (settingsHealth.changed(settingsStatus)) {
+    if (settingsHealth.changed(settingsStatus) || (retry && settings.ok())) {
         diagnosticLog(state.readError == MicError::None ? LOG_NOTICE : LOG_WARNING,
-                      "event=mic.settings outcome=%s echo_key=%d noise_key=%d mode_key=%d gain_key=%d detail=%s",
+                      "event=mic.settings outcome=%s echo_key=%d noise_key=%d mode_key=%d gain_key=%d"
+                      " attempts=%d duration_ms=%lld detail=%s%s%s",
                       settingsStatus, state.echoKnown, state.nsKnown, state.hasNoiseSelector, state.gainKnown,
+                      retry ? 2 : 1, settings.elapsedMs, initialFailure.c_str(),
+                      retry && !settings.ok() ? " | retry: " : "",
                       settings.ok() ? "" : describeCommand(settingsArgv, settings).c_str());
     }
 

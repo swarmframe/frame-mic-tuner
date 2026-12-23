@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <signal.h>
 
 int main() {
     const auto start = std::chrono::steady_clock::now();
@@ -16,6 +17,24 @@ int main() {
     if (result.status != CommandResult::Status::Failed || result.exitCode != 7 ||
         result.out != "output" || result.err != "error") {
         std::fprintf(stderr, "Polling did not preserve the child's output and exit status\n");
+        return 1;
+    }
+
+    const std::vector<std::string> signaledCommand = {"/bin/sh", "-c", "kill -TERM $$"};
+    const auto signaled = runCommand(signaledCommand);
+    if (signaled.status != CommandResult::Status::Failed || signaled.termSignal != SIGTERM ||
+        describeCommand(signaledCommand, signaled).find(std::to_string(SIGTERM)) == std::string::npos) {
+        std::fprintf(stderr, "The term signal must survive waitpid and appear in the diagnostic\n");
+        return 1;
+    }
+
+    const auto previousHandler = ::signal(SIGCHLD, SIG_IGN);
+    const std::vector<std::string> ignoredCommand = {"/bin/sh", "-c", "exit 0"};
+    const auto unobserved = runCommand(ignoredCommand);
+    ::signal(SIGCHLD, previousHandler);
+    if (unobserved.status != CommandResult::Status::MonitorFailed || unobserved.termSignal != 0 ||
+        describeCommand(ignoredCommand, unobserved).find("waitpid") == std::string::npos) {
+        std::fprintf(stderr, "A waitpid error must be distinguishable from termination by signal\n");
         return 1;
     }
 

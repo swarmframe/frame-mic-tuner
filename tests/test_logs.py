@@ -31,17 +31,24 @@ class DiagnosticBundleTests(unittest.TestCase):
             return logs.fetch("192.0.2.1", directory)
 
     def test_recovery_keeps_earlier_warning_and_wav(self):
-        events = (b"wireplumber[100]: frame-mic-diag level=warning event=route.verified bypass=true\n"
-                  b"wireplumber[100]: frame-mic-diag level=notice event=route.verified bypass=false\n")
+        events = (
+            b"2026-12-24T06:11:27.733313+08:00 frame wireplumber[100]: "
+            b"frame-mic-diag level=notice event=route.verified bypass=false\n"
+            b"2026-12-23T22:00:00.000000Z frame wireplumber[100]: "
+            b"frame-mic-diag level=warning event=route.verified bypass=true reason=link_failed\n"
+            b"2026-12-24T05:50:36.715112+08:00 frame wireplumber[100]: "
+            b"frame-mic-diag level=warning event=route.verified bypass=true reason=nodes_unavailable\n"
+        )
         graph = b'[{"type":"PipeWire:Interface:Client","info":{"props":{"frame-mic.tracker-ready":"true"}}}]'
         with tempfile.TemporaryDirectory() as directory:
             destination, manifest, summary = self.fetch_bundle(Path(directory), events, {"exit": 0}, graph)
             self.assertEqual(manifest["recordings"], 1)
             self.assertEqual((destination / "recordings/voice-clip.wav").read_bytes(), b"RIFF")
             self.assertEqual((destination / logs.EVENTS).read_bytes(), events)
-            self.assertEqual(summary["warnings_observed"], 1)
+            self.assertEqual(summary["warnings_observed"], 2)
             route = summary["events"]["route.verified"]
-            self.assertIn("bypass=true", route["latest_warning"])
+            self.assertEqual(route["observed"], 3)
+            self.assertIn("reason=link_failed", route["latest_warning"])
             self.assertIn("bypass=false", route["latest"])
             self.assertTrue(summary["live_snapshot"]["tracker_ready_property_observed"])
             self.assertEqual(summary["live_snapshot"]["user_units"]["wireplumber.service"]["NRestarts"], "2")

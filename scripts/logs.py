@@ -46,9 +46,22 @@ def live_snapshot(staging, commands):
     return {"tracker_ready_property_observed": tracker_ready, "user_units": units}
 
 
+def journal_timestamp(line):
+    # journalctl's short-iso-precise format uses an ISO timestamp with a UTC offset.
+    token = line.split(maxsplit=1)[0]
+    if token.endswith("Z"):
+        token = token[:-1] + "+00:00"
+    try:
+        stamp = datetime.fromisoformat(token)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+
+
 def summarize_diagnostics(staging, manifest):
     collection = manifest["commands"][EVENTS]
     events = {}
+    newest = {}
     total = warnings = 0
     with (staging / EVENTS).open(encoding="utf-8", errors="replace") as timeline:
         for line in timeline:
@@ -58,12 +71,18 @@ def summarize_diagnostics(staging, manifest):
             level, name = match.groups()
             item = events.setdefault(name, {"observed": 0, "warnings": 0})
             item["observed"] += 1
-            item["latest"] = line.rstrip("\n")
             total += 1
+            fields = ("latest",)
             if level == "warning":
                 item["warnings"] += 1
-                item["latest_warning"] = item["latest"]
                 warnings += 1
+                fields = ("latest", "latest_warning")
+            stamp = journal_timestamp(line)
+            for field in fields:
+                key = (name, field)
+                if key not in newest or stamp >= newest[key]:
+                    newest[key] = stamp
+                    item[field] = line.rstrip("\n")
     summary = {
         "journal_query": collection,
         "events_observed": total,
