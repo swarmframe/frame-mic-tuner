@@ -1,5 +1,6 @@
 """Run on Steam Frame via stdin. Stream a diagnostic tar.gz to stdout."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import io
 import json
@@ -9,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import time
 
 
 APP = "frame-mic-tuner"
@@ -23,12 +25,16 @@ AUDIO_UNITS = ("pipewire.service", "pipewire.socket", "pipewire-pulse.service", 
 SESSION_UNITS = (*APP_UNITS, *AUDIO_UNITS, "steamvr.service")
 
 
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
 class Bundle:
     def __init__(self, archive):
         self.archive = archive
         self.report = {
             "format": 1,
-            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "collected_at": utc_now(),
             "commands": {},
             "files": {},
             "recordings": 0,
@@ -40,9 +46,15 @@ class Bundle:
         entry.size = len(content)
         self.archive.addfile(entry, io.BytesIO(content))
 
-    def command(self, name, args, timeout=10):
-        result = {"argv": [os.fspath(arg) for arg in args]}
+    def add_command(self, name, result, output, stderr=b""):
         self.report["commands"][name] = result
+        self.add(name, output)
+        if stderr:
+            self.add(name + ".stderr", stderr)
+        return output
+
+    def command(self, name, args, timeout=10):
+        result = {"argv": [os.fspath(arg) for arg in args], "started_at": utc_now()}
         try:
             run = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
             output, stderr = run.stdout, run.stderr
@@ -53,10 +65,8 @@ class Bundle:
         except OSError as error:
             output, stderr = b"", b""
             result["error"] = str(error)
-        self.add(name, output)
-        if stderr:
-            self.add(name + ".stderr", stderr)
-        return output
+        result["finished_at"] = utc_now()
+        return self.add_command(name, result, output, stderr)
 
     def copy(self, name, path, limit=2 * MIB, tail=False):
         result = {"source": str(path)}
@@ -137,6 +147,108 @@ def collect_graph(bundle):
     }
     for name, args in commands.items():
         bundle.command(f"audio/{name}", args)
+
+
+def summarize_capture_graph(graph):
+    if not isinstance(graph, list):
+        raise ValueError("Expected an array of PipeWire objects")
+    # Keep the raw graph alongside this index so upstream filter and reference paths can be traced.
+    nodes = {}
+    incoming = {}
+    defaults = {}
+    settings = {}
+    for obj in graph:
+        kind = obj["type"]
+        info = obj.get("info") or {}
+        if kind == "PipeWire:Interface:Node":
+            nodes[obj["id"]] = info
+        elif kind == "PipeWire:Interface:Link" and info.get("state") == "active":
+            incoming.setdefault(info["input-node-id"], set()).add(info["output-node-id"])
+        elif kind == "PipeWire:Interface:Metadata":
+            name = obj.get("props", {}).get("metadata.name")
+            for entry in obj.get("metadata", []):
+                key = entry["key"]
+                if name == "default" and key in ("default.audio.source", "default.audio.sink"):
+                    defaults[key] = entry["value"]
+                elif name == "sm-settings" and key.startswith("frame-mic."):
+                    settings[key] = entry["value"]
+
+    def node_ref(node_id):
+        props = nodes.get(node_id, {}).get("props") or {}
+        return {"id": node_id, "serial": props.get("object.serial"), "name": props.get("node.name")}
+
+    captures = []
+    for node_id, info in nodes.items():
+        props = info.get("props") or {}
+        if (props.get("media.class") == "Stream/Input/Audio" and props.get("node.virtual") not in (True, "true")
+                and (info.get("state") == "running" or node_id in incoming)):
+            inputs = [node_ref(source_id) for source_id in sorted(incoming.get(node_id, ()))]
+            captures.append({**node_ref(node_id), "inputs": inputs})
+    return {"defaults": defaults, "settings": settings, "capture_streams": captures}
+
+
+def run_live_profiler(seconds):
+    # Keep one pw-top instance running across device and stream changes. INT allows it to flush output.
+    args = ("timeout", "--preserve-status", "--signal=INT", "--kill-after=2s", f"{seconds}s",
+            "stdbuf", "-oL", "pw-top", "-b")
+    result = {"argv": args, "started_at": utc_now(), "samples": 0}
+    output = io.BytesIO()
+    try:
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as run:
+            for line in run.stdout:
+                if line.split(maxsplit=3)[:3] == [b"S", b"ID", b"QUANT"]:
+                    output.write(f"# {utc_now()}\n".encode())
+                    result["samples"] += 1
+                output.write(line)
+            result["exit"] = run.wait()
+    except OSError as error:
+        result["error"] = str(error)
+    result["finished_at"] = utc_now()
+    return result, output.getvalue()
+
+
+def collect_live_audio(bundle, seconds):
+    print(f"Sampling audio for {seconds} seconds. Start recording or switch devices now.", file=sys.stderr, flush=True)
+    started_at = utc_now()
+    start = time.monotonic()
+    deadline = start + seconds
+    samples = []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        profile = worker.submit(run_live_profiler, seconds)
+        for index in range(seconds):
+            delay = start + index - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            path = f"audio/live/pw-dump-{index:03}.json"
+            output = bundle.command(path, ("pw-dump",), timeout=min(1, remaining))
+            result = bundle.report["commands"][path]
+            sample = {"file": path, "started_at": result["started_at"], "finished_at": result["finished_at"],
+                      "graph": None}
+            if result.get("exit") == 0:
+                try:
+                    sample["graph"] = summarize_capture_graph(json.loads(output))
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    sample["error"] = "Could not decode the PipeWire graph"
+            samples.append(sample)
+        profile_result, output = profile.result()
+    bundle.add_command("audio/live/pw-top.txt", profile_result, output)
+
+    finished_at = utc_now()
+    graphs = [sample["graph"] for sample in samples if sample["graph"] is not None]
+    trace = {"requested_seconds": seconds, "started_at": started_at, "finished_at": finished_at,
+             "graph_samples": len(graphs), "samples_with_capture": sum(bool(graph["capture_streams"]) for graph in graphs),
+             "profile_samples": profile_result["samples"]}
+    bundle.report["audio_trace"] = trace
+    bundle.add("audio/live/timeline.json", json.dumps({**trace, "samples": samples}, indent=2).encode() + b"\n")
+
+    since, until = (stamp.replace("T", " ").replace("+00:00", " UTC") for stamp in (started_at, finished_at))
+    units = [arg for unit in (*AUDIO_UNITS, APP_UNITS[1]) for arg in ("-u", unit)]
+    bundle.command("audio/live/journal.txt",
+                   ("journalctl", "--user", "--no-pager", "-o", "short-iso-precise", "-b",
+                    f"--since={since}", f"--until={until}", "-n", "2000", *units), timeout=20)
 
 
 def collect_journal(bundle):
@@ -220,7 +332,9 @@ def manager_paths(bundle):
         return {}
 
 
-def collect(bundle):
+def collect(bundle, live_seconds=0):
+    if live_seconds:
+        collect_live_audio(bundle, live_seconds)
     collect_recordings(bundle)
     collect_graph(bundle)
 
@@ -255,13 +369,16 @@ def collect(bundle):
 
 
 def main():
+    live_seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    if not 0 <= live_seconds <= 60:
+        raise SystemExit("Expected a live capture duration between 0 and 60 seconds")
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={os.environ['XDG_RUNTIME_DIR']}/bus")
     os.environ["SYSTEMD_COLORS"] = "0"
     print("Collecting Frame Mic Tuner diagnostics and exported WAVs…", file=sys.stderr, flush=True)
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
         bundle = Bundle(archive)
-        collect(bundle)
+        collect(bundle, live_seconds)
         bundle.add("manifest.json", json.dumps(bundle.report, indent=2).encode() + b"\n")
 
 

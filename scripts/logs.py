@@ -92,6 +92,8 @@ def summarize_diagnostics(staging, manifest):
         "scope": "At most 2000 tagged events in accessible journals from the past 7 days. "
                  "Counts describe collected evidence. Use the live snapshots to check current state.",
     }
+    if "audio_trace" in manifest:
+        summary["audio_trace"] = manifest["audio_trace"]
     (staging / "diagnostics/summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return summary
@@ -114,7 +116,7 @@ def save_headset_ip(address, saved):
         cache.replace(saved)
 
 
-def headset_ssh(address):
+def headset_ssh(address, live_seconds=0):
     return [
         "ssh", "-T", "-o", "BatchMode=no", "-o", "ControlPath=none",
         "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
@@ -122,7 +124,7 @@ def headset_ssh(address):
         "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
         "-o", "ServerAliveCountMax=3", "-o", "PubkeyAuthentication=no",
         "-o", "PreferredAuthentications=keyboard-interactive,password", f"steamos@{address}",
-        "LC_ALL=C TMPDIR=/tmp python3 -B -",
+        f"LC_ALL=C TMPDIR=/tmp python3 -B - {int(live_seconds)}",
     ]
 
 
@@ -138,7 +140,7 @@ def unpack(stream, destination):
                 shutil.copyfileobj(source, output)
 
 
-def fetch(address, parent):
+def fetch(address, parent, live_seconds=0):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     destination = parent / stamp
     with tempfile.TemporaryDirectory(prefix=".collect-", dir=parent) as work:
@@ -146,7 +148,7 @@ def fetch(address, parent):
         # OpenSSH reads the password from the terminal. Standard input carries
         # the script and standard output carries the diagnostic archive.
         with tempfile.TemporaryFile(dir=work) as stream:
-            subprocess.run(headset_ssh(address), input=COLLECTOR.read_bytes(), stdout=stream, check=True)
+            subprocess.run(headset_ssh(address, live_seconds), input=COLLECTOR.read_bytes(), stdout=stream, check=True)
             stream.seek(0)
             unpack(stream, staging)
         manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
@@ -159,18 +161,27 @@ def fetch(address, parent):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ip", nargs="?", help="Set or replace the saved Steam Frame IP address")
+    parser.add_argument("--live", type=int, default=0, metavar="SECONDS",
+                        help="Sample the live audio graph for up to 60 seconds (0 takes a single snapshot)")
     args = parser.parse_args()
+    if not 0 <= args.live <= 60:
+        parser.error("--live must be between 0 and 60 seconds")
     try:
         address = headset_ip(args.ip, SAVED_IP)
         parent = TEMP / "logs"
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        destination, manifest, summary = fetch(address, parent)
+        destination, manifest, summary = fetch(address, parent, args.live)
         save_headset_ip(address, SAVED_IP)
         print(f"Saved to {destination}")
         print(f"Diagnostic events observed: {summary['events_observed']} ({summary['warnings_observed']} warnings). "
               "See diagnostics/summary.json and diagnostics/events.txt.")
         if summary["journal_query"].get("exit") != 0:
             print("The diagnostic journal query did not complete successfully. See manifest.json.")
+        if "audio_trace" in summary:
+            trace = summary["audio_trace"]
+            print(f"Audio trace: {trace['graph_samples']} graph snapshots, "
+                  f"{trace['samples_with_capture']} with active capture streams, "
+                  f"{trace['profile_samples']} profiler samples. See audio/live/timeline.json.")
         print(f"Exported WAVs: {manifest['recordings']}. See manifest.json for collection results.")
     except KeyboardInterrupt:
         return 130

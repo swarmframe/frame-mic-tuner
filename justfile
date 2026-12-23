@@ -10,8 +10,8 @@ up-version part="patch":
     python3 scripts/version.py bump -- {{quote(part)}}
 
 # Fetch Steam Frame diagnostics and exported WAVs into temp/logs.
-logs ip="":
-    python3 -B scripts/logs.py {{quote(ip)}}
+logs ip="" seconds="0":
+    python3 -B scripts/logs.py --live {{quote(seconds)}} {{quote(ip)}}
 
 # Check the Steam Frame for uninstall remnants and verify its audio stack.
 [no-exit-message]

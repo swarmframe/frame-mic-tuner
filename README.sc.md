@@ -170,6 +170,8 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 每次收集会在电脑的 `temp/logs/<UTC 时间戳>/` 创建一份诊断，包含应用和音频服务日志、PipeWire 路由图、WirePlumber 设置、音频节点运行采样、应用配置和安装状态，以及 `recordings/` 下已导出的 WAV。各项的采集结果见 `manifest.json`。排查实时路由时，先在头显复现问题，再趁麦克风仍在使用时运行命令。诊断通过 SSH 流式传回电脑，头显上无需写临时文件。
 
+排查断音或切换设备时，运行 `just logs "" 20` 复用保存的 IP 并连续采样 20 秒。看到采样提示后，在头显里试录、通话或切换设备。打开 `audio/live/timeline.json` 查看每次采样的 UTC 时间、活动录音流、默认设备和处理设置，再对照同目录带时间戳的 `pw-top.txt`、完整路由图和 `journal.txt`。采样只读取音频栈状态，WAV 仍来自你手动导出的录音。
+
 先看 `diagnostics/summary.json`，其中汇总了采集时的服务状态、tracker 就绪标记，以及采集窗口内出现过的警告。`diagnostics/events.txt` 保留最近七天系统日志中可读取的最多 2,000 条关键事件。路由验证确认正在录音的流能连到内置麦克风，并经过已选用的自定义滤镜。排查试录时，可以用面板进程 PID 和片段编号串起录音、回放和导出，导出事件里会附上 WAV 文件名。
 
 卸载后，在电脑上运行 `just check-clean`。它与 `just logs` 共用 `temp/steam-frame-ip`，也接受 `just check-clean <新 IP>`。脚本通过 SSH 只读检查安装目录、下载包、源码副本、进程、自启和 systemd 单元，以及 WirePlumber 的磁盘状态、配置和脚本、PipeWire 节点和默认设备。它检查系统和用户服务及 socket 的失败状态、音频栈的状态和重启计数，并使用本机 SteamOS 包数据库核对正在使用的原生音频文件。PulseAudio 兼容服务已经运行时，脚本会查询它的音频端点。退出码 `0` 表示检查范围内通过，`1` 表示发现残留或健康异常，`2` 表示缺少验证证据。
