@@ -149,7 +149,9 @@ def sync_release(release):
 
 def link_live_paths(store, destinations, known_destinations):
     current = store / "current"
-    if all(points_to(path, current / name) for name, path in destinations.items()):
+    # Publish the dashboard launcher as a regular file in the applications directory.
+    linked_destinations = {name: path for name, path in destinations.items() if name != f"{shared.APP}.desktop"}
+    if all(points_to(path, current / name) for name, path in linked_destinations.items()):
         return
 
     # Migrate a flat install without changing any live bytes. This also handles
@@ -171,7 +173,7 @@ def link_live_paths(store, destinations, known_destinations):
         (baseline / "90-frame-mic.conf").write_text(shared.NATIVE_POLICY, encoding="utf-8")
     sync_release(baseline)
     point_to(current, Path(baseline.name))
-    for name, path in destinations.items():
+    for name, path in linked_destinations.items():
         if not points_to(path, current / name):
             point_to(path, current / name)
 
@@ -294,7 +296,9 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
     }
     # A first install can publish links whose targets only exist after activation.
     # Record every changed destination before migrating any of them.
-    changed = {name: path for name, path in destinations.items() if not points_to(path, current / name)}
+    desktop = f"{shared.APP}.desktop"
+    changed = {name: path for name, path in destinations.items()
+               if name == desktop or not points_to(path, current / name)}
     backup_dir = None
     for name, path in changed.items():
         backup = None
@@ -340,6 +344,9 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
         else:
             shared.systemctl("stop", shared.FILTER)
             shared.log("Noise removal will start when the custom microphone tracker is ready.")
+        launcher = destinations[desktop]
+        shared.durable_mkdir(launcher.parent)
+        shared.atomic_write(launcher, (release / desktop).read_text(encoding="utf-8"), mode=0o644)
         journal.unlink()
     except (Exception, KeyboardInterrupt) as error:
         try:
@@ -398,8 +405,12 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
         shutil.copyfile(path, release / name)
         (release / name).chmod(0o755 if name in executables else 0o644)
     desktop = f"{shared.APP}.desktop"
-    (release / desktop).write_text((contrib / desktop).read_text(encoding="utf-8")
-                                   .replace("@BINARY@", str(binary)), encoding="utf-8")
+    icon = str(destinations[f"{shared.APP}-256.png"])
+    # The desktop-entry format treats backslashes and control whitespace as escapes.
+    icon = icon.translate(str.maketrans({"\\": r"\\", "\n": r"\n", "\r": r"\r", "\t": r"\t"}))
+    launcher_text = (contrib / desktop).read_text(encoding="utf-8")
+    launcher_text = launcher_text.replace("Icon=@ICON@", f"Icon={icon}").replace("Exec=@BINARY@", f"Exec={binary}")
+    (release / desktop).write_text(launcher_text, encoding="utf-8")
     if shutil.which("desktop-file-validate"):
         try:
             shared.run("desktop-file-validate", str(release / desktop))

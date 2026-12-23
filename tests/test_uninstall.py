@@ -678,6 +678,45 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(state["releases"], [str(entry.parent)])
         self.assertIn(icon, shared.release_files(entry.parent))
 
+    def test_install_replaces_legacy_launcher_symlink_with_a_file(self):
+        self.record_flat_fork_install()
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        destinations = shared.release_destinations(self.home, self.paths)
+        desktop = f"{shared.APP}.desktop"
+        launcher = destinations[desktop]
+        current = self.state_path.parent / "installations/current"
+        old_launcher = self.write(current / desktop, "[Desktop Entry]\nIcon=frame-mic-tuner\n")
+        launcher.unlink()
+        launcher.symlink_to(old_launcher)
+        old_bytes = launcher.read_bytes()
+        atomic_write = shared.atomic_write
+
+        def fail_after_publishing(path, *args, **kwargs):
+            atomic_write(path, *args, **kwargs)
+            if path == launcher:
+                raise OSError("launcher write failed")
+
+        with patch.object(shared, "atomic_write", fail_after_publishing), self.assertRaisesRegex(
+                OSError, "launcher write failed"):
+            self.install_package(new)
+
+        self.assertEqual(launcher.readlink(), old_launcher)
+        self.assertEqual(launcher.read_bytes(), old_bytes)
+        self.assertEqual(self.binary.read_text(), "old version")
+        self.assertEqual(self.install_package(new), 0)
+        self.assertTrue(launcher.is_file())
+        self.assertFalse(launcher.is_symlink())
+        entries = launcher.read_text().splitlines()
+        icon = destinations[f"{shared.APP}-256.png"]
+        self.assertIn(f"Icon={icon}", entries)
+        self.assertIn(f"Exec={self.binary}", entries)
+        self.assertTrue(icon.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.run_uninstall()
+        self.assertFalse(shared.present(launcher))
+        self.assertFalse(shared.present(icon))
+
     def test_fresh_install_enable_failure_removes_published_links(self):
         for path in (self.binary, self.installed, self.denoise, self.dropin):
             path.unlink()

@@ -6,6 +6,6 @@ Comment=Switch mic echo cancellation and noise suppression from the SteamVR dash
 Comment[ja]=SteamVR のダッシュボードからマイクのエコー除去・ノイズ除去を切り替える。常駐中にもう一度起動するとパネルを開く
 # 次の Exec の値は、インストールのときに実行ファイルの絶対パスに置き換える（Steam から起動されると PATH に ~/.local/bin が無いことがある）
 Exec=@BINARY@
-Icon=frame-mic-tuner
+Icon=@ICON@
 Terminal=false
 Categories=Utility;
