@@ -20,6 +20,7 @@
 #include <cstring>
 #include <new>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -89,6 +90,7 @@ public:
 
     ~RecordingNoiseRoute() {
         links_.clear();
+        nodeProxies_.clear();
         if (registry_ != nullptr) {
             spa_hook_remove(&registryListener_);
             pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_));
@@ -105,12 +107,12 @@ public:
             pw_registry_events e {};
             e.version = PW_VERSION_REGISTRY_EVENTS;
             e.global = [](void* data, uint32_t id, uint32_t, const char* type, uint32_t version,
-                          const spa_dict* props) {
+                          const spa_dict*) {
                 auto& self = *static_cast<RecordingNoiseRoute*>(data);
                 if (!self.valid_) return;
                 try {
-                    if (std::strcmp(type, PW_TYPE_INTERFACE_Node) == 0 && props != nullptr) {
-                        self.addNode(id, props);
+                    if (std::strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
+                        self.addNode(id, version);
                     } else if (std::strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
                         self.addLink(id, version);
                     }
@@ -193,30 +195,89 @@ private:
         }
     };
 
-    void addNode(uint32_t id, const spa_dict* props) {
-        const char* name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
-        if (name == nullptr) return;
-        const char* group = spa_dict_lookup(props, "node.link-group");
-        const char* mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
-        const char* virtualNode = spa_dict_lookup(props, PW_KEY_NODE_VIRTUAL);
+    struct Node {
+        Node(RecordingNoiseRoute& route, uint32_t id) : route(route), key(std::to_string(id)) {}
+
+        RecordingNoiseRoute& route;
+        std::string key;
+        pw_node* proxy = nullptr;
+        spa_hook listener {};
+
+        ~Node() {
+            if (proxy == nullptr) return;
+            spa_hook_remove(&listener);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(proxy));
+        }
+    };
+
+    void updateNode(const std::string& key, const pw_node_info& info) {
+        if (!(info.change_mask & (PW_NODE_CHANGE_MASK_STATE | PW_NODE_CHANGE_MASK_PROPS))) return;
+        const auto current = nodes_.find(key);
+        NoiseRouteNode node = current == nodes_.end() ? NoiseRouteNode{} : current->second;
+        if (info.change_mask & PW_NODE_CHANGE_MASK_STATE) node.available = info.state != PW_NODE_STATE_ERROR;
+        if ((info.change_mask & PW_NODE_CHANGE_MASK_PROPS) && info.props != nullptr) {
+            const auto property = [&](const char* key) -> std::string_view {
+                const char* value = spa_dict_lookup(info.props, key);
+                return value != nullptr ? value : "";
+            };
+            node.name = property(PW_KEY_NODE_NAME);
+            node.group = property(PW_KEY_NODE_LINK_GROUP);
+            const auto mediaClass = property(PW_KEY_MEDIA_CLASS);
+            node.audioSource = mediaClass == "Audio/Source";
+            node.recorder = mediaClass == "Stream/Input/Audio" && property(PW_KEY_NODE_VIRTUAL) != "true";
+        }
+        if (node.name.empty()) return;
+        if (current != nodes_.end()) {
+            const auto& previous = current->second;
+            if (node.name == previous.name && node.group == previous.group &&
+                node.available == previous.available && node.audioSource == previous.audioSource &&
+                node.recorder == previous.recorder) return;
+        }
         observeStart();
-        auto& node = nodes_[std::to_string(id)];
-        node.name = name;
-        node.group = group != nullptr ? group : "";
-        node.audioSource = mediaClass != nullptr && std::strcmp(mediaClass, "Audio/Source") == 0;
-        node.recorder = mediaClass != nullptr && std::strcmp(mediaClass, "Stream/Input/Audio") == 0 &&
-                        (virtualNode == nullptr || std::strcmp(virtualNode, "true") != 0);
+        nodes_.insert_or_assign(key, std::move(node));
         observeChange();
+    }
+
+    void addNode(uint32_t id, uint32_t version) {
+        // Registry globals expose only selected properties. Read the full node info
+        // to pair the source and capture sides of each filter and loopback.
+        const auto [it, inserted] = nodeProxies_.try_emplace(id, *this, id);
+        if (!inserted) return;
+        auto& node = it->second;
+        node.proxy = static_cast<pw_node*>(
+            pw_registry_bind(registry_, id, PW_TYPE_INTERFACE_Node, std::min(version, uint32_t{PW_VERSION_NODE}), 0));
+        if (node.proxy == nullptr) {
+            nodeProxies_.erase(it);
+            return;
+        }
+        static const pw_node_events events = [] {
+            pw_node_events e {};
+            e.version = PW_VERSION_NODE_EVENTS;
+            e.info = [](void* data, const pw_node_info* info) {
+                auto& node = *static_cast<Node*>(data);
+                if (!node.route.valid_) return;
+                try {
+                    node.route.updateNode(node.key, *info);
+                } catch (const std::bad_alloc&) {
+                    node.route.valid_ = false;
+                }
+            };
+            return e;
+        }();
+        if (pw_node_add_listener(node.proxy, &node.listener, &events, &node) < 0) nodeProxies_.erase(it);
     }
 
     void removeGlobal(uint32_t id) noexcept {
         if (!valid_) return;
         try {
-            const auto node = nodes_.find(std::to_string(id));
+            const auto node = nodeProxies_.find(id);
             const auto link = links_.find(id);
-            if (node == nodes_.end() && link == links_.end()) return;
+            if (node == nodeProxies_.end() && link == links_.end()) return;
             observeStart();
-            if (node != nodes_.end()) nodes_.erase(node);
+            if (node != nodeProxies_.end()) {
+                nodes_.erase(node->second.key);
+                nodeProxies_.erase(node);
+            }
             if (link != links_.end()) links_.erase(link);
             observeChange();
         } catch (const std::bad_alloc&) {
@@ -258,6 +319,7 @@ private:
     pw_registry* registry_ = nullptr;
     spa_hook registryListener_ {};
     NoiseRouteNodes nodes_;
+    std::map<uint32_t, Node> nodeProxies_;
     std::map<uint32_t, Link> links_;
     RecordingRouteHistory history_;
     bool valid_ = true;
@@ -462,7 +524,7 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
     return stream;
 }
 
-bool VoiceCheck::startRecording(const MicState& settings, const std::function<bool()>& canRecord) {
+bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const std::function<bool()>& canRecord) {
     exportedDirectory_.clear();
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden()) return false;
@@ -474,6 +536,7 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     }
     VoiceClip pending;
     pending.recordedAt = std::time(nullptr);
+    pending.quickMode = quickMode;
     pending.noiseMode = settings.noiseMode();
     pending.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
     pending.nsVad = settings.nsParams.vad;
@@ -488,6 +551,8 @@ bool VoiceCheck::startRecording(const MicState& settings, const std::function<bo
     pending.outputSpeaker = isBuiltinSpeaker(devices.defaultOutputKey);
     pending.inputKnown = !devices.defaultInputKey.empty();
     pending.externalMic = pending.inputKnown && !isBuiltinMic(devices.defaultInputKey);
+    if (pending.inputKnown && !pending.externalMic && (settings.noiseSelection > 0 || settings.nsKnown))
+        pending.selectedNoiseMode = pending.noiseMode;
     std::string sourceName;
     std::vector<int16_t> samples;
     try {
@@ -589,7 +654,9 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
             pending.echo = *echoMode != RecordingEchoMode::Off;
             pending.gain = *echoMode == RecordingEchoMode::Valve;
         }
-        pending.steadyDbKnown &= expectedBuiltin && *verifiedRoute->noiseMode == pending.noiseMode;
+        const bool expectedNoise = expectedBuiltin && *verifiedRoute->noiseMode == pending.noiseMode;
+        pending.nsParamsKnown &= expectedNoise;
+        pending.steadyDbKnown &= expectedNoise;
         pending.noiseMode = *verifiedRoute->noiseMode;
         pending.noiseKnown = true;
     } else {
@@ -597,6 +664,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
             !sourceName.empty() && sourceName == verifiedRoute->externalSource;
         pending.inputKnown = verifiedBypass;
         pending.externalMic = verifiedBypass;
+        if (verifiedRoute) pending.selectedNoiseMode.reset();
     }
     if (failure.reason) reason = failure.reason;
     if (failed || failure.reason) {
@@ -619,7 +687,9 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
             clip->samples.assign(samples.begin(), samples.begin() + count);
         }
         buildWave(*clip);
+        clip->number = nextClipNumber_;
         clips_.push_front(clip);
+        ++nextClipNumber_;
     } catch (const std::bad_alloc&) {
         diagnosticLog(LOG_WARNING, "event=voice.record_finished outcome=allocation_failed");
         error_ = VoiceError::Record;

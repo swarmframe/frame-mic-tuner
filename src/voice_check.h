@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,12 +27,15 @@ constexpr int kWaveBins = 160;             ///< 小さい波形の本数
 /** 録った 1 件。 */
 struct VoiceClip {
     uint64_t id = 0;
+    uint64_t number = 0;          ///< Sequence of retained test recordings in this session.
     std::time_t recordedAt = 0;   ///< 録り始めた時刻
+    bool quickMode = false;       ///< The settings tab when recording started.
     bool echoKnown = false;       ///< Echo cancellation and auto gain verified on the recording path.
     bool echo = false;
     bool gain = true;             ///< 録ったときにエコー除去の自動音量調整がかかっていたか（オフでも、自動音量調整なしの方が動いていなければ true）
     NoiseMode noiseMode = NoiseMode::Off;
     bool noiseKnown = false;
+    std::optional<NoiseMode> selectedNoiseMode;  ///< Setting at the start, if the live route cannot be confirmed.
     bool nsParamsKnown = false;   ///< 録ったときのノイズ除去の強さが読めていたか
     double nsVad = 0.0;           ///< 判定の厳しさ（%）
     double nsGrace = 0.0;         ///< 余韻（ms）
@@ -87,10 +91,12 @@ public:
     /**
      * 録音を始める（再生中なら止める）。既定の入力につなぐ。node.virtual は付けない
      * （tracker にマイク使用中と数えてもらい、本番と同じフィルターを通った音で録るため）。
-     * @param settings 録り始めたときの設定と音の出口・マイク（履歴に「AB13X・エコー除去オフ」などと出す）
+     * @param settings 録り始めたときの設定と音の出口・マイク
+     * @param quickMode 録り始めたときに「かんたん」タブだったか
      * @return 始められたら true
      */
-    bool startRecording(const MicState& settings, const std::function<bool()>& canRecord = {});
+    bool startRecording(const MicState& settings, bool quickMode = false,
+                        const std::function<bool()>& canRecord = {});
 
     /**
      * 録音を止めて、録った音を履歴のいちばん上に入れる（6 件目ならいちばん古いものを消す）。
@@ -153,6 +159,7 @@ private:
     std::string exportedDirectory_;
     std::deque<std::shared_ptr<const VoiceClip>> clips_;
     uint64_t nextId_ = 1;
+    uint64_t nextClipNumber_ = 1;
 
     // process runs on the data loop. Publish buffers before activating the
     // stream and retain them until PipeWire has destroyed the stream.

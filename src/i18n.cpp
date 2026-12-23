@@ -97,10 +97,11 @@ const UiText kEnglish = {
     "Auto gain is built into Echo cancel, so it only works while Echo cancel is on",
     // Voice check
     "Voice check", "Record what apps hear, then compare", "Record", "Stop", "Recording", "s", "%.1f s · %.1f s left",
-    "Record up to 10 s with the mic in use", "No recordings yet", "%s mic (no processing)", "Unknown setting",
-    "Export WAV", "Delete", "WAV saved to %s", "Couldn’t export WAV",
+    "Press Record to try it, up to %d s per clip, %zu clips max", "No recordings yet",
+    "Test audio %s", "Unprocessed mic", "Noise filter unknown", "%s (selected)",
+    "Export", "Delete", "WAV saved to %s", "Couldn’t export WAV",
     // Footer note
-    "Changes apply at once and are remembered per output. Use Export WAV to keep a recording",
+    "Changes apply at once and are remembered per output. Use Export to keep a WAV recording",
     "Autostart is not installed (run ./install.sh)", "Can't read the autostart state",
     // Errors
     "Read failed (wpctl)", "Mic switch is not installed (run ./install.sh, then reboot)",
@@ -179,10 +180,11 @@ const UiText kSimplifiedChinese = {
     "自动调节麦克风音量，需开启回声消除",
     // 收音测试
     "收音测试", "录一段，听听收音效果", "录音", "停止", "录音中", "秒", "%.1f 秒 · 剩余 %.1f 秒",
-    "按“录音”试录，最长 10 秒", "暂无录音", "%s 麦克风（未处理）", "设置未知",
-    "导出 WAV", "删除", "WAV已保存到 %s 目录", "无法导出 WAV",
+    "按“录音”试录，最长 %d 秒，最多 %zu 条", "暂无录音",
+    "测试音频 %s", "外接麦克风（未处理）", "降噪未知", "%s（已选）",
+    "导出", "删除", "WAV已保存到 %s 目录", "无法导出 WAV",
     // 底部说明
-    "各输出分别保存，即时生效。要保留录音，请使用「导出 WAV」",
+    "各输出分别保存，即时生效。要保留 WAV 录音，请使用「导出」",
     "重新安装后可设置自启动", "无法读取自启动状态",
     // 错误
     "无法读取设置", "设置不可用，请重新安装并重启 Frame",

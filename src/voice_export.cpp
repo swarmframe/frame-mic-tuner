@@ -54,12 +54,16 @@ std::string exportStem(const VoiceClip& clip) {
 
     const auto output = !clip.outputKnown ? "unknown" : clip.outputSpeaker ? "frame-speaker" : deviceLabel(clip.outputName);
     const auto mic = !clip.inputKnown ? "unknown" : clip.externalMic ? deviceLabel(clip.micName) : "frame-mic";
-    std::string name = std::string("voice-") + stamp + "_mic-" + mic + "_out-" + output;
-    if (clip.externalMic) return name + "_ec-bypass_agc-bypass_ns-bypass";
-
-    name += !clip.echoKnown ? "_ec-unknown_agc-unknown"
-                           : !clip.echo ? "_ec-off_agc-na" : clip.gain ? "_ec-on_agc-on" : "_ec-on_agc-off";
-    name += std::string("_ns-") + (clip.noiseKnown ? noiseModeName(clip.noiseMode) : "unknown");
+    const char* noise = clip.externalMic ? "bypass" : clip.noiseKnown ? noiseModeName(clip.noiseMode) : "unknown";
+    std::string name = std::string("voice-") + stamp + "_ns-" + noise;
+    if (!clip.externalMic && !clip.noiseKnown && clip.selectedNoiseMode)
+        name += std::string("_ns-setting-") + noiseModeName(*clip.selectedNoiseMode);
+    name += "_test-" + std::to_string(clip.number);
+    if (clip.quickMode) name += "_simple";
+    name += clip.externalMic ? "_ec-bypass_agc-bypass" :
+            !clip.echoKnown ? "_ec-unknown_agc-unknown" :
+            !clip.echo ? "_ec-off_agc-na" : clip.gain ? "_ec-on_agc-on" : "_ec-on_agc-off";
+    name += "_mic-" + mic + "_out-" + output;
     if (clip.noiseKnown && clip.noiseMode == NoiseMode::Valve && clip.nsParamsKnown) {
         name += "_vad-" + std::to_string(std::lround(clip.nsVad)) + "pct";
         name += "_grace-" + std::to_string(std::lround(clip.nsGrace)) + "ms";

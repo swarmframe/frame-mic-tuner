@@ -19,7 +19,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <functional>
 #include <initializer_list>
 #include <string_view>
@@ -57,7 +56,7 @@ constexpr double kFineToggleX = 200;   ///< 細かく調整: エコー除去の�
 constexpr double kFineToggleW = 170;   ///< オン / オフの切り替えの幅（エコー除去・自動音量調整とも。「✓ Oui」が縮まない幅）
 constexpr double kSliderLabelW = 170;  ///< 細かく調整: バーの見出しと説明の幅
 constexpr Rect kVoiceCard {kRightX, 92, kRightW, 568};
-constexpr double kMaxClipLabelW = 280;  ///< Leave room for the waveform and both row actions.
+constexpr double kClipWaveW = 80;
 // ---- 更新 ----
 constexpr Rect kUpdateCard {(kWidth - kLeftW) / 2.0, 92, kLeftW, 512};
 constexpr Rect kUpdateBox {kUpdateCard.x + frame_ui::kCardPadX, 244, kInnerW, 112};
@@ -820,19 +819,6 @@ double rowButtonW(const frame_ui::Canvas& ui, std::initializer_list<const char*>
 }
 
 /**
- * 録った時刻を「00:41」の形にする。
- * @param t 時刻
- * @return 文字列
- */
-std::string clockText(std::time_t t) {
-    std::tm tm {};
-    localtime_r(&t, &tm);
-    char text[16];
-    std::strftime(text, sizeof(text), "%H:%M", &tm);
-    return text;
-}
-
-/**
  * 「2026-10-08」を「10/8」にする。
  * @param date YYYY-MM-DD
  * @return M/D（読めなければ空）
@@ -861,6 +847,17 @@ std::string summaryText(bool echo, bool gain, NoiseMode mode, const UiText& t) {
     if (mode == NoiseMode::FftV2) text += std::string(t.labelSeparator) + t.nsModeFftV2;
     if (mode == NoiseMode::XiphRnn) text += std::string(t.labelSeparator) + t.nsModeXiphRnn;
     return text;
+}
+
+std::string clipNoiseLabel(NoiseMode mode, const UiText& t) {
+    switch (mode) {
+        case NoiseMode::Valve: return t.nsModeValve;
+        case NoiseMode::FftLegacy: return t.nsModeSteady;
+        case NoiseMode::FftV2: return t.nsModeFftV2;
+        case NoiseMode::XiphRnn: return t.nsModeXiphRnn;
+        case NoiseMode::Off: return t.chipNsOff;
+    }
+    return t.clipNoiseUnknown;
 }
 
 /** 音の出口の一覧の 1 行（つながっている出口と、覚えているがつながっていない出口）。 */
@@ -2062,15 +2059,17 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
     } else if (!voice.exportedDirectory.empty()) {
         drawWavSaved(ui, t, voice.exportedDirectory, x, noticeBaseline, right - x);
     } else if (!voice.recording) {
-        const double size = ui.fit(t.voiceIdle, 14, 11, right - x);
-        ui.text(x, lineBaseline, ui.ellipsize(t.voiceIdle, size, right - x), size, rgb(kTextMuted));
+        char hint[256];
+        std::snprintf(hint, sizeof(hint), t.voiceIdleFormat, static_cast<int>(kVoiceMaxSec), kVoiceHistory);
+        const double size = ui.fit(hint, 14, 11, right - x);
+        ui.text(x, lineBaseline, ui.ellipsize(hint, size, right - x), size, rgb(kTextMuted));
     }
 
     // 履歴（新しい順に 5 件まで）
     fillRounded(cr, {x, 216, right - x, 1}, 0, kDivider);
     if (voice.clips.empty()) ui.text(x, 226 + 40, t.noClips, 16, rgb(kTextMuted));
     const double deleteW = frame_ui::buttonWidth(ui, t.deleteRecording, 82);
-    const double exportW = frame_ui::buttonWidth(ui, t.exportWav, 124);
+    const double exportW = frame_ui::buttonWidth(ui, t.exportRecording, 82);
     for (size_t i = 0; i < voice.clips.size() && i < kVoiceHistory; ++i) {
         const VoiceClip& clip = *voice.clips[i];
         const double top = 226 + i * 84.0;
@@ -2095,44 +2094,53 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
         }
         addButton({PanelAction::Play, index, clipKey}, play);
 
-        // 時刻・長さ（1 行目）と、録ったときの出口と設定（2 行目。例:「AB13X・エコー除去オフ」）
+        // 録音番号と長さ（1 行目）、ノイズ除去を先頭にした設定（2 行目）。
         const double tx = play.right() + 14;
         const Rect deleteButton {right - deleteW, cy - 24, deleteW, 48};
         const Rect exportButton {deleteButton.x - 8 - exportW, cy - 24, exportW, 48};
-        const double textW = std::min(kMaxClipLabelW, exportButton.x - tx - 108);
-        const double timeW = ui.text(tx, top + 31, clockText(clip.recordedAt), 18, rgb(kText), true);
+        constexpr double gap = 14;
+        const double textW = exportButton.x - tx - 2 * gap - kClipWaveW;
         char length[32];
         std::snprintf(length, sizeof(length), "%.1f %s", clip.seconds(), t.seconds);
-        ui.text(tx + timeW + 8, top + 31, length, 13, rgb(kTextMuted));
-        std::string label;
+        const double titleW = textW - ui.measure(length, 13) - 8;
+        const std::string title = format1(t.clipTitleFormat, std::to_string(clip.number));
+        const double titleSize = ui.fit(title, 18, 14, titleW, true);
+        const double nameW = ui.text(tx, top + 31, ui.ellipsize(title, titleSize, titleW, true),
+                                     titleSize, rgb(kText), true);
+        ui.text(tx + nameW + 8, top + 31, length, 13, rgb(kTextMuted));
+        std::string label = t.clipNoiseUnknown;
         if (clip.externalMic) {
-            label = format1(t.clipExternalFormat, shortDeviceName(clip.micName));
-        } else if (!clip.echoKnown || !clip.noiseKnown) {
-            label = t.unknownSetting;
-        } else {
-            const NoiseMode mode = clip.noiseMode;
-            label = summaryText(clip.echo, clip.gain, mode, t);
-            if (mode == NoiseMode::Valve && clip.nsParamsKnown) {
-                char numbers[32];
-                std::snprintf(numbers, sizeof(numbers), " %.0f%%/%.0fms", clip.nsVad, clip.nsGrace);
-                label += numbers;
-            }
-            if (isFft(mode) && clip.steadyDbKnown) {
-                char numbers[32];
-                std::snprintf(numbers, sizeof(numbers), " %.0fdB", clip.steadyDb);
-                label += numbers;
-            }
-            if (clip.outputKnown) {
-                const std::string output = clip.outputSpeaker ? std::string(t.speaker) : shortDeviceName(clip.outputName);
-                if (!output.empty()) label = output + t.labelSeparator + label;
-            }
+            label = t.clipUnprocessed;
+        } else if (clip.noiseKnown) {
+            label = clipNoiseLabel(clip.noiseMode, t);
+        } else if (clip.selectedNoiseMode) {
+            label = format1(t.clipNoiseSelectedFormat, clipNoiseLabel(*clip.selectedNoiseMode, t));
         }
-        const double labelSize = ui.fit(label, 13, 11, textW);
+        double labelSize = ui.fit(label, 13, 11, textW);
+        const auto appendDetail = [&](const std::string& detail, bool shrink = false) {
+            if (detail.empty()) return;
+            const std::string expanded = label + t.labelSeparator + detail;
+            const double size = shrink ? ui.fit(expanded, labelSize, 11, textW) : labelSize;
+            if (ui.measure(expanded, size) <= textW) {
+                label = expanded;
+                labelSize = size;
+            }
+        };
+        if (clip.quickMode) appendDetail(t.tabQuick, true);
+        if (clip.externalMic) {
+            appendDetail(shortDeviceName(clip.micName));
+        } else {
+            if (clip.echoKnown) {
+                appendDetail(clip.echo ? t.rowEcho : t.sumEchoOff, true);
+                if (clip.echo) appendDetail(clip.gain ? t.rowGain : std::string(t.rowGain) + " " + t.off, true);
+            }
+            if (clip.outputKnown) appendDetail(clip.outputSpeaker ? t.speaker : shortDeviceName(clip.outputName));
+        }
         ui.text(tx, top + 54, ui.ellipsize(label, labelSize, textW), labelSize, rgb(kTextSoft));
 
         // 波形（3px の棒を 2px おき）。再生中は再生済みの部分をピンクに
-        const double waveX = tx + textW + 14;
-        const double waveW = exportButton.x - 14 - waveX;
+        const double waveX = tx + textW + gap;
+        const double waveW = exportButton.x - gap - waveX;
         const int bars = std::max(1, static_cast<int>((waveW + 2) / 5));
         const double playedX = playing ? waveX + waveW * std::clamp(voice.playSec / std::max(0.01, clip.seconds()), 0.0, 1.0)
                                        : waveX;
@@ -2147,7 +2155,8 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
             const double bh = std::max(6.0, amplitude * 44);
             fillRounded(cr, {bx, cy - bh / 2, 3, bh}, 1.5, playing && bx < playedX ? kAccent : kTextMuted);
         }
-        addButton({PanelAction::ExportRecording, index, clipKey}, frame_ui::drawButton(ui, exportButton, t.exportWav));
+        addButton({PanelAction::ExportRecording, index, clipKey},
+                  frame_ui::drawButton(ui, exportButton, t.exportRecording));
         addButton({PanelAction::DeleteRecording, index, clipKey},
                   frame_ui::drawButton(ui, deleteButton, t.deleteRecording, frame_ui::ButtonKind::Danger));
     }

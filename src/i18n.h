@@ -128,11 +128,13 @@ struct UiText {
     const char* recording;         ///< 録音中
     const char* seconds;           ///< 秒の単位（前に数字）
     const char* elapsedFormat;     ///< 録音中の経過と残り（printf 形式。%.1f が 2 つ）
-    const char* voiceIdle;         ///< 録音していないときの説明
+    const char* voiceIdleFormat;   ///< 録音していないときの説明（最大秒数・件数）
     const char* noClips;           ///< 履歴が空
-    const char* clipExternalFormat;///< 外付けのマイクで録った履歴（%s はマイクの短い名前）
-    const char* unknownSetting;    ///< 録ったときの設定が分からない
-    const char* exportWav;
+    const char* clipTitleFormat;   ///< 録音の名前（%s は履歴の連番）
+    const char* clipUnprocessed;   ///< 外付けのマイクで録った履歴
+    const char* clipNoiseUnknown;  ///< 録ったときのノイズ除去を確認できない
+    const char* clipNoiseSelectedFormat;  ///< 録音開始時に選ばれていたノイズ除去設定
+    const char* exportRecording;
     const char* deleteRecording;
     const char* exportedWavFormat;
     const char* errExportWav;

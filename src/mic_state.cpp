@@ -331,7 +331,9 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
                     const NoiseRouteNode& capture = nodes.at(it->second);
                     if (!capture.available || capture.group != source->group) continue;
                     const auto found = inputs.find(it->second);
-                    if (found == inputs.end()) continue;
+                    if (found == inputs.end() ||
+                        std::none_of(found->second.begin(), found->second.end(),
+                                     [](const Link& link) { return link.active; })) continue;
                     if (upstream) return std::nullopt;
                     upstream = &found->second;
                 }

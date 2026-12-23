@@ -983,24 +983,26 @@ VoiceView fakeVoiceView(const Options& options) {
     view.error = options.fakeVoiceError;
     // 新しい順。録ったときの出口・マイク・設定をいろいろにして、聞き比べの様子にする（見本と同じ並び）
     const double lengths[] = {3.2, 5.0, 4.1, 2.4, 8.1};
-    const bool echoes[] = {false, true, false, true, true};
-    const bool nss[] = {false, false, false, true, false};
-    const bool gains[] = {true, false, true, true, true};  // 2 件目は「エコー除去オン・自動音量オフ」
+    const NoiseMode modes[] = {NoiseMode::Valve, NoiseMode::Off, NoiseMode::Off, NoiseMode::XiphRnn, NoiseMode::FftV2};
     const bool speakers[] = {false, true, false, true, true};
     const bool externals[] = {false, false, true, false, false};
     const std::time_t now = std::time(nullptr);
     for (int i = 0; i < options.fakeHistory; ++i) {
         auto clip = std::make_shared<VoiceClip>();
-        clip->id = static_cast<uint64_t>(100 - i);
+        clip->number = static_cast<uint64_t>(options.fakeHistory - i);
+        clip->id = clip->number;
         clip->recordedAt = now - 90 * (i + 1);
-        clip->echoKnown = true;
-        clip->echo = echoes[i];
-        clip->gain = gains[i];
-        clip->noiseMode = noiseModeOf(nss[i], i == 1);
-        clip->noiseKnown = true;
+        clip->quickMode = i == 1;
+        clip->echoKnown = i != 2 && i != 3;
+        clip->echo = i != 1;
+        clip->gain = i == 0;
+        clip->noiseMode = modes[i];
+        clip->noiseKnown = i != 2 && i != 3;
+        if (i == 3) clip->selectedNoiseMode = modes[i];
         clip->outputKnown = true;
         clip->outputSpeaker = speakers[i];
         clip->outputName = speakers[i] ? "Built-in Audio" : "AB13X USB Audio";
+        clip->inputKnown = i != 3;
         clip->externalMic = externals[i];
         clip->micName = "AB13X USB Audio";
         clip->nsParamsKnown = true;
@@ -1561,6 +1563,15 @@ int runSelfTest() {
                builtin && builtin->echoMode == RecordingEchoMode::Off &&
                    valve && valve->echoMode == RecordingEchoMode::Valve &&
                    custom && custom->echoMode == RecordingEchoMode::NoAutoGain);
+        liveNodes["rnn-capture"].name = liveNodes["idle-rnn-capture"].name = "ns_capture";
+        liveNodes["rnn-source"].name = "ns_source";
+        for (const char* id : {"rnn-capture", "idle-rnn-capture", "rnn-source"}) liveNodes[id].group = "rnn";
+        const auto echoAndRnn = traceRecordingRoute(liveNodes,
+            {{"frame", "valve-capture", true}, {"valve-source", "rnn-capture", true},
+             {"frame", "idle-rnn-capture", false, true}, {"rnn-source", "recorder", true}}, "recorder");
+        expect("Voice Check: identify RNN and echo through the active capture when another is paused",
+               echoAndRnn && echoAndRnn->noiseMode == NoiseMode::Valve &&
+                   echoAndRnn->echoMode == RecordingEchoMode::Valve);
         RecordingRouteHistory echoFallback;
         echoFallback.observe(custom);
         echoFallback.observe(valve);
@@ -2681,7 +2692,7 @@ int runOverlay(const Options& options) {
                     voice.stopRecording();
                 } else if (hit.key == "start" && !voice.recording() && vr.panelVisible()) {
                     std::fprintf(stderr, "[操作] 録音\n");
-                    voice.startRecording(state, panelIsVisible);
+                    voice.startRecording(state, config.tab == PanelTab::Quick, panelIsVisible);
                 }
                 break;
             case PanelAction::Play:
@@ -2839,7 +2850,7 @@ int runOverlay(const Options& options) {
         worker.setActive(visible);
         if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden) && vr.panelVisible()) {
             std::fprintf(stderr, "[声] 確認用: パネルが開いたので録音を始めます\n");
-            voice.startRecording(state, panelIsVisible);
+            voice.startRecording(state, config.tab == PanelTab::Quick, panelIsVisible);
         }
         dirty |= voice.update();
 
