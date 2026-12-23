@@ -33,12 +33,13 @@ class CleanupCheckTests(unittest.TestCase):
             saved = Path(work) / "temp/steam-frame-ip"
             with (patch.object(logs, "SAVED_IP", saved), patch("sys.argv", ["check_clean.py"]),
                   patch("builtins.input", side_effect=["192.0.2.10"]) as prompt,
-                  contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stdout(io.StringIO()) as output,
                   patch.object(check_clean.subprocess, "run", return_value=audit_response(residue=True)) as ssh):
                 self.assertEqual(check_clean.main(), 1)
                 self.assertEqual(saved.read_text(), "192.0.2.10\n")
                 self.assertEqual(check_clean.main(), 1)
                 prompt.assert_called_once()
+                self.assertIn("Check completed. Uninstall remnants", output.getvalue())
                 for call in ssh.call_args_list:
                     self.assertEqual(call.args[0], logs.headset_ssh("192.0.2.10"))
                     compile(call.kwargs["input"], "<ssh>", "exec")
@@ -64,6 +65,7 @@ class CleanupCheckTests(unittest.TestCase):
                         compile(sudo[-1], "<sudo ssh>", "exec")
                         if remote_status in (1, 12, 13):
                             self.assertIn("Some checks remain unverified", output.getvalue())
+                            self.assertNotIn("Check completed.", output.getvalue())
                         if remote_status == 1:
                             self.assertIn(f"[UNVERIFIED] Protected path {path}", output.getvalue())
 

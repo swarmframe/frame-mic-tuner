@@ -66,7 +66,10 @@ def finish(residue, unknown):
     if unknown:
         print("Some checks remain unverified.")
     if residue:
-        print("Result: uninstall remnants or audio changes found.")
+        if unknown:
+            print("Confirmed uninstall remnants or audio changes were found.")
+        else:
+            print("Check completed. Uninstall remnants or audio changes were found.")
         return 1
     if unknown:
         print("Result: cleanup could not be verified.")

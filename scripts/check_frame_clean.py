@@ -133,8 +133,9 @@ def related_tree(audit, root, deadline):
             audit.notes.add(f"Source checkout {directory}")
             subdirs.clear()
             continue
-        if shared.RELEASE_MANIFEST in files:
-            audit.residues.add(f"Extracted release {directory / shared.RELEASE_MANIFEST}")
+        manifest = directory / shared.RELEASE_MANIFEST
+        if shared.RELEASE_MANIFEST in files and f"Path {manifest}" not in audit.residues:
+            audit.residues.add(f"Extracted release {manifest}")
         for name in (*subdirs, *files):
             if APP_MARKER.search(name) and name != shared.RELEASE_MANIFEST:
                 path = directory / name
@@ -224,7 +225,8 @@ def config_tree(audit, root, deadline=math.inf, *, privileged=False):
         for name in (*subdirs, *files):
             path = directory / name
             if APP_MARKER.search(name):
-                audit.residues.add(f"Configuration path {path}")
+                if f"Path {path}" not in audit.residues:
+                    audit.residues.add(f"Configuration path {path}")
             elif path.suffix in (".conf", ".lua", ".desktop", ".service", ".socket", ".target", ".timer", ".path"):
                 inspect_config_file(audit, path, privileged=privileged)
 
@@ -269,8 +271,11 @@ def inspect_state(audit, roots, mute_root):
 def unit_properties(unit):
     properties = ("LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,Environment,"
                   "ExecCondition,ExecStartPre,ExecStart,ExecStartPost,EnvironmentFiles,Wants,Requires")
-    output = shared.systemctl("show", "--property=" + properties, unit).stdout
-    return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    result = shared.systemctl("show", "--property=" + properties, unit, check=False)
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if not {"LoadState", "ActiveState"} <= fields.keys():
+        raise shared.OperationError(result.stderr.strip() or f"Could not verify {unit}")
+    return fields
 
 
 def inspect_units(audit):
@@ -279,15 +284,18 @@ def inspect_units(audit):
         status = audit.attempt(f"Unit {unit}", uninstall.unit_status, unit)
         if status and (status["LoadState"] != "not-found" or not uninstall.stopped(status)):
             audit.residues.add(f"Unit {unit}: {status['LoadState']}, {status['ActiveState']}")
-    for unit in (*AUDIO_UNITS, "steamvr.service"):
+    audio_fields = {}
+    for unit in (*AUDIO_UNITS, uninstall.PIPEWIRE_PULSE_SOCKET, "steamvr.service"):
         fields = audit.attempt(f"Service {unit}", unit_properties, unit)
         if not fields:
             continue
+        audio_fields[unit] = fields
         if unit in (uninstall.PIPEWIRE, shared.WIREPLUMBER) and (
-                fields.get("LoadState") != "loaded" or fields.get("ActiveState") != "active"):
-            audit.unknown.add(f"Native audio service {unit} is not active")
-        if unit == uninstall.PIPEWIRE_PULSE and fields.get("ActiveState") == "failed":
-            audit.unknown.add(f"Native audio service {unit} has failed")
+                fields.get("LoadState") != "loaded" or fields.get("ActiveState") != "active"
+                or fields.get("MainPID", "0") == "0"):
+            audit.unknown.add(f"Native audio service {unit} is not running")
+        if unit in (uninstall.PIPEWIRE_PULSE, uninstall.PIPEWIRE_PULSE_SOCKET) and fields.get("ActiveState") == "failed":
+            audit.unknown.add(f"Native audio unit {unit} has failed")
         for key, value in fields.items():
             if APP_MARKER.search(value):
                 audit.residues.add(f"Service {unit} still references the application in {key}")
@@ -300,6 +308,11 @@ def inspect_units(audit):
                 mapping = line.split(maxsplit=5)
                 if len(mapping) == 6 and APP_MARKER.search(mapping[5]):
                     audit.residues.add(f"{unit} has mapped {mapping[5]}")
+    pulse = audio_fields.get(uninstall.PIPEWIRE_PULSE, {})
+    if (pulse.get("ActiveState") == "active"
+            and uninstall.PIPEWIRE_PULSE_SOCKET in pulse.get("Requires", "").split()
+            and audio_fields.get(uninstall.PIPEWIRE_PULSE_SOCKET, {}).get("ActiveState") != "active"):
+        audit.unknown.add(f"{uninstall.PIPEWIRE_PULSE_SOCKET} is required by running PulseAudio but is not active")
     return environments
 
 
@@ -335,7 +348,7 @@ def inspect_audio(audit):
             inspect_graph(audit, manager, "PipeWire manager")
     if (not uninstall.live_audio_defaults(client) or shared.metadata(client, "sm-settings") is None
             or manager is None or not shared.tracker_graph_compatible(manager)
-            or shared.metadata(client, "steamos-filters") is None):
+            or shared.metadata(client, shared.STEAMOS_FILTERS) is None):
         audit.unknown.add("SteamOS microphone filters, tracker metadata or default audio nodes could not be verified")
     else:
         for kind in ("source", "sink"):
@@ -395,6 +408,9 @@ def inspect(audit, home, current, state_path, baseline):
     roots = [current, shared.locations({}, home), *(shared.locations(env, home) for env in environments)]
     mute_root = shared.locations({**manager_env, **service_envs.get(shared.WIREPLUMBER, {})}, home)["wp_state"]
     state = audit.attempt("On-headset restore.json", shared.read_state, state_path)
+    if state and state.get("uninstalling") is True:
+        checkpoint = "after audio reload" if state.get("audio_reloaded") else "at the audio reload checkpoint"
+        audit.notes.add(f"The headset has an incomplete uninstall {checkpoint}.")
     records = [record for record in (state, baseline) if record is not None]
     for record in records:
         recorded = audit.attempt("Recorded install paths", lambda: [

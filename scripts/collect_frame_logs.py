@@ -19,7 +19,7 @@ RECORDINGS = HOME / ".local/share" / APP / "recordings"
 INSTALL = HOME / ".local/bin" / APP
 USERCTL = ("systemctl", "--user", "--no-pager")
 APP_UNITS = tuple(f"{APP}{suffix}.service" for suffix in ("", "-denoise", "-update"))
-AUDIO_UNITS = ("pipewire.service", "pipewire-pulse.service", "wireplumber.service")
+AUDIO_UNITS = ("pipewire.service", "pipewire-pulse.service", "pipewire-pulse.socket", "wireplumber.service")
 SESSION_UNITS = (*APP_UNITS, *AUDIO_UNITS, "steamvr.service")
 
 
