@@ -172,11 +172,11 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 先看 `diagnostics/summary.json`，其中汇总了采集时的服务状态、tracker 就绪标记，以及采集窗口内出现过的警告。`diagnostics/events.txt` 保留最近七天系统日志中可读取的最多 2,000 条关键事件。路由验证确认正在录音的流能连到内置麦克风，并经过已选用的自定义滤镜。排查试录时，可以用面板进程 PID 和片段编号串起录音、回放和导出，导出事件里会附上 WAV 文件名。
 
-卸载后，在电脑上运行 `just check-clean`。它使用同一个 `temp/steam-frame-ip`，也接受 `just check-clean <新 IP>`。脚本通过 SSH 只读检查安装和更新残留、进程和自启、WirePlumber 的磁盘状态，以及 PipeWire 中的默认设备和 SteamOS 原生麦克风滤镜。退出码 `0` 表示检查范围内通过，`1` 表示发现残留或音频值有差异，`2` 表示无法完成验证。
+卸载后，在电脑上运行 `just check-clean`。它与 `just logs` 共用 `temp/steam-frame-ip`，也接受 `just check-clean <新 IP>`。脚本通过 SSH 只读检查安装目录、下载包、源码副本、进程、自启和 systemd 单元，以及 WirePlumber 的磁盘状态、配置和脚本、PipeWire 节点和默认设备。它检查系统和用户服务及 socket 的失败状态、音频栈的状态和重启计数，并使用本机 SteamOS 包数据库核对正在使用的原生音频文件。PulseAudio 兼容服务已经运行时，脚本会查询它的音频端点。退出码 `0` 表示检查范围内通过，`1` 表示发现残留或健康异常，`2` 表示缺少验证证据。
 
 文件扫描遇到权限拒绝时，命令会另开一次 SSH 连接，用头显上的 `sudo` 只读复查这些路径。终端可能再次提示输入 SSH 或 `sudo` 密码。复查仍然无法读取的路径会标为 `UNVERIFIED`。音频检查使用 `steamos` 用户会话。
 
-如有同一头显、同一次安装在卸载前用 `just logs` 保存的 `app/restore.json`，可运行 `just check-clean "" temp/logs/<时间戳>/app/restore.json`。空的 IP 参数复用缓存。这份记录可用于核对历史安装路径、VAD 和静音。源码、下载的压缩包和手动导出的 WAV 会作为相关文件提示。共享日志仍按系统规则保留。
+如有同一头显、同一次安装在卸载前用 `just logs` 保存的 `app/restore.json`，可运行 `just check-clean "" temp/logs/<时间戳>/app/restore.json`。空的 IP 参数复用缓存。检查会读取该诊断目录的服务状态、默认路由、VAD 和静音基线，并从采集时间起核对音频服务的停止和恢复记录。第三个参数可单独指定卸载开始前的时间，例如 `just check-clean "" path/to/restore.json "2026-12-24 04:40:00"`，以头显上的时间为准。缺少基线或可读日志时，相应项目会标为 `UNVERIFIED`。文件扫描覆盖已知安装及配置路径、记录过的自定义路径、头显用户主目录和常见安装位置。共享日志仍按 SteamOS 规则保留。
 
 ## 隐私
 

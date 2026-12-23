@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shlex
@@ -23,6 +24,7 @@ def remote_script(entry, argument):
     # Supply the current uninstaller's inventory in memory. The headset may
     # have already removed its copies of both modules.
     sources = [(name, (ROOT / f"{name}.py").read_bytes()) for name in ("install_shared", "uninstall")]
+    sources.append(("check_frame_services", CHECKER.with_name("check_frame_services.py").read_bytes()))
     return f"""
 import sys
 from types import ModuleType
@@ -62,7 +64,7 @@ def check_protected(ssh, checks):
     return False, True
 
 
-def finish(residue, unknown):
+def finish(residue, unknown, unhealthy=False):
     if unknown:
         print("Some checks remain unverified.")
     if residue:
@@ -71,6 +73,9 @@ def finish(residue, unknown):
         else:
             print("Check completed. Uninstall remnants or audio changes were found.")
         return 1
+    if unhealthy:
+        print("The check found SteamOS service or audio health problems.")
+        return 1
     if unknown:
         print("Result: cleanup could not be verified.")
         return 2
@@ -78,15 +83,43 @@ def finish(residue, unknown):
     return 0
 
 
+def read_baseline(path):
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or state.get("version") != 1:
+        raise ValueError("Expected a version 1 restore.json baseline")
+    bundle = path.parent.parent
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
+    commands = manifest.get("commands", {})
+    units, defaults = {}, None
+    unit_path = "system/user-unit-properties.txt"
+    if commands.get(unit_path, {}).get("exit") == 0:
+        for block in (bundle / unit_path).read_text(encoding="utf-8").split("\n\n"):
+            fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            if unit := fields.get("Id"):
+                units[unit] = {key: fields[key] for key in ("LoadState", "ActiveState") if key in fields}
+    graph_path = "audio/pw-dump.json"
+    if commands.get(graph_path, {}).get("exit") == 0:
+        for obj in json.loads((bundle / graph_path).read_bytes()):
+            if obj.get("props", {}).get("metadata.name") == "default":
+                defaults = {item["key"]: item.get("value") for item in obj.get("metadata", ())
+                            if item.get("subject") == 0 and item["key"].startswith("default.configured.audio.")}
+                break
+    captured = manifest.get("collected_at")
+    since = datetime.fromisoformat(captured).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if captured else ""
+    return {"state": state, "units": units, "defaults": defaults, "since": since}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ip", nargs="?", help="Set or replace the saved Steam Frame IP address")
     parser.add_argument("--baseline", help="Pre-uninstall app/restore.json from this installation and headset")
+    parser.add_argument("--since", default="", help="Headset journal time at or before the uninstall started")
     args = parser.parse_args()
     try:
-        baseline = Path(args.baseline).read_text(encoding="utf-8") if args.baseline else None
-        if baseline is not None and not isinstance(json.loads(baseline), dict):
-            raise ValueError("Expected a JSON object in the baseline")
+        baseline = read_baseline(Path(args.baseline)) if args.baseline else {}
+        if args.since:
+            baseline["since"] = args.since
         address = logs.headset_ip(args.ip, logs.SAVED_IP)
         ssh = logs.headset_ssh(address)
         print("Checking Steam Frame files, user services and audio state…", flush=True)
@@ -102,7 +135,7 @@ def main():
             extra_residue, extra_unknown = check_protected(ssh, report["blocked"])
             residue |= extra_residue
             unknown |= extra_unknown
-        return finish(residue, unknown)
+        return finish(residue, unknown, report["unhealthy"])
     except KeyboardInterrupt:
         return 130
     except (OSError, EOFError, ValueError, KeyError, TypeError) as error:

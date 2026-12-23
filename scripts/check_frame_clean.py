@@ -11,21 +11,28 @@ import time
 import install_shared as shared
 import uninstall
 
+if __package__:
+    from . import check_frame_services as services
+else:
+    import check_frame_services as services
 
-APP_MARKER = re.compile(r"frame[-_]mic[-_.]|\b(?:Frame Mic Tuner|Dragon Mic)\b", re.IGNORECASE)
+
+APP_MARKER = re.compile(r"frame[-_]mic(?:[-_.]|$)|\b(?:Frame Mic Tuner|Dragon[-_ ]Mic)\b", re.IGNORECASE)
 STOCK_TRACKER_DISABLED = re.compile(r'''["']?steamos\.microphone-tracker["']?\s*=\s*["']?disabled\b''')
 STOCK_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
-AUDIO_UNITS = (uninstall.PIPEWIRE, shared.WIREPLUMBER, uninstall.PIPEWIRE_PULSE)
 STATE_FILES = ("sm-settings", "steamos-filters", "default-routes", "default-nodes", "default-streams",
                *uninstall.STREAM_STATE_FILES)
-SYSTEM_DIRS = tuple(Path(base) / name for base in ("/etc", "/usr/share") for name in ("pipewire", "wireplumber"))
-SYSTEM_UNITS = tuple(Path(base) / session for base in ("/etc/systemd", "/usr/lib/systemd", "/run/systemd")
+SYSTEM_DIRS = tuple(Path(base) / name for base in ("/etc", "/usr/share", "/usr/local/share", "/usr/local/etc")
+                    for name in ("pipewire", "wireplumber"))
+SYSTEM_UNITS = tuple(Path(base) / session for base in ("/etc/systemd", "/usr/lib/systemd", "/run/systemd",
+                                                        "/usr/local/lib/systemd", "/usr/local/share/systemd")
                      for session in ("user", "system"))
 
 
 class Audit:
     def __init__(self):
         self.residues = set()
+        self.health = set()
         self.unknown = set()
         self.notes = set()
         self.blocked = set()
@@ -39,21 +46,15 @@ class Audit:
     def attempt(self, label, probe, *args):
         try:
             return probe(*args)
-        except (shared.OperationError, OSError, ValueError, TypeError, KeyError) as error:
+        except (shared.OperationError, OSError, EOFError, ValueError, TypeError, KeyError) as error:
             self.unknown.add(f"{label}: {error}")
             return None
 
     def findings(self):
-        for label, findings in (("RESIDUE", self.residues), ("UNVERIFIED", self.unknown), ("INFO", self.notes)):
+        for label, findings in (("RESIDUE", self.residues), ("HEALTH", self.health),
+                                ("UNVERIFIED", self.unknown), ("INFO", self.notes)):
             for item in sorted(findings):
                 yield f"[{label}] {item}"
-
-
-def recorded_state(text):
-    state = json.loads(text)
-    if not isinstance(state, dict) or state.get("version") != 1:
-        raise ValueError("Expected a version 1 restore.json")
-    return state
 
 
 def exists(path):
@@ -127,10 +128,42 @@ def walk(audit, root, *, scan, owner=None, deadline=math.inf):
         yield parent, subdirs, files
 
 
+def read_regular_text(path, limit, *, follow_symlinks):
+    def open_file(name, flags):
+        flags |= os.O_NONBLOCK
+        if not follow_symlinks:
+            flags |= os.O_NOFOLLOW
+        return os.open(name, flags)
+
+    with open(path, "rb", opener=open_file) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("Expected a regular file")
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"File exceeds the {limit}-byte audit limit")
+    return data.decode("utf-8", errors="replace")
+
+
+def inspect_source_project(audit, path):
+    try:
+        if path.is_symlink():
+            return False
+        cmake = read_regular_text(path, 1024 * 1024, follow_symlinks=False)
+    except OSError as error:
+        audit.filesystem_error("source-project", path, error)
+        return False
+    except ValueError as error:
+        audit.unknown.add(f"Project identity {path}: {error}")
+        return False
+    if re.search(r"(?im)^\s*project\s*\(\s*frame-mic-tuner\b", cmake):
+        audit.residues.add(f"Source checkout {path.parent}")
+        return True
+    return False
+
+
 def related_tree(audit, root, deadline):
     for directory, subdirs, files in walk(audit, root, scan="related", deadline=deadline):
-        if "CMakeLists.txt" in files and {"install.sh", "install_shared.py"} <= set(files):
-            audit.notes.add(f"Source checkout {directory}")
+        if {"CMakeLists.txt", "install.sh"} <= set(files) and inspect_source_project(audit, directory / "CMakeLists.txt"):
             subdirs.clear()
             continue
         manifest = directory / shared.RELEASE_MANIFEST
@@ -141,7 +174,7 @@ def related_tree(audit, root, deadline):
                 path = directory / name
                 if f"Path {path}" in audit.residues:
                     continue
-                if name in subdirs or name.endswith((".tar.gz", ".tar.xz", ".tar.zst", ".zip", ".wav")):
+                if name in subdirs:
                     audit.notes.add(f"Related file or directory {path}")
                 else:
                     audit.residues.add(f"Path {path}")
@@ -162,9 +195,22 @@ def temp_tree(audit, root, owner, deadline):
                 inspect_temp_path(audit, directory / name, owner)
 
 
+def user_mounts(home):
+    bases = (home, Path("/run/media"), Path("/media"), Path("/mnt"))
+    mounts = set()
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        escaped = line.split()[4]
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), escaped))
+        if any(mount.is_relative_to(base) for base in bases):
+            mounts.add(mount)
+    return mounts
+
+
 def related_files(audit, home, roots):
     deadline = time.monotonic() + 30
-    locations = {home, *(dirs[key] for dirs in roots for key in ("config", "data", "cache", "runtime", "wp_state"))}
+    locations = {home, Path("/etc"), Path("/opt"), Path("/usr/local"),
+                 *(dirs[key] for dirs in roots for key in ("config", "data", "cache", "runtime", "wp_state"))}
+    locations.update(audit.attempt("Mounted storage inventory", user_mounts, home) or ())
     scanned = {}
     for root in sorted(locations):
         try:
@@ -193,16 +239,8 @@ def read_config(audit, path, *, privileged=False):
         return
     if not stat.S_ISREG(info.st_mode):
         return
-    def open_config(name, flags):
-        return os.open(name, flags | os.O_NONBLOCK | (os.O_NOFOLLOW if privileged else 0))
-
-    with open(path, "rb", opener=open_config) as source:
-        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            raise ValueError("Configuration is not a regular file")
-        text = source.read(1024 * 1024 + 1)
-    if len(text) > 1024 * 1024:
-        raise ValueError("Configuration exceeds 1 MiB")
-    for line in text.decode("utf-8", errors="replace").splitlines():
+    text = read_regular_text(path, 1024 * 1024, follow_symlinks=not privileged)
+    for line in text.splitlines():
         setting = line.strip()
         if setting.startswith(("#", ";", "--")):
             continue
@@ -269,8 +307,12 @@ def inspect_state(audit, roots, mute_root):
 
 
 def unit_properties(unit):
-    properties = ("LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,Environment,"
-                  "ExecCondition,ExecStartPre,ExecStart,ExecStartPost,EnvironmentFiles,Wants,Requires")
+    properties = ("LoadState,ActiveState,SubState,MainPID,Result,UnitFileState,NeedDaemonReload,Listen,"
+                  "NRestarts,ActiveEnterTimestampMonotonic,"
+                  "FragmentPath,DropInPaths,Environment,EnvironmentFiles,ExecCondition,ExecStartPre,ExecStart,"
+                  "ExecStartPost,ExecReload,ExecStop,ExecStopPost,Wants,WantedBy,Requires,RequiredBy,Requisite,"
+                  "PartOf,ConsistsOf,BindsTo,BoundBy,Conflicts,OnFailure,OnSuccess,Triggers,TriggeredBy,"
+                  "Upholds,UpheldBy,PropagatesStopTo,StopPropagatedFrom,PropagatesReloadTo,ReloadPropagatedFrom")
     result = shared.systemctl("show", "--property=" + properties, unit, check=False)
     fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     if not {"LoadState", "ActiveState"} <= fields.keys():
@@ -278,42 +320,80 @@ def unit_properties(unit):
     return fields
 
 
-def inspect_units(audit):
+def inspect_audio_environment(audit, context, environment):
+    for key, value in environment.items():
+        if (key in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LADSPA_PATH")
+                or key.startswith(("PIPEWIRE_", "WIREPLUMBER_"))) and APP_MARKER.search(value):
+            audit.residues.add(f"{context} still references the application in {key}")
+
+
+def inspect_units(audit, before):
     environments = {}
     for unit in uninstall.UNITS:
         status = audit.attempt(f"Unit {unit}", uninstall.unit_status, unit)
         if status and (status["LoadState"] != "not-found" or not uninstall.stopped(status)):
             audit.residues.add(f"Unit {unit}: {status['LoadState']}, {status['ActiveState']}")
     audio_fields = {}
-    for unit in (*AUDIO_UNITS, uninstall.PIPEWIRE_PULSE_SOCKET, "steamvr.service"):
+    for unit in (*services.AUDIO_UNITS, "steamvr.service"):
         fields = audit.attempt(f"Service {unit}", unit_properties, unit)
         if not fields:
             continue
-        audio_fields[unit] = fields
-        if unit in (uninstall.PIPEWIRE, shared.WIREPLUMBER) and (
-                fields.get("LoadState") != "loaded" or fields.get("ActiveState") != "active"
-                or fields.get("MainPID", "0") == "0"):
-            audit.unknown.add(f"Native audio service {unit} is not running")
-        if unit in (uninstall.PIPEWIRE_PULSE, uninstall.PIPEWIRE_PULSE_SOCKET) and fields.get("ActiveState") == "failed":
-            audit.unknown.add(f"Native audio unit {unit} has failed")
+        if unit in services.AUDIO_UNITS:
+            audio_fields[unit] = fields
+        else:
+            audit.notes.add(f"SteamVR service: {fields['LoadState']}, {fields['ActiveState']}/{fields.get('SubState', 'unknown')}")
+            previous = before.get(unit, {}).get("ActiveState")
+            if previous == "active" and fields["ActiveState"] != previous:
+                audit.health.add(f"SteamVR was active in the baseline and is now {fields['ActiveState']}")
         for key, value in fields.items():
             if APP_MARKER.search(value):
                 audit.residues.add(f"Service {unit} still references the application in {key}")
         environments[unit] = audit.attempt(f"Environment of {unit}", shared.systemd_environment,
                                            fields.get("Environment", "")) or {}
         pid = fields.get("MainPID", "0")
-        if unit in AUDIO_UNITS and pid.isdecimal() and pid != "0":
+        if unit in services.AUDIO_UNITS and pid.isdecimal() and pid != "0":
             maps = audit.attempt(f"Loaded libraries for {unit}", Path(f"/proc/{pid}/maps").read_text) or ""
             for line in maps.splitlines():
                 mapping = line.split(maxsplit=5)
                 if len(mapping) == 6 and APP_MARKER.search(mapping[5]):
                     audit.residues.add(f"{unit} has mapped {mapping[5]}")
-    pulse = audio_fields.get(uninstall.PIPEWIRE_PULSE, {})
-    if (pulse.get("ActiveState") == "active"
-            and uninstall.PIPEWIRE_PULSE_SOCKET in pulse.get("Requires", "").split()
-            and audio_fields.get(uninstall.PIPEWIRE_PULSE_SOCKET, {}).get("ActiveState") != "active"):
-        audit.unknown.add(f"{uninstall.PIPEWIRE_PULSE_SOCKET} is required by running PulseAudio but is not active")
-    return environments
+            raw = audit.attempt(f"Running environment of {unit}", Path(f"/proc/{pid}/environ").read_bytes)
+            if raw is not None:
+                pairs = (entry.split("=", 1) for entry in os.fsdecode(raw).split("\0") if "=" in entry)
+                inspect_audio_environment(audit, unit, dict(pairs))
+    return environments, audio_fields
+
+
+def active_audio_files(audit, units):
+    paths = {STOCK_TRACKER}
+    for fields in units.values():
+        for key in ("FragmentPath", "DropInPaths"):
+            paths.update(Path(part) for part in fields.get(key, "").split() if part.startswith("/"))
+        pid = fields.get("MainPID", "0")
+        if pid.isdecimal() and pid != "0":
+            executable = audit.attempt(f"Native audio executable PID {pid}", os.readlink, f"/proc/{pid}/exe")
+            if executable and executable.endswith(" (deleted)"):
+                audit.health.add(f"An audio service is running a deleted executable: {executable}")
+            elif executable and Path(executable).is_absolute():
+                paths.add(Path(executable))
+        environment = fields.get("EnvironmentFiles", "")
+        for filename in re.findall(r"(/\S+) \(ignore_errors=(?:yes|no)\)", environment):
+            inspect_config_file(audit, Path(filename))
+    return paths
+
+
+def confirm_audio_stability(audit, units):
+    keys = ("ActiveState", "SubState", "MainPID", "NRestarts", "ActiveEnterTimestampMonotonic")
+    stable = True
+    for unit, before in units.items():
+        after = audit.attempt(f"Final status of {unit}", unit_properties, unit)
+        if after is None:
+            stable = False
+        elif any(before.get(key) != after.get(key) for key in keys):
+            audit.unknown.add(f"{unit} changed state or restarted during the audit")
+            stable = False
+    if stable and len(units) == len(services.AUDIO_UNITS):
+        audit.notes.add("Audio service state and restart counters stayed stable during the audit.")
 
 
 def inspect_graph(audit, objects, label):
@@ -362,10 +442,10 @@ def check_preferences(audit, objects, baseline, saved_mutes):
     if vad is not None:
         audit.notes.add(f"Current SteamOS VAD threshold is {vad[0]}% with a grace period of {vad[1]} ms")
     if baseline is None:
-        audit.notes.add("Historical VAD and microphone mute values require a pre-uninstall restore.json baseline.")
+        audit.unknown.add("Historical VAD and microphone mute values require a pre-uninstall restore.json baseline")
         return
     if baseline.get("legacy"):
-        audit.notes.add("The baseline predates tracking some audio changes.")
+        audit.unknown.add("The baseline predates tracking some audio changes")
     if (expected := baseline.get("vad")) is not None:
         if len(expected) != 2 or not all(type(value) in (int, float) and math.isfinite(value) for value in expected):
             raise ValueError("Invalid VAD baseline")
@@ -375,6 +455,8 @@ def check_preferences(audit, objects, baseline, saved_mutes):
             audit.residues.add(f"VAD differs from baseline: current {vad}, before installation {expected}")
         else:
             audit.notes.add("VAD matches the baseline.")
+    elif vad is not None:
+        audit.unknown.add("The available VAD controls have no recorded pre-installation values")
     for identity, change in baseline["mutes"].items():
         name, before = (change["name"], change["before"]) if isinstance(change, dict) else (identity, change)
         key = (change["file"], change["key"]) if isinstance(change, dict) else (None, None)
@@ -399,11 +481,34 @@ def check_preferences(audit, objects, baseline, saved_mutes):
                 audit.residues.add(f"Mute differs from baseline for {name} ({location}): {muted}, previously {before}")
 
 
-def inspect(audit, home, current, state_path, baseline):
+def configured_audio_defaults(audit, objects, before):
+    if before is None:
+        audit.unknown.add("Configured default audio routes require a pre-uninstall PipeWire snapshot from just logs")
+        return
+    current = shared.metadata(objects, "default") or {}
+    for key in set(before) | {key for key in current if key.startswith("default.configured.audio.")}:
+        saved, observed = uninstall.node_name(before.get(key)), uninstall.node_name(current.get(key))
+        if saved != observed:
+            audit.health.add(f"Configured audio route differs for {key}: {saved} → {observed}")
+
+
+def inspect(audit, home, current, state_path, reference):
+    baseline = reference.get("state")
     manager = audit.attempt("User systemd environment", shared.systemctl, "show-environment")
     manager_env = audit.attempt("User systemd environment", shared.systemd_environment, manager.stdout) if manager else {}
     manager_env = manager_env or {}
-    service_envs = inspect_units(audit)
+    inspect_audio_environment(audit, "User systemd environment", manager_env)
+    for scope in ("user", "system"):
+        audit.attempt(f"{scope} systemd inventory", services.inspect_manager, audit, scope, APP_MARKER)
+    before = reference.get("units", {})
+    service_envs, audio_units = inspect_units(audit, before)
+    missing = set(services.AUDIO_UNITS) - before.keys()
+    if missing:
+        audit.unknown.add("Missing pre-uninstall service states for " + ", ".join(sorted(missing)))
+    services.inspect_audio_units(audit, audio_units, before)
+    services.inspect_pulse(audit, audio_units)
+    audit.attempt("Audio recovery journal", services.inspect_recovery_journal,
+                  audit, reference.get("since"), audio_units, before)
     environments = [manager_env, *({**manager_env, **env} for env in service_envs.values())]
     roots = [current, shared.locations({}, home), *(shared.locations(env, home) for env in environments)]
     mute_root = shared.locations({**manager_env, **service_envs.get(shared.WIREPLUMBER, {})}, home)["wp_state"]
@@ -419,36 +524,46 @@ def inspect(audit, home, current, state_path, baseline):
     configs, updaters = audit.attempt("Installed paths", known_paths, audit, home, roots, state_path, records) or (set(), set())
     processes = audit.attempt("Application processes", lambda: list(uninstall.app_processes(configs, updaters))) or []
     audit.residues.update(f"Application process PID {pid}" for pid in processes)
+    process_names = audit.attempt("System process inventory", shared.run, "ps", "-eo", "pid=,comm=")
+    if process_names:
+        for line in process_names.stdout.splitlines():
+            pid, _, name = line.strip().partition(" ")
+            if pid.isdecimal() and APP_MARKER.search(name):
+                audit.residues.add(f"Application process PID {pid}")
     audit.attempt("Filesystem scan", related_files, audit, home, roots)
     audit.attempt("Integration config", inspect_config, audit, roots, environments)
     saved_mutes = audit.attempt("Saved audio state", inspect_state, audit, roots, mute_root) or {}
     objects = audit.attempt("Live audio", inspect_audio, audit)
     if objects is not None:
         audit.attempt("Historical audio values", check_preferences, audit, objects, baseline or state, saved_mutes)
+        audit.attempt("Historical audio routes", configured_audio_defaults, audit, objects, reference.get("defaults"))
+    paths = active_audio_files(audit, audio_units)
+    for path in sorted(paths):
+        if path == STOCK_TRACKER or path.suffix in (".service", ".socket", ".conf", ".lua"):
+            inspect_config_file(audit, path)
+    audit.attempt("Effective SteamOS audio files", services.verify_vendor_files, audit, paths)
+    confirm_audio_stability(audit, audio_units)
 
 
-def collect_audit(baseline_text):
+def collect_audit(reference):
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={os.environ['XDG_RUNTIME_DIR']}/bus")
     audit = Audit()
-    if baseline_text is not None:
-        baseline = audit.attempt("Baseline", recorded_state, baseline_text)
-    else:
-        baseline = None
     try:
         home, current, state_path = shared.user_paths()
         with shared.operation_lock(home):
-            inspect(audit, home, current, state_path, baseline)
+            inspect(audit, home, current, state_path, reference)
     except (shared.OperationError, OSError, ValueError) as error:
         audit.unknown.add(str(error))
     return audit
 
 
-def report(baseline_text):
-    audit = collect_audit(baseline_text)
+def report(reference):
+    audit = collect_audit(reference)
     print(json.dumps({
         "findings": list(audit.findings()),
         "residue": bool(audit.residues),
+        "unhealthy": bool(audit.health),
         "unknown": bool(audit.unknown),
         "blocked": sorted(audit.blocked),
     }))
@@ -469,6 +584,8 @@ def privileged_audit(checks):
             inspect_path(audit, path)
         elif scan == "config-file":
             inspect_config_file(audit, path, privileged=True)
+        elif scan == "source-project":
+            inspect_source_project(audit, path)
         elif scan == "temp-entry":
             inspect_temp_path(audit, path, owner)
         elif path.is_symlink():

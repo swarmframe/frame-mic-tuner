@@ -15,5 +15,5 @@ logs ip="":
 
 # Check the Steam Frame for uninstall remnants and verify its audio stack.
 [no-exit-message]
-check-clean ip="" baseline="":
-    python3 -B scripts/check_clean.py --baseline {{quote(baseline)}} -- {{quote(ip)}}
+check-clean ip="" baseline="" since="":
+    python3 -B scripts/check_clean.py --baseline {{quote(baseline)}} --since={{quote(since)}} -- {{quote(ip)}}

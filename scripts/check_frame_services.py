@@ -3,10 +3,8 @@
 import gzip
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import shlex
 
 import install_shared as shared
 import uninstall
@@ -147,11 +145,11 @@ def verify_vendor_files(audit, paths):
         audit.notes.add(f"SteamOS package digests matched {verified} of {len(paths)} inspected native audio files.")
 
 
-def inspect_recovery_events(audit, entries, units):
+def inspect_recovery_events(audit, entries, current, before):
     pending, stopped, restored = set(), set(), set()
     for entry in entries:
         unit = entry.get("USER_UNIT")
-        if unit not in units or entry.get("JOB_RESULT") != "done":
+        if unit not in AUDIO_UNITS or entry.get("JOB_RESULT") != "done":
             continue
         message_id = entry.get("MESSAGE_ID")
         if message_id == STOPPED:
@@ -161,24 +159,27 @@ def inspect_recovery_events(audit, entries, units):
             pending.remove(unit)
             restored.add(unit)
     for unit in sorted(pending):
-        audit.unknown.add(f"The journal has a stop for {unit} without a later successful start in the checked window")
+        if before.get(unit, {}).get("ActiveState") == current.get(unit, {}).get("ActiveState") == "inactive":
+            audit.notes.add(f"After its last recorded stop, {unit} matches its original inactive state.")
+        else:
+            audit.unknown.add(f"The journal has a stop for {unit} without a later successful start in the checked window")
     for unit in sorted(restored - pending):
         audit.notes.add(f"The journal records a successful start after the stop of {unit}.")
     if not stopped:
-        audit.unknown.add("No audio stop/restart sequence was found in the supplied uninstall window")
+        audit.notes.add("No completed audio stops were recorded in the inspected journal window.")
 
 
-def inspect_recovery_journal(audit, since):
+def inspect_recovery_journal(audit, since, current, before):
     if not since:
         audit.unknown.add("Audio restart history requires the start time of the uninstall (check-clean's since argument)")
         return
     command = ("journalctl", "--user", "--no-pager", "--output=json", "--output-fields=USER_UNIT,JOB_RESULT,MESSAGE_ID")
-    previous = shared.run(*command, f"--until={since}", "--lines=1", timeout=10).stdout
+    matches = ("_COMM=systemd", *(f"USER_UNIT={unit}" for unit in AUDIO_UNITS))
+    previous = shared.run(*command, f"--until={since}", "--lines=1", *matches, timeout=10).stdout
     if not previous.strip():
         audit.unknown.add("The retained user journal does not demonstrate coverage at the start of the uninstall window")
-    result = shared.run(*command, f"--since={since}", "--lines=513", "_COMM=systemd",
-                        *(f"USER_UNIT={unit}" for unit in AUDIO_UNITS), timeout=10)
+    result = shared.run(*command, f"--since={since}", "--lines=513", *matches, timeout=10)
     entries = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     if len(entries) > 512:
         audit.unknown.add("The audio journal exceeds the inspection limit. Supply a narrower uninstall window")
-    inspect_recovery_events(audit, entries, AUDIO_UNITS)
+    inspect_recovery_events(audit, entries, current, before)
