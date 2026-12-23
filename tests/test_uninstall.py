@@ -47,10 +47,14 @@ class UninstallTests(unittest.TestCase):
         self.shared = self.paths["cache"] / "unrelated-app/catalog.json"
         self.write(self.shared, "shared cache\n")
         self.system_calls = []
+        self.pipewire_active = True
+        self.wireplumber_active = True
         self.pulse_active = False
+        self.pulse_socket_active = False
         self.filter_active = False
         self.install_graph = []
         self.wait_for_graph = shared.wait_for_graph
+        self.stop_unit = removal.stop_unit
         for module, name, fake in (
                 (shared, "systemctl", self.fake_systemctl),
                 (removal, "stop_unit", lambda unit: self.system_calls.append(("stop", unit))),
@@ -82,9 +86,30 @@ class UninstallTests(unittest.TestCase):
 
     def fake_systemctl(self, *args, **kwargs):
         self.system_calls.append(args)
+        if args[:2] == ("show", "--property=LoadState,ActiveState,ControlPID,MainPID"):
+            if args[-1] == removal.PIPEWIRE_PULSE_SOCKET:
+                active = "active" if self.pulse_socket_active else "inactive"
+                return SimpleNamespace(stdout=f"LoadState=loaded\nActiveState={active}\nControlPID=0\n")
+            running = {removal.PIPEWIRE: self.pipewire_active, shared.WIREPLUMBER: self.wireplumber_active,
+                       removal.PIPEWIRE_PULSE: self.pulse_active}
+            if args[-1] in running:
+                active = "active" if running[args[-1]] else "inactive"
+                pid = 123 if running[args[-1]] else 0
+                return SimpleNamespace(stdout=f"LoadState=loaded\nActiveState={active}\nControlPID=0\nMainPID={pid}\n")
+        if args in (("restart", removal.PIPEWIRE), ("start", removal.PIPEWIRE)):
+            self.pipewire_active = True
+        if args in (("start", shared.WIREPLUMBER), ("stop", shared.WIREPLUMBER)):
+            self.wireplumber_active = args[0] == "start"
+        if args == ("stop", removal.PIPEWIRE_PULSE_SOCKET):
+            self.pulse_socket_active = False
+        if args == ("stop", removal.PIPEWIRE_PULSE):
+            # A reconnect immediately activates the daemon if its listener is up.
+            self.pulse_active = self.pulse_socket_active
+        if args == ("start", removal.PIPEWIRE_PULSE_SOCKET):
+            self.pulse_socket_active = True
+        if args == ("start", removal.PIPEWIRE_PULSE):
+            self.pulse_active = self.pulse_socket_active = True
         status = 0
-        if args == ("is-active", "--quiet", removal.PIPEWIRE_PULSE) and not self.pulse_active:
-            status = 3
         if args == ("is-active", "--quiet", shared.FILTER) and not self.filter_active:
             status = 3
         if args in (("start", shared.FILTER), ("restart", shared.FILTER), ("stop", shared.FILTER)):
@@ -100,6 +125,12 @@ class UninstallTests(unittest.TestCase):
 
     def run_uninstall(self):
         removal.uninstall(self.home, self.state_path, self.paths, self.script)
+
+    def stop_pulse_unit(self, unit):
+        if unit in (removal.PIPEWIRE_PULSE_SOCKET, removal.PIPEWIRE_PULSE):
+            self.stop_unit(unit)
+        else:
+            self.system_calls.append(("stop", unit))
 
     def test_legacy_cleanup_preserves_unrelated_audio_and_shared_cache(self):
         guard = self.write(self.paths["config"] / shared.TRACKER_GUARD, "application startup guard\n")
@@ -374,6 +405,7 @@ class UninstallTests(unittest.TestCase):
 
     def test_failed_audio_reload_preserves_recovery_and_retries(self):
         self.pulse_active = True
+        self.pulse_socket_active = True
 
         def fails_first(*args, **kwargs):
             result = self.fake_systemctl(*args, **kwargs)
@@ -383,15 +415,20 @@ class UninstallTests(unittest.TestCase):
                 raise shared.OperationError("PipeWire recovery start failed")
             return result
 
-        with patch.object(shared, "systemctl", fails_first):
+        with patch.object(shared, "systemctl", fails_first), patch.object(removal, "stop_unit", self.stop_pulse_unit):
             with self.assertRaisesRegex(shared.OperationError, "PipeWire restart failed"):
                 self.run_uninstall()
         for path in (self.script, self.installed, self.state_path):
             self.assertTrue(path.is_file())
         self.assertLess(self.system_calls.index(("start", removal.PIPEWIRE)),
                         self.system_calls.index(("start", shared.WIREPLUMBER)))
-        self.assertIn(("restart", removal.PIPEWIRE_PULSE), self.system_calls)
-        self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
+        self.assertIn(("start", removal.PIPEWIRE_PULSE_SOCKET), self.system_calls)
+        self.assertIn(("start", removal.PIPEWIRE_PULSE), self.system_calls)
+        state = shared.read_state(self.state_path)
+        self.assertFalse(state["audio_reloaded"])
+        self.assertTrue(state["pulse_socket_active"])
+        self.assertTrue(self.pulse_socket_active)
+        self.assertTrue(self.pulse_active)
         self.run_uninstall()
         self.assertFalse(self.installed.exists())
 
@@ -409,7 +446,7 @@ class UninstallTests(unittest.TestCase):
                 self.run_uninstall()
 
         self.assertLess(self.system_calls.index(("start", shared.WIREPLUMBER)),
-                        self.system_calls.index(("restart", removal.PIPEWIRE_PULSE)))
+                        self.system_calls.index(("start", removal.PIPEWIRE_PULSE)))
         self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
         self.assertTrue(self.installed.is_file())
         self.run_uninstall()
@@ -495,7 +532,7 @@ class UninstallTests(unittest.TestCase):
         state["defaults"] = {"sink": "speakers", "source": None}
         state["default_history"] = {str(audio_state): {"sink": ["default.configured.audio.sink=speakers"]}}
         shared.write_state(self.state_path, state)
-        with patch.object(shared, "run") as run:
+        with patch.object(shared, "graph", return_value=self.native_audio_graph()), patch.object(shared, "run") as run:
             self.run_uninstall()
         self.assertEqual(originals, [file.read_bytes() for file in (audio_state, new_audio_state)])
         run.assert_not_called()
@@ -620,11 +657,128 @@ class UninstallTests(unittest.TestCase):
 
     def test_running_pulse_bridge_restarts_with_native_stack(self):
         self.pulse_active = True
-        self.run_uninstall()
+        self.pulse_socket_active = True
+        with self.assertRaisesRegex(shared.OperationError, "has not stopped .*ActiveState=active"):
+            self.stop_unit(removal.PIPEWIRE_PULSE)
+        self.system_calls.clear()
+
+        with patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+
+        self.assertLess(self.system_calls.index(("stop", removal.PIPEWIRE_PULSE_SOCKET)),
+                        self.system_calls.index(("stop", removal.PIPEWIRE_PULSE)))
         self.assertLess(self.system_calls.index(("stop", removal.PIPEWIRE_PULSE)),
                         self.system_calls.index(("restart", removal.PIPEWIRE)))
         self.assertLess(self.system_calls.index(("start", shared.WIREPLUMBER)),
-                        self.system_calls.index(("restart", removal.PIPEWIRE_PULSE)))
+                        self.system_calls.index(("start", removal.PIPEWIRE_PULSE_SOCKET)))
+        self.assertLess(self.system_calls.index(("start", removal.PIPEWIRE_PULSE_SOCKET)),
+                        self.system_calls.index(("start", removal.PIPEWIRE_PULSE)))
+        self.assertTrue(self.pulse_socket_active)
+        self.assertTrue(self.pulse_active)
+
+    def test_uninstall_restores_an_idle_pulse_listener_without_starting_the_daemon(self):
+        self.pulse_socket_active = True
+        with patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+        self.assertLess(self.system_calls.index(("stop", removal.PIPEWIRE_PULSE_SOCKET)),
+                        self.system_calls.index(("restart", removal.PIPEWIRE)))
+        self.assertIn(("start", removal.PIPEWIRE_PULSE_SOCKET), self.system_calls)
+        self.assertNotIn(("start", removal.PIPEWIRE_PULSE), self.system_calls)
+        self.assertTrue(self.pulse_socket_active)
+        self.assertFalse(self.pulse_active)
+
+    def test_uninstall_retries_an_old_recovery_record_with_the_pulse_listener_stopped(self):
+        state = shared.make_state(False)
+        state.update(uninstalling=True, pulse_active=True)
+        shared.write_state(self.state_path, state)
+        self.dropin.unlink()
+        self.binary.unlink()
+        with patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+        self.assertIn(("start", removal.PIPEWIRE_PULSE), self.system_calls)
+        self.assertTrue(self.pulse_socket_active)
+        self.assertTrue(self.pulse_active)
+        self.assertFalse(self.state_path.exists())
+
+    def test_interrupted_stop_reopens_pulse_and_keeps_the_retry_record(self):
+        self.pulse_active = self.pulse_socket_active = True
+
+        def interrupt_after_socket_stop(*args, **kwargs):
+            result = self.fake_systemctl(*args, **kwargs)
+            if args == ("stop", removal.PIPEWIRE_PULSE_SOCKET):
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(shared, "systemctl", interrupt_after_socket_stop), \
+                patch.object(removal, "stop_unit", self.stop_pulse_unit), self.assertRaises(KeyboardInterrupt):
+            self.run_uninstall()
+        self.assertTrue(self.pipewire_active and self.wireplumber_active)
+        self.assertTrue(self.pulse_socket_active and self.pulse_active)
+        state = shared.read_state(self.state_path)
+        self.assertTrue(state["pulse_socket_active"] and state["pulse_active"])
+        self.assertFalse(state["audio_reloaded"])
+        self.assertTrue(self.installed.is_file())
+
+        with patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+        self.assertFalse(self.state_path.exists())
+        self.assertFalse(self.installed.exists())
+
+    def test_uninstall_retries_a_transient_socket_start_failure(self):
+        self.pulse_socket_active = True
+        fail_socket_start = True
+
+        def start_fails_once(*args, **kwargs):
+            nonlocal fail_socket_start
+            if args == ("start", removal.PIPEWIRE_PULSE_SOCKET) and fail_socket_start:
+                self.system_calls.append(args)
+                fail_socket_start = False
+                raise shared.OperationError("Pulse socket could not be started")
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", start_fails_once), \
+                patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+        self.assertEqual(self.system_calls.count(("start", removal.PIPEWIRE_PULSE_SOCKET)), 2)
+        self.assertTrue(self.pulse_socket_active)
+        self.assertFalse(self.pulse_active)
+        self.assertFalse(self.state_path.exists())
+
+    def test_successful_start_is_not_enough_if_required_socket_stays_inactive(self):
+        self.pulse_socket_active = True
+
+        def socket_does_not_stay_up(*args, **kwargs):
+            result = self.fake_systemctl(*args, **kwargs)
+            if args == ("start", removal.PIPEWIRE_PULSE_SOCKET):
+                self.pulse_socket_active = False
+            return result
+
+        with patch.object(shared, "systemctl", socket_does_not_stay_up), \
+                patch.object(removal, "stop_unit", self.stop_pulse_unit), \
+                self.assertRaisesRegex(shared.OperationError, "pipewire-pulse.socket did not stay active"):
+            self.run_uninstall()
+        self.assertEqual(self.system_calls.count(("start", removal.PIPEWIRE_PULSE_SOCKET)), 2)
+        self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
+        self.assertTrue(self.installed.exists())
+
+        with patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+        self.assertTrue(self.pulse_socket_active)
+        self.assertFalse(self.state_path.exists())
+
+    def test_missing_pulse_units_do_not_block_audio_recovery(self):
+        def systemctl(*args, **kwargs):
+            if args[:2] == ("show", "--property=LoadState,ActiveState,ControlPID,MainPID") and \
+                    args[-1] in (removal.PIPEWIRE_PULSE_SOCKET, removal.PIPEWIRE_PULSE):
+                return SimpleNamespace(stdout="LoadState=not-found\nActiveState=inactive\n")
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", systemctl), patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+        self.assertNotIn(("stop", removal.PIPEWIRE_PULSE_SOCKET), self.system_calls)
+        self.assertNotIn(("start", removal.PIPEWIRE_PULSE_SOCKET), self.system_calls)
+        self.assertNotIn(("start", removal.PIPEWIRE_PULSE), self.system_calls)
+        self.assertFalse(self.state_path.exists())
 
     def test_connected_microphone_restores_previous_mute_only_for_that_node(self):
         state = shared.make_state(False)
@@ -805,6 +959,31 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(shared.present(store / "pending-activation.json"))
         self.assertEqual(self.install_package(entry), 0)
         self.assertEqual(self.binary.read_text(), "new version")
+
+    def test_uninstall_after_interrupted_first_install_clears_the_activation_journal(self):
+        for path in (self.binary, self.installed, self.denoise, self.dropin):
+            path.unlink()
+        entry = self.fake_release(self.home / "new", "new version")
+        store = self.state_path.parent / "installations"
+
+        def exit_during_enable(*args, **kwargs):
+            if args == ("enable", shared.FILTER):
+                raise SystemExit(99)
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", exit_during_enable), self.assertRaises(SystemExit):
+            self.install_package(entry)
+        self.assertTrue((store / "pending-activation.json").is_file())
+        self.assertTrue(shared.present(self.binary))
+
+        self.pulse_active = self.pulse_socket_active = True
+        with patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+        self.assertFalse(any(shared.present(path) for path in
+                             shared.release_destinations(self.home, self.paths).values()))
+        self.assertFalse(self.state_path.parent.exists())
+        self.assertTrue(self.pipewire_active and self.wireplumber_active)
+        self.assertTrue(self.pulse_socket_active and self.pulse_active)
 
     def test_install_failure_before_commit_keeps_every_live_file_on_the_old_version(self):
         self.record_flat_fork_install()
@@ -1131,6 +1310,8 @@ class UninstallTests(unittest.TestCase):
                 metadata["metadata"].append({"subject": 0, "key": shared.NOISE_MODE_KEY, "value": 5})
                 self.assertFalse(removal.native_audio(objects))
                 metadata["metadata"].clear()
+        tracker = {"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: "true"}}}
+        self.assertFalse(removal.native_audio([*objects, tracker]))
         objects.append({"info": {"props": {"node.name": "frame_mic_denoise_source"}}})
         self.assertFalse(removal.native_audio(objects))
 
@@ -1181,7 +1362,7 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(settings.read_text(), "[sm-settings]\n")
         for path in (*plugins, unit, self.installed, self.state_path):
             self.assertFalse(shared.present(path), str(path))
-        self.assertNotIn(("restart", removal.PIPEWIRE_PULSE), self.system_calls)
+        self.assertNotIn(("start", removal.PIPEWIRE_PULSE), self.system_calls)
 
     def test_uninstall_retains_mute_recovery_until_native_devices_are_ready(self):
         state = shared.make_state(False)
@@ -1205,6 +1386,41 @@ class UninstallTests(unittest.TestCase):
             mute.side_effect = [True, False]
             self.run_uninstall()
             run.assert_called_once_with("wpctl", "set-mute", "10", "0")
+        self.assertFalse(self.state_path.exists())
+
+    def test_uninstall_requires_the_stock_filter_metadata_observed_before_install(self):
+        stock = {"props": {"metadata.name": shared.STEAMOS_FILTERS}, "metadata": []}
+        objects = self.native_audio_graph()
+        shared.write_state(self.state_path, shared.make_state(False, [*objects, stock]))
+
+        with patch.object(shared, "graph", return_value=objects) as graph, \
+                patch.object(shared, "wait_for_graph", self.check_graph):
+            with self.assertRaisesRegex(shared.OperationError, "Could not verify native SteamOS audio"):
+                self.run_uninstall()
+            self.assertTrue(self.installed.exists())
+            self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
+
+            graph.return_value = [*objects, stock]
+            self.run_uninstall()
+        self.assertFalse(self.installed.exists())
+
+    def test_uninstall_reloads_again_when_application_state_reappears_after_restart(self):
+        path = self.paths["wp_state"] / "0.5" / "sm-settings"
+        residue = f"{shared.NOISE_MODE_KEY}=5\n"
+
+        def write_late_state(predicate, description, **kwargs):
+            if description == "native SteamOS audio after cleanup":
+                self.write(path, residue)
+            return self.native_audio_graph()
+
+        with patch.object(shared, "wait_for_graph", write_late_state), \
+                self.assertRaisesRegex(shared.OperationError, "Application audio state remains"):
+            self.run_uninstall()
+        self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
+        self.assertTrue(self.installed.exists())
+
+        self.run_uninstall()
+        self.assertNotIn(residue, path.read_text())
         self.assertFalse(self.state_path.exists())
 
     def test_uninstall_finishes_and_allows_reinstall_when_saved_vad_is_unavailable(self):

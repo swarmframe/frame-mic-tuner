@@ -22,9 +22,14 @@ import install_shared as shared
 UNITS = (shared.PANEL, shared.FILTER, shared.UPDATE)
 PIPEWIRE = "pipewire.service"
 PIPEWIRE_PULSE = "pipewire-pulse.service"
+PIPEWIRE_PULSE_SOCKET = "pipewire-pulse.socket"
+PULSE_UNITS = ((PIPEWIRE_PULSE_SOCKET, "pulse_socket_active"), (PIPEWIRE_PULSE, "pulse_active"))
 LEGACY_SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
 SETTINGS = LEGACY_SETTINGS | {shared.NOISE_MODE_KEY, shared.NOISE_TRIAL_KEY}
 STREAM_STATE_FILES = ("stream-properties", "stream-props", "stream-target")
+STREAM_IDS = ("Frame Mic Tuner", "Frame Mic Tuner keep-awake", f"{shared.APP}-record",
+              f"{shared.APP}-play", f"{shared.APP}-keep-awake")
+WP_STATE_FILES = ("sm-settings", "default-routes", *STREAM_STATE_FILES, "default-nodes", "default-streams")
 
 
 def node_name(value):
@@ -229,6 +234,11 @@ def stage_native_config(fragment, runtime):
 def unit_status(unit):
     result = shared.systemctl("show", "--property=LoadState,ActiveState,ControlPID,MainPID", unit, check=False)
     fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if unit.endswith(".socket"):
+        fields.setdefault("MainPID", "0")
+    if fields.get("LoadState") == "not-found" and fields.get("ActiveState") == "inactive":
+        fields.setdefault("MainPID", "0")
+        fields.setdefault("ControlPID", "0")
     if not {"LoadState", "ActiveState", "ControlPID", "MainPID"} <= fields.keys():
         raise shared.OperationError(f"Could not verify {unit}: {result.stderr.strip() or result.stdout.strip()}")
     return fields
@@ -251,8 +261,93 @@ def stop_unit(unit):
                 shared.log(f"Normal stop failed for {unit}. Terminating the unit's processes and retrying.")
                 shared.systemctl("kill", "--signal=KILL", unit, check=False)
                 shared.systemctl("stop", unit, timeout=10)
-    if not stopped(unit_status(unit)):
-        raise shared.OperationError(f"{unit} has not stopped.")
+    status = unit_status(unit)
+    if not stopped(status):
+        detail = ", ".join(f"{key}={status[key]}" for key in ("ActiveState", "MainPID", "ControlPID"))
+        raise shared.OperationError(f"{unit} has not stopped ({detail})")
+
+
+def audio_unit_ready(unit, status):
+    return (status["LoadState"] == "loaded" and status["ActiveState"] == "active"
+            and (unit.endswith(".socket") or status["MainPID"].isdigit() and status["MainPID"] != "0"))
+
+
+def verify_audio_services(state):
+    required = {PIPEWIRE, shared.WIREPLUMBER}
+    if state is not None:
+        required.update(unit for unit, key in PULSE_UNITS if state.get(key))
+    for unit in (PIPEWIRE, shared.WIREPLUMBER, PIPEWIRE_PULSE_SOCKET, PIPEWIRE_PULSE):
+        status = unit_status(unit)
+        if ((unit in required and not audio_unit_ready(unit, status))
+                or status["ActiveState"] == "failed"):
+            raise shared.OperationError(f"Could not verify native audio service {unit}: {status}")
+
+
+def verify_audio_stack(state, description):
+    expect_stock_filters = state is not None and state.get("stock_filter_metadata")
+    shared.wait_for_graph(lambda objects: native_audio(objects) and (
+        not expect_stock_filters or shared.metadata(objects, shared.STEAMOS_FILTERS) is not None),
+        description)
+    verify_audio_services(state)
+
+
+def start_audio_services(units):
+    # Try every dependency and then retry failures. A later start can satisfy a
+    # dependency whose individual start failed, so use idempotent start jobs.
+    pending = dict.fromkeys(units)
+    interrupted = None
+    for _ in range(2):
+        for unit in tuple(pending):
+            try:
+                shared.systemctl("start", unit, timeout=55)
+                if not audio_unit_ready(unit, unit_status(unit)):
+                    raise shared.OperationError(f"{unit} did not stay active after being started")
+            except (shared.OperationError, KeyboardInterrupt) as error:
+                pending[unit] = error
+                if isinstance(error, KeyboardInterrupt):
+                    interrupted = error
+                shared.log(f"Could not start {unit} during audio recovery ({error or 'interrupted'}).")
+            else:
+                pending.pop(unit, None)
+    return interrupted if interrupted is not None else next(iter(pending.values()), None)
+
+
+def reload_audio(state_path, state, state_roots, mute_root):
+    for unit, key in PULSE_UNITS:
+        if key not in state:
+            status = unit_status(unit)
+            state[key] = (status["ActiveState"] in ("active", "activating", "reloading")
+                          or unit == PIPEWIRE_PULSE and status["ActiveState"] == "failed"
+                          and state["pulse_socket_active"])
+    # Older installs did not record stock filter metadata. Retain the expectation
+    # when it can still be observed before the live audio graph is replaced.
+    if "stock_filter_metadata" not in state:
+        try:
+            objects = shared.graph()
+        except (shared.OperationError, ValueError):
+            pass
+        else:
+            if shared.metadata(objects, shared.STEAMOS_FILTERS) is not None:
+                state["stock_filter_metadata"] = True
+    # The snapshot must survive a terminal loss or a failure halfway through stopping the stack.
+    shared.write_state(state_path, state)
+    restore = (shared.WIREPLUMBER, *(unit for unit, key in PULSE_UNITS if state[key]))
+    pipewire_restarted = False
+    try:
+        # Close the listener first so reconnecting clients cannot reactivate PulseAudio.
+        for unit, _ in PULSE_UNITS:
+            stop_unit(unit)
+        stop_unit(shared.WIREPLUMBER)
+        state["saved_mutes_restored"] = clean_wp_state(state_roots, state, mute_root)
+        shared.systemctl("restart", PIPEWIRE, timeout=55)
+        pipewire_restarted = True
+    finally:
+        recovery_error = start_audio_services(restore if pipewire_restarted else (PIPEWIRE, *restore))
+    if recovery_error is not None:
+        raise recovery_error
+    verify_audio_stack(state, "native SteamOS audio with the Frame Mic Tuner filters removed")
+    state["audio_reloaded"] = True
+    shared.write_state(state_path, state)
 
 
 def disable_unit(unit):
@@ -345,15 +440,31 @@ def restore_saved_mute(payload, change):
     return payload[:match.start(2)] + json.dumps(change["before"]) + payload[match.end(2):]
 
 
+def app_state_key(filename, key):
+    if filename == "sm-settings":
+        return key in SETTINGS
+    return filename in STREAM_STATE_FILES and any(
+        key.endswith(":" + name) or f":{name}:" in key for name in STREAM_IDS)
+
+
+def verify_wp_state(roots):
+    for directory in wp_state_dirs(roots):
+        verify_removed(shared.install_tmp(directory / name) for name in WP_STATE_FILES)
+        for filename in ("sm-settings", *STREAM_STATE_FILES):
+            path = directory / filename
+            for line in wp_state_text(path).splitlines():
+                key, equals, _ = line.partition("=")
+                if equals and app_state_key(filename, key.strip()):
+                    raise shared.OperationError(f"Application audio state remains in {path}: {key.strip()}")
+
+
 def clean_wp_state(roots, state, mute_root):
-    stream_ids = ("Frame Mic Tuner", "Frame Mic Tuner keep-awake", f"{shared.APP}-record", f"{shared.APP}-play",
-                  f"{shared.APP}-keep-awake")
     changes = {(change["file"], change["key"]): (identity, change) for identity, change in state["mutes"].items()
                if isinstance(change, dict) and change["key"] and change["before"] != applied_mute_for_recovery(change)}
     resolved = set()
     for directory in wp_state_dirs(roots):
-        for filename in ("sm-settings", "default-routes", *STREAM_STATE_FILES, "default-nodes", "default-streams"):
-            shared.remove(directory / f".{filename}.{shared.APP}.tmp")
+        for filename in WP_STATE_FILES:
+            shared.remove(shared.install_tmp(directory / filename))
         for filename in ("sm-settings", "default-routes", *STREAM_STATE_FILES):
             path = directory / filename
             if filename == "default-routes" and (not changes or not path.is_relative_to(mute_root)):
@@ -365,9 +476,7 @@ def clean_wp_state(roots, state, mute_root):
             for line in text.splitlines(keepends=True):
                 key, equals, payload = line.partition("=")
                 key = key.strip()
-                app_stream = filename in STREAM_STATE_FILES and any(
-                    key.endswith(":" + name) or f":{name}:" in key for name in stream_ids)
-                if equals and (filename == "sm-settings" and key in SETTINGS or app_stream):
+                if equals and app_state_key(filename, key):
                     continue
                 entry = changes.get((state_file, key)) if path.is_relative_to(mute_root) else None
                 if equals and entry:
@@ -397,9 +506,11 @@ def native_audio_running(objects):
 
 
 def native_audio(objects):
-    # Uninstall also verifies that WirePlumber no longer publishes the saved settings.
+    # The startup fallback can be live while old settings still exist. Uninstall
+    # requires the persisted settings and the app tracker client to be gone too.
     persistent = shared.metadata(objects, "persistent-sm-settings") or {}
-    return native_audio_running(objects) and not SETTINGS.intersection(persistent)
+    return (native_audio_running(objects) and not SETTINGS.intersection(persistent)
+            and not shared.tracker_ready(objects))
 
 
 def restore_audio(state):
@@ -510,6 +621,18 @@ def verify_units():
         time.sleep(0.2)
 
 
+def verify_removed(paths):
+    leftovers = []
+    for path in sorted(set(paths)):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        leftovers.append(str(path))
+    if leftovers:
+        raise shared.OperationError("Files still present: " + ", ".join(leftovers))
+
+
 def remove_release(directory):
     files = shared.release_files(directory)
     helpers = files & {directory / "uninstall.py", directory / shared.SHARED_MODULE}
@@ -517,6 +640,7 @@ def remove_release(directory):
     for path in sorted(files - helpers):
         shared.remove(path)
         parents.update(parent for parent in path.parents if directory in parent.parents)
+    verify_removed(files - helpers)
     for parent in sorted(parents, key=lambda path: -len(path.parts)):
         if parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
@@ -540,6 +664,9 @@ def finish_uninstall(script, installed_script, state_path, release_helpers):
             shared.remove(dependency)
     if script.parent in directories:
         shared.remove(script.parent / shared.RELEASE_MANIFEST)
+    cleanup = release_helpers | {installed_script, state_path.parent} | {
+        directory / shared.RELEASE_MANIFEST for directory in directories}
+    verify_removed(cleanup - active_helpers if keep_source else cleanup | {script})
     for directory in sorted(directories):
         try:
             directory.rmdir()
@@ -580,8 +707,9 @@ def uninstall(home, state_path, current, script):
         files.discard(installed_script)
         if state:
             trees.update(Path(path) for path in state["builds"])
-        audio_touched = any(shared.present(shared.wp_dropin(dirs["config"])) for dirs in roots)
-        has_audio_files = audio_touched or any(shared.present(file) for file in filter_configs)
+        policy_present = any(shared.present(path) for dirs in roots for path in (
+            shared.wp_dropin(dirs["config"]), dirs["config"] / shared.TRACKER_GUARD))
+        has_audio_files = policy_present or any(shared.present(file) for file in filter_configs)
 
         stop_unit(shared.UPDATE)
         stop_unit(shared.PANEL)
@@ -595,6 +723,8 @@ def uninstall(home, state_path, current, script):
         if has_audio_files or state is not None:
             state = state if state is not None else shared.make_state(True)
             state["uninstalling"] = True
+            if policy_present:
+                state["audio_reloaded"] = False
             shared.write_state(state_path, state)
 
         guard_removed = False
@@ -613,45 +743,13 @@ def uninstall(home, state_path, current, script):
         shared.remove(home / ".local/bin" / shared.APP)
         stop_processes(filter_configs, update_scripts)
         stop_unit(shared.UPDATE)
+        service_env = shared.systemd_environment(
+            shared.systemctl("show", "--property=Environment", "--value", shared.WIREPLUMBER).stdout)
+        mute_root = shared.locations({**manager_env, **service_env}, home)["wp_state"]
+        state_roots = {dirs["wp_state"] for dirs in roots} | {mute_root}
         if state is not None and not state["audio_reloaded"]:
             shared.log("Reloading SteamOS audio. Active games or streaming sessions may need to reconnect.")
-            service_env = shared.systemd_environment(
-                shared.systemctl("show", "--property=Environment", "--value", shared.WIREPLUMBER).stdout)
-            mute_root = shared.locations({**manager_env, **service_env}, home)["wp_state"]
-            state_roots = {dirs["wp_state"] for dirs in roots} | {mute_root}
-            if "pulse_active" not in state:
-                state["pulse_active"] = shared.systemctl("is-active", "--quiet", PIPEWIRE_PULSE, check=False).returncode == 0
-                shared.write_state(state_path, state)
-            recovery_steps = [("start", shared.WIREPLUMBER)]
-            if state["pulse_active"]:
-                recovery_steps.append(("restart", PIPEWIRE_PULSE))
-            try:
-                if state["pulse_active"]:
-                    stop_unit(PIPEWIRE_PULSE)
-                stop_unit(shared.WIREPLUMBER)
-                state["saved_mutes_restored"] = clean_wp_state(state_roots, state, mute_root)
-                try:
-                    shared.systemctl("restart", PIPEWIRE, timeout=55)
-                except (shared.OperationError, KeyboardInterrupt):
-                    recovery_steps.insert(0, ("start", PIPEWIRE))
-                    raise
-            finally:
-                # Attempt every service and preserve any error that triggered recovery.
-                recovery_error = None
-                for action, unit in recovery_steps:
-                    try:
-                        shared.systemctl(action, unit, timeout=55)
-                    except (shared.OperationError, KeyboardInterrupt) as error:
-                        shared.log(f"Could not {action} {unit} during audio recovery ({error or 'interrupted'}).")
-                        if recovery_error is None:
-                            recovery_error = error
-            if recovery_error is not None:
-                raise recovery_error
-            shared.wait_for_graph(native_audio, "native SteamOS audio with the Frame Mic Tuner filters removed")
-            shared.log("Verified SteamOS audio policy and removal of the Frame Mic Tuner filter settings.")
-            shared.log("Preserved system default input and output preferences.")
-            state["audio_reloaded"] = True
-            shared.write_state(state_path, state)
+            reload_audio(state_path, state, state_roots, mute_root)
 
         for path in sorted(files):
             shared.remove(path)
@@ -659,20 +757,32 @@ def uninstall(home, state_path, current, script):
             shared.remove(path, tree=True)
         if state is not None:
             remove_extra_configs(state["extra_configs"])
+            for name in state["extra_configs"]:
+                files.update((Path(name), Path(name + ".tmp")))
         shared.systemctl("daemon-reload")
         shared.refresh_desktop({dirs["data"] for dirs in roots})
         verify_units()
         if list(app_processes(filter_configs, update_scripts)):
             raise shared.OperationError("An application process reappeared during removal.")
-        leftovers = sorted(path for path in files | trees if shared.present(path))
-        if leftovers:
-            raise shared.OperationError("Files still present: " + ", ".join(map(str, leftovers)))
+        remaining_files, remaining_trees, _, _ = collected_paths(home, roots)
+        remaining_files.discard(installed_script)
+        verify_removed(files | trees | remaining_files | remaining_trees)
 
         if state is not None:
             if state["legacy"]:
                 shared.log("Legacy installation: settings changed before audio tracking was added cannot be reconstructed.")
             restore_audio(state)
-            shared.wait_for_graph(native_audio, "native SteamOS audio after restoring preferences")
+        try:
+            verify_audio_stack(state, "native SteamOS audio after cleanup")
+            verify_wp_state(state_roots)
+        except (shared.OperationError, OSError, ValueError):
+            # A successful restart earlier in the same run does not prove that a
+            # service or the saved policy is still clean on the next attempt.
+            if state is not None:
+                state["audio_reloaded"] = False
+                shared.write_state(state_path, state)
+            raise
+        shared.log("Verified SteamOS audio services, default devices and removal of the Frame Mic Tuner audio policy.")
 
         releases = {Path(path) for path in state["releases"]} if state is not None else set()
         releases.add(script.parent.resolve())

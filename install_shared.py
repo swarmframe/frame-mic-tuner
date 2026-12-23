@@ -35,6 +35,7 @@ UNIT_TARGETS = {PANEL: ("steamvr.service",), FILTER: ("pipewire.service", WIREPL
 TRACKER_GUARD = f"systemd/user/{WIREPLUMBER}.d/90-frame-mic-guard.conf"
 TRACKER_FEATURE = "custom.frame-mic-tracker"
 TRACKER_READY = "frame-mic.tracker-ready"
+STEAMOS_FILTERS = "steamos-filters"
 FRAME_MIC = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source"
 VAD_CONTROLS = ("noise_suppressor_mono:VAD Threshold (%)", "noise_suppressor_mono:VAD Grace Period (ms)")
 NATIVE_POLICY = "# Frame Mic Tuner is using the SteamOS microphone tracker.\n"
@@ -218,8 +219,11 @@ def vad_params(objects):
 
 def make_state(legacy, objects=None):
     vad = vad_params(objects)[1] if objects is not None else None
-    return {"version": 1, "legacy": legacy, "roots": [], "releases": [], "builds": [], "mutes": {},
-            "extra_configs": [], "vad": vad, "audio_reloaded": False, "uninstalling": False}
+    state = {"version": 1, "legacy": legacy, "roots": [], "releases": [], "builds": [], "mutes": {},
+             "extra_configs": [], "vad": vad, "audio_reloaded": False, "uninstalling": False}
+    if objects is not None:
+        state["stock_filter_metadata"] = metadata(objects, STEAMOS_FILTERS) is not None
+    return state
 
 
 def wp_dropin(config):

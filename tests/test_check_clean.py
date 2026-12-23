@@ -110,6 +110,29 @@ class CleanupCheckTests(unittest.TestCase):
                                           [{"extra_configs": [str(custom)], "releases": [], "builds": []}])
         self.assertEqual(audit.residues, {f"Path {launcher}", f"Path {custom}"})
 
+    def test_audio_audit_flags_a_failed_pulse_socket_required_by_the_running_daemon(self):
+        removal = check_frame_clean.uninstall
+        inactive = {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0", "ControlPID": "0"}
+        active = {"LoadState": "loaded", "ActiveState": "active", "MainPID": "123"}
+        socket = {"LoadState": "loaded", "ActiveState": "failed"}
+        fields = {
+            removal.PIPEWIRE: active, shared.WIREPLUMBER: active,
+            removal.PIPEWIRE_PULSE: {**active, "Requires": removal.PIPEWIRE_PULSE_SOCKET},
+            removal.PIPEWIRE_PULSE_SOCKET: socket,
+        }
+        with (patch.object(removal, "unit_status", return_value=inactive),
+              patch.object(check_frame_clean, "unit_properties", side_effect=lambda unit: fields.get(unit, inactive)),
+              patch.object(Path, "read_text", return_value="")):
+            audit = check_frame_clean.Audit()
+            check_frame_clean.inspect_units(audit)
+            self.assertTrue(any("pipewire-pulse.socket has failed" in item for item in audit.unknown))
+            self.assertTrue(any("required by running PulseAudio" in item for item in audit.unknown))
+
+            socket["ActiveState"] = "active"
+            audit = check_frame_clean.Audit()
+            check_frame_clean.inspect_units(audit)
+            self.assertFalse(audit.residues or audit.unknown)
+
     def test_native_audio_accepts_empty_steam_settings_and_detects_manager_metadata(self):
         client = [
             node(shared.FRAME_MIC, "Audio/Source"), node("speakers", "Audio/Sink"),
