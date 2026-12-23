@@ -157,6 +157,60 @@ class UninstallTests(unittest.TestCase):
                         self.system_calls.index(("restart", removal.PIPEWIRE)))
         self.assertIn(("verify",), self.system_calls)
 
+    def test_never_installed_skips_audio_reload(self):
+        for path in (self.binary, self.installed, self.dropin):
+            path.unlink()
+        for directory in (self.config.parent, self.denoise.parent, self.cache.parent):
+            shutil.rmtree(directory)
+        self.write(self.script.parent / "CMakeLists.txt", "")
+        with patch.object(shared, "graph", return_value=self.native_audio_graph()):
+            self.run_uninstall()
+
+        audio_units = {removal.PIPEWIRE, shared.WIREPLUMBER, removal.PIPEWIRE_PULSE, removal.PIPEWIRE_PULSE_SOCKET}
+        self.assertFalse(any(call[0] in ("start", "stop", "restart") and call[-1] in audio_units
+                             for call in self.system_calls))
+        self.assertTrue(self.script.is_file())
+        self.assertTrue(self.shared.is_file())
+        self.assertFalse(self.state_path.parent.exists())
+
+    def test_no_install_record_cleans_orphaned_wireplumber_settings(self):
+        for path in (self.binary, self.installed, self.dropin, self.denoise):
+            path.unlink()
+        settings = self.write(self.paths["wp_state"] / "0.5/sm-settings",
+                              "[sm-settings]\nframe-mic.echo-cancel=true\nbluetooth.autoswitch=true\n")
+        streams = self.write(self.paths["wp_state"] / "0.5/stream-props",
+                             "[stream-props]\nAudio/Sink:application.name:Frame Mic Tuner={}\n"
+                             "Audio/Sink:application.name:game={}\n")
+        staging = self.write(shared.install_tmp(settings), "interrupted application write")
+        self.pulse_active = self.pulse_socket_active = True
+        with patch.object(shared, "graph", return_value=self.native_audio_graph()), \
+                patch.object(removal, "stop_unit", self.stop_pulse_unit):
+            self.run_uninstall()
+
+        self.assertEqual(settings.read_text(), "[sm-settings]\nbluetooth.autoswitch=true\n")
+        self.assertEqual(streams.read_text(), "[stream-props]\nAudio/Sink:application.name:game={}\n")
+        self.assertFalse(staging.exists())
+        self.assertFalse(self.state_path.parent.exists())
+        self.assertIn(("restart", removal.PIPEWIRE), self.system_calls)
+        self.assertTrue(self.pulse_active and self.pulse_socket_active)
+
+    def test_no_install_record_reloads_a_surviving_live_app_node(self):
+        for path in (self.binary, self.installed, self.dropin, self.denoise):
+            path.unlink()
+        native = self.native_audio_graph()
+
+        def live_graph():
+            if ("restart", removal.PIPEWIRE) in self.system_calls:
+                return native
+            return [*native, self.filter_node("frame_mic_denoise_source")]
+
+        with patch.object(shared, "graph", side_effect=live_graph), \
+                patch.object(shared, "wait_for_graph", self.check_graph):
+            self.run_uninstall()
+
+        self.assertIn(("restart", removal.PIPEWIRE), self.system_calls)
+        self.assertFalse(self.state_path.parent.exists())
+
     def test_compatible_tracker_layouts_require_the_builtin_mic_and_filter_pair(self):
         def node(name, **props):
             return {"info": {"props": {"node.name": name, **props}}}

@@ -299,6 +299,9 @@ def verify_audio_services(state):
 
 
 def verify_audio_stack(state, description):
+    if state is None:
+        # A no-op uninstall must not wake a stopped PipeWire through its socket.
+        verify_audio_services(state)
     expect_stock_filters = state is not None and state.get("stock_filter_metadata")
     shared.wait_for_graph(lambda objects: native_audio(objects) and (
         not expect_stock_filters or shared.metadata_object_present(objects, shared.STEAMOS_FILTERS)),
@@ -456,24 +459,35 @@ def app_state_key(filename, key):
         key.endswith(":" + name) or f":{name}:" in key for name in STREAM_IDS)
 
 
-def verify_wp_state(roots):
+def wp_state_temporaries(roots):
+    return (shared.install_tmp(directory / name)
+            for directory in wp_state_dirs(roots) for name in WP_STATE_FILES)
+
+
+def wp_app_entries(roots):
     for directory in wp_state_dirs(roots):
-        verify_removed(shared.install_tmp(directory / name) for name in WP_STATE_FILES)
         for filename in ("sm-settings", *STREAM_STATE_FILES):
             path = directory / filename
             for line in wp_state_text(path).splitlines():
                 key, equals, _ = line.partition("=")
-                if equals and app_state_key(filename, key.strip()):
-                    raise shared.OperationError(f"Application audio state remains in {path}: {key.strip()}")
+                key = key.strip()
+                if equals and app_state_key(filename, key):
+                    yield path, key
+
+
+def verify_wp_state(roots):
+    verify_removed(wp_state_temporaries(roots))
+    for path, key in wp_app_entries(roots):
+        raise shared.OperationError(f"Application audio state remains in {path}: {key}")
 
 
 def clean_wp_state(roots, state, mute_root):
     changes = {(change["file"], change["key"]): (identity, change) for identity, change in state["mutes"].items()
                if isinstance(change, dict) and change["key"] and change["before"] != applied_mute_for_recovery(change)}
     resolved = set()
+    for path in wp_state_temporaries(roots):
+        shared.remove(path)
     for directory in wp_state_dirs(roots):
-        for filename in WP_STATE_FILES:
-            shared.remove(shared.install_tmp(directory / filename))
         for filename in ("sm-settings", "default-routes", *STREAM_STATE_FILES):
             path = directory / filename
             if filename == "default-routes" and (not changes or not path.is_relative_to(mute_root)):
@@ -506,20 +520,34 @@ def clean_wp_state(roots, state, mute_root):
     return sorted(resolved)
 
 
-def native_audio_running(objects):
-    settings = shared.metadata(objects, "sm-settings")
-    filters_gone = not any(str(shared.node_props(obj).get("node.name", "")).startswith(("frame_mic_", shared.APP + "-"))
-                           for obj in objects)
-    return (live_audio_defaults(objects) and settings is not None and filters_gone
-            and not SETTINGS.intersection(settings))
+def app_audio_policy_present(objects, *, include_saved=False):
+    scopes = ("sm-settings", "persistent-sm-settings") if include_saved else ("sm-settings",)
+    return (any(SETTINGS.intersection(shared.metadata(objects, scope) or {}) for scope in scopes)
+            or any(str(shared.node_props(obj).get("node.name", "")).startswith(("frame_mic_", shared.APP + "-"))
+                   for obj in objects)
+            or include_saved and shared.tracker_ready(objects))
+
+
+def native_audio_running(objects, *, include_saved=False):
+    return (live_audio_defaults(objects) and shared.metadata(objects, "sm-settings") is not None
+            and not app_audio_policy_present(objects, include_saved=include_saved))
 
 
 def native_audio(objects):
     # The startup fallback can be live while old settings still exist. Uninstall
     # requires the persisted settings and the app tracker client to be gone too.
-    persistent = shared.metadata(objects, "persistent-sm-settings") or {}
-    return (native_audio_running(objects) and not SETTINGS.intersection(persistent)
-            and not shared.tracker_ready(objects))
+    return native_audio_running(objects, include_saved=True)
+
+
+def running_app_audio_policy_present():
+    if not audio_unit_ready(PIPEWIRE, unit_status(PIPEWIRE)):
+        return False
+    try:
+        objects = shared.graph()
+    except (shared.OperationError, ValueError):
+        # The final audio check still requires a readable, healthy graph.
+        return False
+    return app_audio_policy_present(objects, include_saved=True)
 
 
 def restore_audio(state):
@@ -756,6 +784,15 @@ def uninstall(home, state_path, current, script):
             shared.systemctl("show", "--property=Environment", "--value", shared.WIREPLUMBER).stdout)
         mute_root = shared.locations({**manager_env, **service_env}, home)["wp_state"]
         state_roots = {dirs["wp_state"] for dirs in roots} | {mute_root}
+        if state is None:
+            for path in wp_state_temporaries(state_roots):
+                shared.remove(path)
+            if next(wp_app_entries(state_roots), None) is not None or running_app_audio_policy_present():
+                shared.log("Found Frame Mic Tuner audio remnants without an installation record. "
+                           "Cleaning the known audio policy and restoring SteamOS audio.")
+                state = shared.make_state(True)
+                state["uninstalling"] = True
+                shared.write_state(state_path, state)
         if state is not None and "preexisting_pulse_failures" not in state:
             snapshot_pulse_state(state)
             shared.write_state(state_path, state)
