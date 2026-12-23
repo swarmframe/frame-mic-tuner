@@ -83,6 +83,23 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     unvoicedHoldHops_ = std::max(1, static_cast<int>(std::round(0.13 / time)));
     unvoicedMaxHops_ = std::max(unvoicedHoldHops_ + 1, static_cast<int>(std::round(1.25 / time)));
     transientSamples_ = std::clamp(static_cast<int>(sampleRate / 500), 1, frame_ / 8);
+    // Symmetric, unit-DC low pass for the brief section of a vowel
+    // obscured by an impact. Both sides fit in the existing FFT window.
+    popUnit_ = std::max(1, transientSamples_ / 4);
+    const auto lowPass = [&](PopKernel& kernel, double hz) {
+        const double cutoff = std::min(0.45, hz / sampleRate);
+        kernel[0] = static_cast<float>(2 * cutoff);
+        float sum = kernel[0];
+        for (int i = 1; i <= popUnit_; ++i) {
+            const double window = 0.54 + 0.46 * std::cos(kPi * i / popUnit_);
+            kernel[i] = static_cast<float>(window * std::sin(2 * kPi * cutoff * i) / (kPi * i));
+            sum += 2 * kernel[i];
+        }
+        for (int i = 0; i <= popUnit_; ++i) kernel[i] /= sum;
+    };
+    lowPass(popKernels_[0], 1850);
+    lowPass(popKernels_[1], 3300);
+
     pitchDecimation_ = static_cast<int>((sampleRate + 3999) / 4000);
     const double pitchRate = static_cast<double>(sampleRate) / pitchDecimation_;
     pitchRate_ = static_cast<float>(pitchRate);
@@ -169,6 +186,7 @@ void SpectralDenoiserV2::reset() noexcept {
     accum_.fill(0);
     ready_.fill(0);
     popCenter_ = 0;
+    popVoice_ = popPresence_ = 0;
     silent_ = 0;
     position_ = 0;
     pitchSignal_.fill(0.0f);
@@ -185,6 +203,7 @@ void SpectralDenoiserV2::resetMainsHum() noexcept {
     for (auto& family : hum_) {
         family.evidence = 0;
         family.gain = 0;
+        family.applied = 0;
         for (auto& line : family.lines) {
             line.delay1 = line.delay2 = 0;
             line.power = 0;
@@ -560,38 +579,50 @@ void SpectralDenoiserV2::trackRumbleTone() noexcept {
     }
 }
 
+void SpectralDenoiserV2::subtractResonance(const float* residue, float target, float& applied) noexcept {
+    float power = 0;
+    float cross = 0;
+    for (int i = 0; i < hop_; ++i) {
+        power += residue[i] * residue[i];
+        cross += ready_[i] * residue[i];
+    }
+    // A resonator can outlast the source. Project onto the current hop,
+    // then smooth the actual subtraction, including the projection factor.
+    // That factor can jump from one to zero when a vowel changes phase.
+    target *= std::clamp(cross / std::max(power, kPowerFloor), 0.0f, 1.0f);
+    if (floorGain_ == 1.0f) applied = 0;
+    const float step = 1.0f / transientSamples_;
+    for (int i = 0; i < transientSamples_; ++i) {
+        const float t = i * step;
+        const float fade = t * t * (3.0f - 2.0f * t);
+        ready_[i] -= residue[i] * (applied + fade * (target - applied));
+    }
+    for (int i = transientSamples_; i < hop_; ++i) ready_[i] -= residue[i] * target;
+    applied = target;
+}
+
 void SpectralDenoiserV2::removeRumbleTone() noexcept {
     auto& tone = rumbleTone_;
     if (!tone.active && tone.gain < 1e-5f) {
         tone.line.delay1 = tone.line.delay2 = 0;
-        tone.gain = 0;
+        tone.gain = tone.applied = 0;
         return;
     }
 
     std::array<float, kMaxFrame / 2> residue;
     float energy = 0;
-    float power = 0;
-    float cross = 0;
     for (int i = 0; i < hop_; ++i) {
         const float x = ready_[i];
-        const float y = static_cast<float>(tone.line.filter(x, humFeed_, humDecay_));
-        residue[i] = y;
+        residue[i] = static_cast<float>(tone.line.filter(x, humFeed_, humDecay_));
         energy += x * x;
-        power += y * y;
-        cross += x * y;
     }
     if (energy < 1e-20f) {
         tone.line.delay1 = tone.line.delay2 = 0;
+        tone.applied = 0;
         return;
     }
-    const float start = tone.gain;
-    tone.gain += tone.active ? closeStep_ * (1.0f - start) : -openStep_ * start;
-    const float increment = (tone.gain - start) / hop_;
-    const float supported = std::clamp(cross / std::max(power, kPowerFloor), 0.0f, 1.0f);
-    const float reduction = supported * (1.0f - floorGain_);
-    for (int i = 0; i < hop_; ++i) {
-        ready_[i] -= residue[i] * reduction * (start + i * increment);
-    }
+    tone.gain += tone.active ? closeStep_ * (1.0f - tone.gain) : -openStep_ * tone.gain;
+    subtractResonance(residue.data(), tone.gain * (1.0f - floorGain_), tone.applied);
 }
 
 void SpectralDenoiserV2::removeMainsHum() noexcept {
@@ -636,20 +667,8 @@ void SpectralDenoiserV2::removeMainsHum() noexcept {
         const float start = state.gain;
         state.gain += (desired > start ? closeStep_ : openStep_) * (desired - start);
         if (state.gain < 1e-5f && desired == 0) state.gain = 0;
-        if (floorGain_ == 1.0f || (start == 0 && state.gain == 0)) continue;
-        float power = 0;
-        float cross = 0;
-        for (int i = 0; i < hop_; ++i) {
-            power += residue[family][i] * residue[family][i];
-            cross += ready_[i] * residue[family][i];
-        }
-        // A resonator keeps ringing after an interruption. Limit reduction
-        // to the portion still supported by the samples in this hop.
-        const float aligned = std::clamp(cross / std::max(power, kPowerFloor), 0.0f, 1.0f);
-        const float increment = (state.gain - start) / hop_;
-        for (int i = 0; i < hop_; ++i) {
-            ready_[i] -= residue[family][i] * aligned * std::min(1.0f - floorGain_, start + i * increment);
-        }
+        if (state.applied == 0 && state.gain == 0) continue;
+        subtractResonance(residue[family].data(), std::min(1.0f - floorGain_, state.gain), state.applied);
     }
 }
 
@@ -843,52 +862,114 @@ void SpectralDenoiserV2::applyTransientGains() noexcept {
     }
 }
 
-int SpectralDenoiserV2::isolatedPop(float energy, float edgeEnergy) const noexcept {
-    // Each peak belongs to the middle hop of exactly one analysis window.
-    // This leaves context on both sides even when it straddles an output hop.
-    int center = 0;
-    for (int i = 1; i < frame_; ++i) {
-        if (std::abs(input_[i]) > std::abs(input_[center])) center = i;
-    }
-    if (center < hop_ / 2 || center >= hop_ + hop_ / 2) return 0;
-    if (std::abs(input_[center]) < 0.06f) return 0;  // Keep quiet mouth sounds.
+bool SpectralDenoiserV2::ringingPop(int center) const noexcept {
+    // Each center belongs to one window, with half a hop of context on
+    // either side. A vowel can be louder than the impact itself.
+    if (center < hop_ / 2 || center >= hop_ + hop_ / 2) return false;
+    const float edge = input_[center] - input_[center - 1];
+    const float prior = input_[center - 1] - input_[center - 2];
+    const float steepest = std::max(std::abs(edge), std::abs(prior));
+    if (steepest < 0.04f) return false;
+    const int unit = popUnit_;  // ~0.5 ms
+    const int lag = std::max(2, unit / 4);
+    const auto energy = [&](int first, int end, int delay) {
+        float sum = 0;
+        for (int i = center + first * unit; i < center + end * unit; ++i) {
+            const float x = input_[i] - input_[i - delay];
+            sum += x * x;
+        }
+        return sum / ((end - first) * unit);
+    };
 
-    // A sharp impact followed by a short, smoother ring. Require both:
-    // unvoiced attacks continue, while short broadband clicks lack the ring.
-    const int unit = std::max(1, transientSamples_ / 4);  // ~0.5 ms
-    float core = 0;
-    float sharpest = 0;
-    for (int i = center - unit; i < center + unit; ++i) {
-        core += input_[i] * input_[i];
-        const float edge = input_[i] - input_[i - 1];
-        sharpest = std::max(sharpest, edge * edge);
-    }
-    if (core < 0.5f * energy || sharpest < 0.08f * edgeEnergy) return 0;
+    // Compare short differences with the flanks, not full-band frame
+    // power. Bass and a nearby fan otherwise hide even a sharp impulse.
+    float peak = 0;
+    for (int i = center - unit; i < center + unit; ++i) peak = std::max(peak, std::abs(input_[i]));
+    if (peak < 0.06f) return false;  // Keep quiet mouth sounds.
+    const float core = energy(-1, 1, 1);
 
-    float ring = 0;
-    float ringEdges = 0;
-    for (int i = center + unit; i < center + 4 * unit; ++i) {
-        ring += input_[i] * input_[i];
-        const float edge = input_[i] - input_[i - 1];
-        ringEdges += edge * edge;
-    }
-    if (core + ring < 0.90f * energy || ring < 0.08f * energy ||
-        ringEdges * energy > 0.5f * edgeEnergy * ring) return 0;
-    return center;
+    // A ringing impact loses high frequencies faster than total energy.
+    // Compare one-sample differences with differences over ~125 us.
+    const float ring = energy(1, 4, lag);
+    const float bed = std::max(energy(-5, -1, lag), energy(4, 8, lag));
+    const float impact = energy(-1, 1, lag);
+    if (steepest * steepest > 0.11f * (2 * unit) * core &&
+        core > 6.0f * std::max(energy(-5, -1, 1), energy(4, 8, 1)) &&
+        ring > 3.0f * bed && ring > 0.10f * impact &&
+        ring * core > 2.3f * impact * energy(1, 4, 1) &&
+        energy(1, 2, lag) > 1.6f * energy(2, 4, lag)) return true;
+
+    // A strong vowel can mask the ring even in the first difference.
+    // Require a concentrated strike and a decaying tail in curvature.
+    const auto curvature = [&](int first, int end) {
+        float sum = 0;
+        for (int i = center + first * unit; i < center + end * unit; ++i) {
+            const float x = input_[i] - 2 * input_[i - 1] + input_[i - 2];
+            sum += x * x;
+        }
+        return sum / ((end - first) * unit);
+    };
+    const float strike = curvature(-1, 1);
+    const float tail = curvature(1, 4);
+    const float flanks = std::max(curvature(-5, -1), curvature(4, 8));
+    const float peakPower = (edge - prior) * (edge - prior);
+    const float total = (2 * unit) * strike;
+    // A very sharp reversal can establish contrast even when a vowel
+    // masks the tail. A step at recording start lacks that reversal.
+    const bool distinct = tail > 3.0f * flanks && tail > 0.0005f * strike;
+    const bool masked = edge * prior < 0 && peakPower > 0.30f * total &&
+                        strike > 20.0f * flanks && tail > 0.006f * strike;
+    return (distinct || masked) && peakPower > 0.22f * total && tail < 0.12f * strike &&
+           curvature(1, 2) > 1.8f * curvature(2, 4);
 }
 
 void SpectralDenoiserV2::attenuatePop(int center) noexcept {
-    // Shape the reconstructed samples only, including any overlap from the
-    // preceding window. Fade in before the edge and out after the resonance.
-    const int unit = std::max(1, transientSamples_ / 4);
-    // Use twice the steady-noise attenuation in dB for the impulse core.
-    const float depth = 1.0f - floorGain_ * floorGain_;
+    const int unit = popUnit_;
+    if (center >= hop_ / 2) {
+        // A loud vowel needs a shorter, frequency-selective repair. Measure
+        // both flanks once so a split event uses the same blend in both hops.
+        float power = 0;
+        for (int i = 0; i < 4 * unit; ++i) {
+            const float left = input_[center - 6 * unit + i];
+            const float right = input_[center + 4 * unit + i];
+            power += left * left + right * right;
+        }
+        const float rms = std::sqrt(power / (8 * unit));
+        popVoice_ = confidence(rms, 0.012f, 0.025f);
+        // Preserve more upper harmonics as the vowel overtakes the pop.
+        popPresence_ = confidence(rms, 0.075f, 0.125f);
+    }
+
+    const int start = center - 2 * unit;
     const int fadeEnd = center + std::min(10 * unit, hop_ / 2);
-    const int end = std::min(hop_, fadeEnd);
-    for (int i = std::max(0, center - 2 * unit); i < end; ++i) {
-        const float attack = static_cast<float>(i - center + 2 * unit) / unit;
+    if (popVoice_ > 0) {
+        // Filter reconstructed audio, never splice the noisy input back in.
+        // Keep the preceding hop's samples. Only the last kernel radius
+        // needs lookahead, where the current window dominates the overlap.
+        const int first = start - unit;
+        const int end = std::min(center + 4 * unit, hop_ + unit);
+        for (int i = std::max(0, first); i < end; ++i) {
+            popContext_[i - first] = i < hop_ ? ready_[i] : accum_[i - hop_];
+        }
+    }
+    const auto tap = [&](int j) {
+        return popKernels_[0][j] + popPresence_ * (popKernels_[1][j] - popKernels_[0][j]);
+    };
+    const float depth = 1.0f - floorGain_ * floorGain_;
+    for (int i = std::max(0, start); i < std::min(hop_, fadeEnd); ++i) {
+        const float attack = static_cast<float>(i - start) / unit;
         const float release = static_cast<float>(fadeEnd - i) / (2 * unit);
-        ready_[i] *= 1.0f - depth * std::min({1.0f, attack, release});
+        float correction = -ready_[i] * std::min({1.0f, attack, release}) * (1.0f - popVoice_);
+        if (popVoice_ > 0 && i < center + 3 * unit) {
+            const int pos = i - start + unit;
+            float sample = tap(0) * popContext_[pos];
+            for (int j = 1; j <= unit; ++j) {
+                sample += tap(j) * (popContext_[pos - j] + popContext_[pos + j]);
+            }
+            const float fade = std::min({1.0f, attack, (center + 3 * unit - i) / (2.0f * unit)});
+            correction += (sample - ready_[i]) * fade * popVoice_;
+        }
+        ready_[i] += depth * correction;
     }
 }
 
@@ -904,6 +985,9 @@ void SpectralDenoiserV2::processFrame() noexcept {
     float previousEdges = 0;
     float earlierEdges = 0;
     float peakEdges = 0;
+    int sharpest = 0;
+    float sharpestChange = 0;
+    float previousEdge = 0;
     float lastSample = input_[0];
     bool abruptRise = false;
     int untilBucket = transientSamples_;
@@ -911,6 +995,12 @@ void SpectralDenoiserV2::processFrame() noexcept {
         spectrum_[i] = {input_[i] * window_[i], 0};
         const float power = input_[i] * input_[i];
         const float edge = input_[i] - lastSample;
+        const float change = std::abs(edge - previousEdge);
+        if (change > sharpestChange) {
+            sharpest = i;
+            sharpestChange = change;
+        }
+        previousEdge = edge;
         recentEdges += edge * edge;
         lastSample = input_[i];
         recent += power;
@@ -940,7 +1030,8 @@ void SpectralDenoiserV2::processFrame() noexcept {
     // A nearby fan can hide a lip or tongue click in the full-band energy.
     // First differences expose the short burst above the low motor rumble.
     const bool upperBandTransient = peakEdges > 0.67f * edgeEnergy && peakEdges > frame_ * 1e-11f;
-    const bool transient = fullBandTransient || upperBandTransient;
+    const bool pop = floorGain_ < 1.0f && ringingPop(sharpest);
+    const bool transient = fullBandTransient || upperBandTransient || pop;
     const float secondHalfEnergy = energy - firstHalfEnergy;
     const bool levelDrop = energy < 0.35f * frameEnergy_;
     const bool completeLevelDrop = levelDrop &&
@@ -997,8 +1088,7 @@ void SpectralDenoiserV2::processFrame() noexcept {
     }
     // Finish any envelope crossing the hop before handling the next peak.
     if (popCenter_) attenuatePop(popCenter_ - hop_);
-    popCenter_ = fullBandTransient && upperBandTransient && floorGain_ < 1.0f
-        ? isolatedPop(energy, edgeEnergy) : 0;
+    popCenter_ = pop ? sharpest : 0;
     if (popCenter_) attenuatePop(popCenter_);
     removeRumbleTone();
     removeMainsHum();

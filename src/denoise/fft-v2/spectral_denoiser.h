@@ -59,6 +59,7 @@ private:
         HumLine line;
         float frequency = 0;
         float gain = 0;
+        float applied = 0;
         int confirmations = 0;
         int misses = 0;
         bool active = false;
@@ -67,12 +68,13 @@ private:
         std::array<HumLine, 4> lines;
         int evidence = 0;
         float gain = 0;
+        float applied = 0;
     };
 
     void processFrame() noexcept;
     void reduceCoherentNoise(bool transient) noexcept;
     void applyTransientGains() noexcept;
-    int isolatedPop(float energy, float edgeEnergy) const noexcept;
+    bool ringingPop(int center) const noexcept;
     void attenuatePop(int center) noexcept;
     void fft(bool inverse) noexcept;
     void resetNoiseEstimator() noexcept;
@@ -91,6 +93,7 @@ private:
     void suppressStationarySubBass(Bins& stationary) noexcept;
     void trackRumbleTone() noexcept;
     void removeRumbleTone() noexcept;
+    void subtractResonance(const float* residue, float target, float& applied) noexcept;
     void suppressStationaryHarmonics(Bins& stationary) noexcept;
     void removeMainsHum() noexcept;
     void resetMainsHum() noexcept;
@@ -113,7 +116,13 @@ private:
     int unvoicedHoldHops_;
     int unvoicedMaxHops_;
     int transientSamples_;
+    int popUnit_;
     int popCenter_ = 0;
+    float popVoice_ = 0;
+    using PopKernel = std::array<float, kMaxFrame / 32 + 1>;
+    std::array<PopKernel, 2> popKernels_;
+    float popPresence_ = 0;
+    std::array<float, 7 * (kMaxFrame / 32)> popContext_;
     int pitchDecimation_;
     int pitchMinLag_;
     int pitchMaxLag_;

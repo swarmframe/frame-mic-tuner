@@ -446,6 +446,14 @@ void checkFftImpulseRecovery(const char* v2) {
     }
 }
 
+void addRingingPop(Audio& samples, int start, int rate) {
+    for (int i = 0; i < rate / 250; ++i) {
+        const double t = static_cast<double>(i) / rate;
+        samples[start + i] += static_cast<float>(0.115 * std::sin(2 * kPi * 2100 * t) * std::exp(-1300 * t));
+    }
+    samples[start] -= 0.16f;
+}
+
 void checkFftIsolatedPop(const char* v2) {
     // A sharp impact followed by a damped resonance, then a separate
     // aspirated onset. Move the impact across both FFT and output boundaries.
@@ -454,11 +462,7 @@ void checkFftIsolatedPop(const char* v2) {
     for (int offset : {0, 255, 256, 511}) {
         const int start = 112 * 512 + offset;
         auto input = background;
-        for (int i = 0; i < 192; ++i) {
-            const double t = static_cast<double>(i) / kRate;
-            input[start + i] += static_cast<float>(0.115 * std::sin(2 * kPi * 2100 * t) * std::exp(-1300 * t));
-        }
-        input[start] -= 0.16f;
+        addRingingPop(input, start, kRate);
         const int onset = start + kRate / 8;
         for (int i = 0; i < kRate / 20; ++i) input[onset + i] += air[i];
         input[onset] += 0.16f;
@@ -480,6 +484,87 @@ void checkFftIsolatedPop(const char* v2) {
         const auto bypass = process(v2, input, 137, 0);
         require(std::abs(bypass.audio[start + bypass.delay] - input[start]) < 1e-6f,
                 "FFT-v2 changed an isolated pop at zero strength");
+    }
+}
+
+void checkFftPopOverVoice(const char* v2) {
+    for (const auto& [rate, hop] : {std::pair{8000, 64}, {16000, 128}, {44100, 512},
+                                    {48000, 512}, {96000, 1024}, {192000, 2048}}) {
+        for (float amplitude : {0.009f, 0.065f}) {
+            // Use the transparent startup interval to measure damage to the
+            // background and the vowel independently of the spectral mask.
+            Audio clean(rate / 4);
+            for (int i = 0; i < rate / 4; ++i) {
+                const double phase = 2 * kPi * 143 * i / rate;
+                clean[i] = amplitude * (std::sin(phase) + 0.2 * std::sin(3 * phase));
+            }
+            for (int offset : {0, hop / 2 - 2, hop / 2 - 1, hop / 2, hop - 2, hop - 1}) {
+                const int start = 14 * hop + offset;
+                auto input = clean;
+                addRingingPop(input, start, rate);
+                const auto output = process(v2, input, 137, 20, rate);
+                const auto error = [&](int i) { return output.audio[i + output.delay] - clean[i]; };
+                double power = 0;
+                for (int i = start; i < start + rate / 500; ++i) power += error(i) * error(i);
+                require(std::sqrt(power / (rate / 500)) < 0.021,
+                        "FFT-v2 missed a masked pop or cut a hole in the overlapping vowel");
+                require(std::abs(error(start + 1) - error(start)) < (rate == 8000 ? 0.05f : 0.02f),
+                        "FFT-v2 retained the sharp edge of a masked pop");
+                if (offset == hop - 1) {
+                    // Reactivate with the second half of a repair pending.
+                    const Audio prefix(input.begin(), input.begin() + 16 * hop);
+                    const auto restarted = process(v2, input, 513, 20, rate, true, &prefix);
+                    require(restarted.audio == output.audio, "FFT-v2 pop repair depends on activation or host buffers");
+                }
+            }
+        }
+    }
+}
+
+void checkFftPopOverHarmonics(const char* v2) {
+    // A loud upper harmonic hides the ring in first differences. Check
+    // both the residual edge and the audio retained under the repair.
+    Audio clean(kRate / 3);
+    for (int i = 0; i < kRate / 3; ++i) {
+        const double phase = 2 * kPi * 169 * i / kRate;
+        clean[i] = 0.20 * std::sin(phase) + 0.08 * std::sin(5 * phase);
+    }
+    const auto voice = process(v2, clean, 137);
+    for (int i = 0; i < kRate / 4; ++i) {
+        require(std::abs(voice.audio[i + voice.delay] - clean[i]) < 1e-5f,
+                "FFT-v2 mistook a vocal harmonic for an impact");
+    }
+    constexpr int start = 14 * 512;
+    auto mix = clean;
+    addRingingPop(mix, start, kRate);
+    const auto output = process(v2, mix, 137);
+    for (int i = start - 2; i < start + 96; ++i) {
+        const float delta = output.audio[i + output.delay] - output.audio[i + output.delay - 1];
+        require(std::abs(delta - (clean[i] - clean[i - 1])) < 0.025f,
+                "FFT-v2 retained a pop or distorted a strong overlapping harmonic");
+    }
+}
+
+void checkFftResonanceContinuity(const char* v2) {
+    // These sources are smooth even at the voice onset. A blockwise jump
+    // in the amount subtracted creates a large second difference.
+    for (double hz : {50.0, 60.0}) {
+        for (bool harmonics : {false, true}) {
+            Audio input(4 * kRate);
+            for (int i = 0; i < 4 * kRate; ++i) {
+                const double t = static_cast<double>(i) / kRate;
+                const double phase = 2 * kPi * hz * t;
+                const double envelope = std::clamp((t - 2.66) / 0.02, 0.0, 1.0);
+                const double hum = harmonics ? 0.05 * std::sin(2 * phase) + 0.04 * std::sin(3 * phase) : 0.0;
+                input[i] = 0.08 * std::sin(phase) + hum + 0.15 * envelope * std::sin(2 * kPi * 143 * t);
+            }
+            const auto output = process(v2, input, 137);
+            const auto& y = output.audio;
+            for (std::size_t i = output.delay + 2; i < y.size(); ++i) {
+                require(std::abs(y[i] - 2 * y[i - 1] + y[i - 2]) < 0.00065f,
+                        "FFT-v2 introduced a click while subtracting hum or rumble");
+            }
+        }
     }
 }
 
@@ -822,6 +907,9 @@ int main(int argc, char** argv) {
         checkFftRumblingAirflow(argv[2]);
         checkFftImpulseRecovery(argv[2]);
         checkFftIsolatedPop(argv[2]);
+        checkFftPopOverVoice(argv[2]);
+        checkFftPopOverHarmonics(argv[2]);
+        checkFftResonanceContinuity(argv[2]);
         checkFftDriftingFanWithMouthClick(argv[2]);
         checkFftQuietBreathBesideFan(argv[2]);
         checkFftWhisperOverWhiteNoise(argv[2]);
