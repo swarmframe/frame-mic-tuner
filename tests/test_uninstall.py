@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import shlex
@@ -57,7 +58,7 @@ class UninstallTests(unittest.TestCase):
         self.stop_unit = removal.stop_unit
         for module, name, fake in (
                 (shared, "systemctl", self.fake_systemctl),
-                (removal, "stop_unit", lambda unit: self.system_calls.append(("stop", unit))),
+                (removal, "stop_unit", self.fake_stop_unit),
                 (removal, "disable_unit", lambda unit: self.system_calls.append(("disable", unit))),
                 (removal, "stop_processes", lambda *_: None),
                 (removal, "app_processes", lambda *_: iter(())),
@@ -126,11 +127,16 @@ class UninstallTests(unittest.TestCase):
     def run_uninstall(self):
         removal.uninstall(self.home, self.state_path, self.paths, self.script)
 
+    def fake_stop_unit(self, unit):
+        self.system_calls.append(("stop", unit))
+        if unit == shared.WIREPLUMBER:
+            self.wireplumber_active = False
+
     def stop_pulse_unit(self, unit):
         if unit in (removal.PIPEWIRE_PULSE_SOCKET, removal.PIPEWIRE_PULSE):
             self.stop_unit(unit)
         else:
-            self.system_calls.append(("stop", unit))
+            self.fake_stop_unit(unit)
 
     def test_legacy_cleanup_preserves_unrelated_audio_and_shared_cache(self):
         guard = self.write(self.paths["config"] / shared.TRACKER_GUARD, "application startup guard\n")
@@ -193,6 +199,143 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(self.state_path.parent.exists())
         self.assertIn(("restart", removal.PIPEWIRE), self.system_calls)
         self.assertTrue(self.pulse_active and self.pulse_socket_active)
+
+    def test_uninstall_removes_only_owned_playback_rows_and_the_private_steam_log(self):
+        for path in (self.binary, self.dropin, self.denoise):
+            path.unlink()
+        stream = self.paths["wp_state"] / "stream-properties"
+        stream.parent.mkdir(parents=True)
+        header = b"[stream-properties]\r\n"
+        old_key = b"Audio/Sink:media.name:frame-mic-tuner-play.1036.spatialize_filter_chain"
+        retained = (b"# " + old_key + b"={}\r\n"
+                    b"Output/Audio:application.id:other:frame-mic-tuner-play:other={}\r\n"
+                    b"Output/Audio:media.name:frame-mic-tuner-play.1036.spatialize_filter_chain-extra={}\r\n"
+                    b"Audio/Source:media.name:frame-mic-tuner-play.1036.spatialize_filter_chain={}\r\n"
+                    b"Output/Audio:application.name:some-other-app={\"mute\":true}\r\n"
+                    b"[other]\r\n" + old_key + b"={}")
+        original = (header + old_key + b"={}\r\n"
+                    b"Output/Audio:media.name:frame-mic-tuner-play.1036.spatialize_filter_chain={}\r\n"
+                    b"Audio/Sink:application.id:frame-mic-tuner-play={}\r\n"
+                    b"Output/Audio:application.id:frame-mic-tuner-play={}\r\n"
+                    b"Output/Audio:application.name:Frame\\sMic\\sTuner={}\r\n" + retained)
+        stream.write_bytes(original)
+        stream.chmod(0o640)
+        private_log = self.write(self.paths["data"] / "Steam/logs/vrclient_frame-mic-tuner.txt", "app log\n")
+        shared_log = self.write(private_log.with_name("vrserver.txt"), "shared log\n")
+        unrelated_log = self.write(private_log.with_name("vrclient_frame-mic-tuner-other.txt"), "unrelated log\n")
+        alias = self.home / ".steam/steam"
+        alias.parent.mkdir()
+        alias.symlink_to(private_log.parent.parent, target_is_directory=True)
+
+        with patch.object(shared, "graph", return_value=self.native_audio_graph()), stream.open("rb") as reader:
+            self.run_uninstall()
+            self.assertEqual(reader.read(), original)
+
+        self.assertEqual(stream.read_bytes(), header + retained)
+        self.assertEqual(stream.stat().st_mode & 0o777, 0o640)
+        self.assertFalse(private_log.exists())
+        self.assertEqual(shared_log.read_text(), "shared log\n")
+        self.assertEqual(unrelated_log.read_text(), "unrelated log\n")
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(self.system_calls.count(("restart", removal.PIPEWIRE)), 1)
+
+    def test_wireplumber_state_under_lock_is_preserved_and_audio_recovers(self):
+        state_file = self.write(self.paths["wp_state"] / "stream-properties",
+                                "[stream-properties]\nOutput/Audio:application.id:frame-mic-tuner-play={}\n")
+        original = state_file.read_bytes()
+        with state_file.open("r+b") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(shared.OperationError, "File is locked"):
+                self.run_uninstall()
+        self.assertEqual(state_file.read_bytes(), original)
+        self.assertTrue(self.wireplumber_active)
+        self.assertTrue(self.installed.is_file())
+        self.assertFalse(shared.read_state(self.state_path)["audio_reloaded"])
+        self.run_uninstall()
+        self.assertEqual(state_file.read_text(), "[stream-properties]\n")
+
+    def test_wireplumber_cleanup_aborts_on_concurrent_edit_or_reactivation(self):
+        original = "[stream-properties]\nOutput/Audio:application.id:frame-mic-tuner-play={}\n"
+        changed = original + "Output/Audio:application.id:another-app={\"mute\":true}\n"
+        for change, error in (("in-place", "changed during cleanup"), ("replace", "changed during cleanup"),
+                              ("reactivate", "started again"), ("queued", "queued")):
+            with self.subTest(change=change):
+                path = self.write(self.paths["wp_state"] / "stream-properties", original)
+                check_stopped = removal.verify_wp_stopped
+
+                def concurrent_change():
+                    if change == "queued":
+                        jobs = SimpleNamespace(stdout="42 wireplumber.service start waiting\n")
+                        with patch.object(shared, "systemctl", return_value=jobs):
+                            check_stopped()
+                        return
+                    if change == "reactivate":
+                        self.wireplumber_active = True
+                    elif change == "replace":
+                        self.write(path.with_suffix(".external"), changed).replace(path)
+                    else:
+                        path.write_text(changed)
+                    check_stopped()
+
+                with patch.object(removal, "verify_wp_stopped", concurrent_change):
+                    with self.assertRaisesRegex(shared.OperationError, error):
+                        self.run_uninstall()
+                self.assertEqual(path.read_text(), changed if change in ("in-place", "replace") else original)
+                self.assertTrue(self.wireplumber_active)
+                self.assertTrue(self.installed.is_file())
+                self.assertFalse(shared.present(shared.install_tmp(path)))
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires Linux process and POSIX lock checks")
+    def test_wireplumber_state_cleanup_detects_other_linux_writers(self):
+        original = "[stream-properties]\nOutput/Audio:application.id:frame-mic-tuner-play={}\n"
+        path = self.write(self.paths["wp_state"] / "stream-properties", original)
+        holder = """
+import ctypes
+import fcntl
+import sys
+
+with open(sys.argv[1], "r+b") as source:
+    if sys.argv[2] == "lock":
+        fcntl.lockf(source.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if sys.argv[2] == "daemon":
+        assert ctypes.CDLL(None).prctl(15, b"wireplumber", 0, 0, 0) == 0
+        source.close()
+    print("ready", flush=True)
+    sys.stdin.read()
+"""
+        for mode, error in (("lock", "File is locked"), ("open", "File is open for writing"),
+                            ("daemon", "Another WirePlumber process")):
+            with self.subTest(mode=mode), subprocess.Popen(
+                    [sys.executable, "-B", "-c", holder, str(path), mode],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+                try:
+                    self.assertEqual(process.stdout.readline(), "ready\n")
+                    with self.assertRaisesRegex(shared.OperationError, error):
+                        self.run_uninstall()
+                    self.assertEqual(path.read_text(), original)
+                    self.assertTrue(self.wireplumber_active)
+                finally:
+                    process.communicate(timeout=5)
+        self.run_uninstall()
+        self.assertEqual(path.read_text(), "[stream-properties]\n")
+
+    def test_uninstall_refuses_to_remove_a_foreign_log_at_the_exact_path(self):
+        log = self.paths["data"] / "Steam/logs/vrclient_frame-mic-tuner.txt"
+        log.parent.mkdir(parents=True)
+        private_file = self.write(self.home / "important.log", "keep\n")
+        for link in (log.symlink_to, log.hardlink_to):
+            link(private_file)
+            with self.assertRaisesRegex(shared.OperationError, "Unexpected file type, owner, links or permissions"):
+                self.run_uninstall()
+            self.assertTrue(shared.present(log))
+            self.assertEqual(private_file.read_text(), "keep\n")
+            self.assertTrue(self.installed.is_file())
+            log.unlink()
+        self.write(log, "app log\n")
+        self.run_uninstall()
+        self.assertFalse(log.exists())
+        self.assertEqual(private_file.read_text(), "keep\n")
+        self.assertEqual(self.system_calls.count(("restart", removal.PIPEWIRE)), 1)
 
     def test_no_install_record_reloads_a_surviving_live_app_node(self):
         for path in (self.binary, self.installed, self.dropin, self.denoise):
@@ -693,6 +836,7 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(record["applied"])
         stream = self.write(self.paths["wp_state"] / "stream-props",
                             '[stream-props]\nAudio/Source:node.name:microphone={"mute":true}\n')
+        self.fake_stop_unit(shared.WIREPLUMBER)
         removal.clean_wp_state({self.paths["wp_state"]}, state, self.paths["wp_state"])
         self.assertEqual(stream.read_text(), '[stream-props]\nAudio/Source:node.name:microphone={"mute":false}\n')
 
@@ -707,6 +851,7 @@ class UninstallTests(unittest.TestCase):
                             "Output/Audio:application.name:Frame Mic Tuner={}\n"
                             f"Audio/Source:node.name:virtual-mic={payload}\n"
                             "Audio/Source:node.name:another-mic={\"mute\":true}\n")
+        self.fake_stop_unit(shared.WIREPLUMBER)
         self.assertEqual(removal.clean_wp_state({self.paths["wp_state"]}, state, self.paths["wp_state"]), [identity])
         self.assertEqual(stream.read_text(),
                          "[stream-properties]\n"
@@ -1582,7 +1727,7 @@ class UninstallTests(unittest.TestCase):
 
         def write_late_state(predicate, description, **kwargs):
             if description == "native SteamOS audio after cleanup":
-                self.write(path, residue)
+                self.write(path, "[sm-settings]\n" + residue)
             return self.native_audio_graph()
 
         with patch.object(shared, "wait_for_graph", write_late_state), \

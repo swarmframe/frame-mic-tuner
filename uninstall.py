@@ -2,6 +2,10 @@
 """Remove Frame Mic Tuner and restore the audio preferences it changed."""
 
 import argparse
+from contextlib import contextmanager
+import errno
+import fcntl
+import io
 import json
 import math
 import os
@@ -29,7 +33,11 @@ SETTINGS = LEGACY_SETTINGS | {shared.NOISE_MODE_KEY, shared.NOISE_TRIAL_KEY}
 STREAM_STATE_FILES = ("stream-properties", "stream-props", "stream-target")
 STREAM_IDS = ("Frame Mic Tuner", "Frame Mic Tuner keep-awake", f"{shared.APP}-record",
               f"{shared.APP}-play", f"{shared.APP}-keep-awake")
+STREAM_IDENTITIES = {name.replace(" ", r"\s") for name in STREAM_IDS} | set(STREAM_IDS)
+PLAYBACK_STATE_KEY = re.compile(
+    rf"(?:Audio/Sink|Output/Audio):media\.name:{shared.APP}-play\.[0-9]+\.spatialize_filter_chain")
 WP_STATE_FILES = ("sm-settings", "default-routes", *STREAM_STATE_FILES, "default-nodes", "default-streams")
+STATE_FILE_LIMIT = 32 * 1024 * 1024
 
 
 def node_name(value):
@@ -420,12 +428,172 @@ def wp_state_dirs(roots):
         yield from sorted(version_dirs)
 
 
+def verify_wp_stopped():
+    jobs = shared.systemctl("list-jobs", "--no-legend", "--no-pager", shared.WIREPLUMBER, timeout=5)
+    if jobs.stdout.strip():
+        raise shared.OperationError("A WirePlumber service job was queued during state cleanup.")
+    if not stopped(unit_status(shared.WIREPLUMBER)):
+        raise shared.OperationError("WirePlumber started again during state cleanup.")
+    if sys.platform == "linux":
+        for process in Path("/proc").iterdir():
+            if process.name.isdecimal():
+                try:
+                    if (process.stat().st_uid == os.getuid()
+                            and (process / "comm").read_bytes().rstrip(b"\n") == b"wireplumber"):
+                        raise shared.OperationError(f"Another WirePlumber process is running (PID {process.name}).")
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+
+
+def owned_file_info(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and not info.st_mode & 0o7022)
+
+
+@contextmanager
+def open_cleanup_file(path, *, write=False):
+    # Hold the directory itself open so a renamed or replaced directory cannot redirect a write.
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield None, None
+        return
+    try:
+        flags = (os.O_RDWR if write else os.O_RDONLY) | os.O_NONBLOCK | os.O_NOFOLLOW
+        try:
+            info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if not owned_file_info(info):
+                raise shared.OperationError(f"Unexpected file type, owner, links or permissions: {path}")
+            fd = os.open(path.name, flags, dir_fd=directory)
+        except FileNotFoundError:
+            yield None, None
+            return
+        with os.fdopen(fd, "rb") as source:
+            opened = os.fstat(fd)
+            if not owned_file_info(opened):
+                raise shared.OperationError(f"Unexpected file type, owner, links or permissions: {path}")
+            if write and not os.path.samestat(info, opened):
+                raise shared.OperationError(f"File changed while opening for cleanup: {path}")
+            yield directory, source
+    finally:
+        os.close(directory)
+
+
+def file_snapshot(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def verify_cleanup_file(path, directory, source, original):
+    parent = os.fstat(directory)
+    current_parent = path.parent.stat(follow_symlinks=False)
+    current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    if (parent.st_uid != os.getuid() or parent.st_mode & 0o022 or not os.path.samestat(parent, current_parent)
+            or path.parent.resolve(strict=True) != path.parent
+            or file_snapshot(current) != original or file_snapshot(os.fstat(source.fileno())) != original):
+        raise shared.OperationError(f"File or directory changed during cleanup: {path}")
+
+
+def lock_cleanup_file(source, path):
+    try:
+        fcntl.flock(source.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Linux uses separate flock and POSIX lock namespaces on local filesystems.
+        if sys.platform == "linux":
+            fcntl.lockf(source.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        raise shared.OperationError(f"File is locked; retry cleanup when it is free: {path}") from error
+
+
+def verify_no_open_writer(path, info):
+    if sys.platform != "linux":
+        return
+    # Readers can keep using the old inode after replacement. An open writer could lose its updates.
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal() or int(process.name) == os.getpid():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            for fd in (process / "fd").iterdir():
+                try:
+                    if os.readlink(fd) != str(path) or not os.path.samestat(fd.stat(), info):
+                        continue
+                    fdinfo = (process / "fdinfo" / fd.name).read_text()
+                    flags = re.search(r"^flags:\s+([0-7]+)$", fdinfo, re.MULTILINE)
+                    if flags is None or int(flags[1], 8) & os.O_ACCMODE != os.O_RDONLY:
+                        raise shared.OperationError(f"File is open for writing by PID {process.name}: {path}")
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+
+
+def read_wp_state(path, source):
+    data = source.read(STATE_FILE_LIMIT + 1)
+    if len(data) > STATE_FILE_LIMIT or b"\0" in data:
+        raise shared.OperationError(f"Unexpected WirePlumber state content: {path}")
+    return data.decode("utf-8")
+
+
 def wp_state_text(path):
-    if not shared.present(path):
-        return ""
-    if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid():
-        raise shared.OperationError(f"Unexpected WirePlumber state file: {path}")
-    return path.read_bytes().decode("utf-8")
+    with open_cleanup_file(path) as (_, source):
+        return "" if source is None else read_wp_state(path, source)
+
+
+def replace_wp_state(path, original, text, updated):
+    with open_cleanup_file(path, write=True) as (directory, source):
+        if source is None:
+            raise shared.OperationError(f"WirePlumber state disappeared during cleanup: {path}")
+        lock_cleanup_file(source, path)
+        verify_cleanup_file(path, directory, source, original)
+        info = os.fstat(source.fileno())
+        # Refuse to replace a file with ACLs or other metadata we cannot preserve.
+        if hasattr(os, "listxattr") and os.listxattr(source.fileno()):
+            raise shared.OperationError(f"Unexpected extended attributes on WirePlumber state: {path}")
+        staging = shared.install_tmp(path).name
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        staged = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(updated.encode("utf-8"))
+                output.flush()
+                if os.fstat(fd).st_gid != info.st_gid:
+                    os.fchown(fd, -1, info.st_gid)
+                os.fchmod(fd, stat.S_IMODE(info.st_mode))
+                if hasattr(os, "listxattr") and os.listxattr(fd):
+                    raise shared.OperationError(f"Unexpected extended attributes on replacement for {path}")
+                os.fsync(fd)
+                verify_no_open_writer(path, info)
+                source.seek(0)
+                if read_wp_state(path, source) != text:
+                    raise shared.OperationError(f"WirePlumber state changed during cleanup: {path}")
+                verify_wp_stopped()
+                verify_cleanup_file(path, directory, source, original)
+                if not os.path.samestat(staged, os.stat(staging, dir_fd=directory, follow_symlinks=False)):
+                    raise shared.OperationError(f"Staging file changed during cleanup: {path}")
+                os.replace(staging, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+                verify_wp_stopped()
+        finally:
+            try:
+                if os.path.samestat(staged, os.stat(staging, dir_fd=directory, follow_symlinks=False)):
+                    os.unlink(staging, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+
+def remove_cleanup_file(path):
+    with open_cleanup_file(path, write=True) as (directory, source):
+        if source is None:
+            return
+        lock_cleanup_file(source, path)
+        info = os.fstat(source.fileno())
+        verify_no_open_writer(path, info)
+        verify_cleanup_file(path, directory, source, file_snapshot(info))
+        os.unlink(path.name, dir_fd=directory)
+        os.fsync(directory)
 
 
 def applied_mute_for_recovery(change):
@@ -455,8 +623,29 @@ def restore_saved_mute(payload, change):
 def app_state_key(filename, key):
     if filename == "sm-settings":
         return key in SETTINGS
-    return filename in STREAM_STATE_FILES and any(
-        key.endswith(":" + name) or f":{name}:" in key for name in STREAM_IDS)
+    if filename not in STREAM_STATE_FILES:
+        return False
+    if PLAYBACK_STATE_KEY.fullmatch(key):
+        return True
+    media_class, _, identity = key.partition(":")
+    prop, _, value = identity.partition(":")
+    return (media_class in {"Audio/Source", "Audio/Sink", "Input/Audio", "Output/Audio"}
+            and prop in {"application.id", "application.name", "media.name", "node.name"}
+            and value in STREAM_IDENTITIES)
+
+
+def wp_state_rows(text, filename):
+    # WirePlumber stores GKeyFile groups named after their state file. Keep all
+    # original line endings and ignore lookalike keys in comments and other groups.
+    in_group = False
+    for line in io.StringIO(text, newline="\n"):
+        entry = line.lstrip(" \t")
+        if entry.startswith("["):
+            in_group = entry.rstrip(" \t\r\n") == f"[{filename}]"
+        key, equals, value = entry.partition("=")
+        if not in_group or not equals or entry.startswith(("#", ";", "[")):
+            key = ""
+        yield line, key.rstrip(" \t"), value
 
 
 def wp_state_temporaries(roots):
@@ -468,10 +657,8 @@ def wp_app_entries(roots):
     for directory in wp_state_dirs(roots):
         for filename in ("sm-settings", *STREAM_STATE_FILES):
             path = directory / filename
-            for line in wp_state_text(path).splitlines():
-                key, equals, _ = line.partition("=")
-                key = key.strip()
-                if equals and app_state_key(filename, key):
+            for _, key, _ in wp_state_rows(wp_state_text(path), filename):
+                if app_state_key(filename, key):
                     yield path, key
 
 
@@ -486,23 +673,25 @@ def clean_wp_state(roots, state, mute_root):
                if isinstance(change, dict) and change["key"] and change["before"] != applied_mute_for_recovery(change)}
     resolved = set()
     for path in wp_state_temporaries(roots):
-        shared.remove(path)
+        remove_cleanup_file(path)
     for directory in wp_state_dirs(roots):
         for filename in ("sm-settings", "default-routes", *STREAM_STATE_FILES):
             path = directory / filename
             if filename == "default-routes" and (not changes or not path.is_relative_to(mute_root)):
                 continue
-            text = wp_state_text(path)
+            with open_cleanup_file(path) as (_, source):
+                if source is None:
+                    continue
+                original = file_snapshot(os.fstat(source.fileno()))
+                text = read_wp_state(path, source)
             kept = []
             state_file = "stream-props" if filename in ("stream-properties", "stream-props") else filename
             restored = []
-            for line in text.splitlines(keepends=True):
-                key, equals, payload = line.partition("=")
-                key = key.strip()
-                if equals and app_state_key(filename, key):
+            for line, key, payload in wp_state_rows(text, filename):
+                if app_state_key(filename, key):
                     continue
                 entry = changes.get((state_file, key)) if path.is_relative_to(mute_root) else None
-                if equals and entry:
+                if entry:
                     identity, change = entry
                     replacement = restore_saved_mute(payload, change)
                     if replacement is not None:
@@ -513,7 +702,7 @@ def clean_wp_state(roots, state, mute_root):
                 kept.append(line)
             updated = "".join(kept)
             if updated != text:
-                shared.atomic_write(path, updated, stat.S_IMODE(path.stat().st_mode))
+                replace_wp_state(path, original, text, updated)
                 shared.log(f"Cleaned application state in {path}")
                 for name in restored:
                     shared.log(f"Restored persisted microphone mute for {name}")
@@ -643,6 +832,22 @@ def collected_paths(home, roots):
         filter_configs.update(data / shared.APP / name for name in (shared.FILTER_CONFIG, shared.FILTER_COMPAT_CONFIG))
         update_scripts.update({data / shared.APP / "frame-update.sh", cache / shared.APP / "update/frame-update.sh"})
     return files, trees, filter_configs, update_scripts
+
+
+def steam_client_logs(home, roots):
+    log_dirs = {home / ".steam/steam/logs", home / ".local/share/Steam/logs"}
+    log_dirs.update(dirs["data"] / "Steam/logs" for dirs in roots)
+    return {directory / f"vrclient_{shared.APP}.txt" for directory in log_dirs}
+
+
+def remove_steam_client_logs(paths):
+    for path in sorted(paths):
+        resolved = path.parent.resolve() / path.name
+        if resolved == path:
+            remove_cleanup_file(path)
+        elif resolved not in paths and shared.present(path):
+            raise shared.OperationError(f"SteamVR client log is in an unexpected redirected directory: {path}")
+    verify_removed(paths)
 
 
 def verify_units():
@@ -792,13 +997,16 @@ def uninstall(home, state_path, current, script):
         state_roots = {dirs["wp_state"] for dirs in roots} | {mute_root}
         if state is None:
             for path in wp_state_temporaries(state_roots):
-                shared.remove(path)
+                remove_cleanup_file(path)
             if next(wp_app_entries(state_roots), None) is not None or running_app_audio_policy_present():
                 shared.log("Found Frame Mic Tuner audio remnants without an installation record. "
                            "Cleaning the known audio policy and restoring SteamOS audio.")
                 state = shared.make_state(True)
                 state["uninstalling"] = True
                 shared.write_state(state_path, state)
+        elif state["audio_reloaded"] and next(wp_app_entries(state_roots), None) is not None:
+            state["audio_reloaded"] = False
+            shared.write_state(state_path, state)
         if state is not None and "preexisting_pulse_failures" not in state:
             snapshot_pulse_state(state)
             shared.write_state(state_path, state)
@@ -818,8 +1026,6 @@ def uninstall(home, state_path, current, script):
         shared.systemctl("daemon-reload")
         shared.refresh_desktop({dirs["data"] for dirs in roots})
         verify_units()
-        if list(app_processes(filter_configs, update_scripts)):
-            raise shared.OperationError("An application process reappeared during removal.")
         remaining_files, remaining_trees, _, _ = collected_paths(home, roots)
         remaining_files.discard(installed_script)
         verify_removed(files | trees | remaining_files | remaining_trees)
@@ -842,6 +1048,9 @@ def uninstall(home, state_path, current, script):
             raise
         shared.log("Verified SteamOS audio services, default devices and removal of the Frame Mic Tuner audio policy.")
 
+        if list(app_processes(filter_configs, update_scripts)):
+            raise shared.OperationError("An application process reappeared during removal.")
+        remove_steam_client_logs(steam_client_logs(home, roots))
         releases = {Path(path) for path in state["releases"]} if state is not None else set()
         releases.add(script.parent.resolve())
         release_helpers = set()

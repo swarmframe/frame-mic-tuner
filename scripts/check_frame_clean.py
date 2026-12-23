@@ -68,6 +68,7 @@ def exists(path):
 
 def known_paths(audit, home, roots, state_path, records):
     files, trees, filter_configs, update_scripts = uninstall.collected_paths(home, roots)
+    files.update(uninstall.steam_client_logs(home, roots))
     files.add(state_path.parent)
     for state in records:
         trees.update(map(Path, state["builds"]))
