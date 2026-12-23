@@ -152,11 +152,11 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
   amixer -c 0 cset name='VA_DEC1 Volume' 96
   ```
 - **PipeWire 或 WirePlumber 重启后，SteamVR 或 Steam Link 完全没有声音**：在头显上重启 SteamVR（或重新连接 Steam Link）。声音会回来。
-- **SteamOS 更新后完全没有声音**：切换脚本是作为 WirePlumber 的必要部分加载的。如果更新让脚本无法加载，WirePlumber 可能一起停掉。可通过 SSH 运行 `./uninstall.py`。如果卸载脚本不可用，可移除覆盖配置后重启头显：
+- **SteamOS 更新后完全没有声音**：如果 WirePlumber 报告当前版本的切换脚本加载失败，启动守卫会移除覆盖并重试原生配置一次。可通过 SSH 运行 `./uninstall.py`。如果卸载脚本不可用，可移除覆盖配置后重启头显：
   ```sh
   rm ~/.config/wireplumber/wireplumber.conf.d/90-frame-mic.conf
   ```
-- **哪个应用里都没说话，却显示「使用中」**：任何在录音的应用都算，包括屏幕或声音录制。SteamOS 会对它们全部打开这些处理。
+- **哪个应用里都没说话，却显示「使用中」**：任何在录音的应用都算，包括屏幕或声音录制。录音流接入 Steam Frame 内置麦克风的处理链时，tracker 会启用对应处理。
 - **＋ 列表里没有防御龙版 Mic 或 Dragon Mic**：安装后把头显重启一次。
 - **应用在运行，仪表盘上却没有防御龙图标**：SteamVR 有时会丢掉应用的仪表盘面板（例如仪表盘自己重启时）。应用每 3 秒检查一次并自己重建面板，等几秒再打开仪表盘。从 **＋** 再启动一次也会先检查并重建，然后打开面板。如果还是不出现，日志会说明原因（作为服务运行时用 `journalctl --user -u frame-mic-tuner -f`）。日志是日文，以「自己修復」开头的行表示「自我修复」。退出应用再启动也能修好。
 - 日志：作为服务运行时用 `journalctl --user -u frame-mic-tuner -f`。要看手动启动的日志，先退出应用，再从 SSH 运行 `~/.local/bin/frame-mic-tuner`。
@@ -199,7 +199,7 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 - 它会改动：WirePlumber 的 `frame-mic.echo-cancel`、`frame-mic.auto-gain` 和 `frame-mic.noise-mode` 设置（旧版跟踪脚本沿用原来的两个降噪设置）（通过 `wpctl settings`），降噪正在使用的两个参数「VAD Threshold (%)」和「VAD Grace Period (ms)」以及消除持续噪声的「Strength (dB)」（通过 `pw-cli set-param`；音频或该服务重新启动时会恢复默认），以及主文件夹里的 WirePlumber 配置（用自己的脚本替换 SteamOS 的麦克风跟踪）。安装时还会加入 systemd 用户服务 `frame-mic-tuner-denoise.service`，它一直运行一个单独的小 PipeWire 进程，加载 `~/.local/lib/frame-mic-tuner/` 里的插件和无自动增益的回声消除（`./install.sh --uninstall` 会删除）。按下 **设为默认**、**使用此麦克风** / **切回内置麦克风** 或 **静音** / **取消静音** 时，会更改默认输出、默认麦克风或其静音（通过 `wpctl set-default` / `wpctl set-mute`，与 SteamVR 的音频设置相同）。当前输出的 **防止开头漏播** 打开期间，它会向该输出播放听不见的 5 Hz 声音（名为「Frame Mic Tuner keep-awake」的音频流）。除此之外，它只会在你要求时启用或停用自己的 systemd 用户单元，以及在从面板更新时，用一个短时的 systemd 用户单元（`frame-mic-tuner-update`）运行新发布的 `install.sh`。
 - 安装时保持 PipeWire 和 WirePlumber 运行。卸载会重新加载这两个服务，以便在同一命令中恢复原生音频处理。安装和卸载均以普通用户执行，保留 `/etc` 和 ALSA 混音器设置。
 - **更新**：通过 HTTPS 从 GitHub 仓库 `swarmframe/frame-mic-tuner` 下载最新发布的 `.tar.gz` 和 `SHA256SUMS`（只连接 GitHub 自己的主机），核对哈希之后才解压到 `~/.cache/frame-mic-tuner/update/`，并运行其中的 `install.sh`。更新会保留当前的 SteamVR 自启设置，先准备新版文件，并保留上一版本。服务启用或启动失败时，安装器会恢复原版本的文件、服务配置和自启链接。安装进程突然中断后，下次运行安装器会先完成恢复。如果没有 `SHA256SUMS`、哈希不符，或压缩包里有绝对路径、`..`、链接或特殊文件，它会拒绝并什么都不改。下载的文件结束后会删除。`SHA256SUMS` 是同一发布里的校验和，不是签名：能发现损坏或未下完的文件，但不能防止 GitHub 上的发布本身被替换。正在运行的应用不会重启：要使用新版本，请退出后再启动。具体步骤见 [frame-update.sh 的说明](vendor/frame-updater/frame-update.sh)。
-- SteamOS 更新可能改变麦克风滤波器的构成。那时在本项目跟进之前，切换可能失效。因为切换脚本是 WirePlumber 的必要部分，脚本无法加载时也可能让头显完全没有声音（见「出问题时」）。`./uninstall.py` 会移除覆盖配置并重新加载 SteamOS 的原生音频处理。
+- SteamOS 更新可能改变麦克风滤波器的构成。那时在本项目跟进之前，切换可能失效。排查时可在 WirePlumber 日志里查看切换脚本的加载结果及原生配置的回退结果（见「出问题时」）。`./uninstall.py` 会移除覆盖配置并重新加载 SteamOS 的原生音频处理。
 - 这是非官方项目，与 Valve Corporation 没有关系，也未获其认可。Steam、Steam Frame、SteamOS、SteamVR 和 Steam Link 是 Valve Corporation 在美国和/或其他国家的商标和/或注册商标。这里使用这些名称只是为了说明本软件配合什么使用。
 
 ## 开发

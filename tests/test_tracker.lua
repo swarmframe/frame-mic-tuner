@@ -40,6 +40,7 @@ function ObjectManager ()
     local object = self.objects[id]
     self.objects[id] = nil
     if self.callbacks["object-removed"] then self.callbacks["object-removed"] (self, object) end
+    if self.callbacks["objects-changed"] then self.callbacks["objects-changed"] () end
   end
   managers[#managers + 1] = manager
   return manager
@@ -60,7 +61,26 @@ Core = {
   update_properties = function (props) ready = props["frame-mic.tracker-ready"] end,
   timeout_add = function (period, cb) timers[cb] = { next = now + period, period = period } end,
 }
-Json = { Raw = function (value) return { parse = function () return { name = value } end } end }
+Json = {
+  Raw = function (value)
+    return {
+      is_array = function () return value:match ("^%[.*%]$") ~= nil end,
+      parse = function ()
+        if not value:match ("^%[.*%]$") then return { name = value } end
+        local entries = {}
+        for entry in value:gmatch ('"([^"]*)"') do entries[#entries + 1] = entry end
+        return entries
+      end,
+    }
+  end,
+  Array = function (entries)
+    return { to_string = function ()
+      local values = {}
+      for _, entry in ipairs (entries) do values[#values + 1] = '"' .. entry .. '"' end
+      return "[" .. table.concat (values, ",") .. "]"
+    end }
+  end,
+}
 local function advance (time)
   for _ = 250, time, 250 do
     now = now + 250
@@ -92,7 +112,8 @@ local function add_node (name, class, group, is_filter, target)
   ids[name] = tostring(next_id)
   local node = {
     properties = { ["object.id"] = ids[name], ["node.name"] = name, ["media.class"] = class,
-      ["node.link-group"] = group, ["target.object"] = target },
+      ["node.link-group"] = group, ["target.object"] = target,
+      ["steamos.mic_filter"] = is_filter and "true" or nil },
     connect = function () end,
     get_state = function (self) return self.state or "running" end,
   }
@@ -127,7 +148,8 @@ add_node ("frame_mic_ec_source", "Audio/Source", "ec", true)
 add_node ("frame_mic_ec_sink", "Audio/Sink", "ec", true)
 add_node ("frame_mic_ec_capture", "Audio/Sink", "ec")
 add_node ("frame_mic_ec_filter_chain_playback", "Audio/Source", "ec")
-assert (not ready and enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source"))
+assert (ready == "true" and not enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source"),
+    "tracker initialization should not require a live recorder or treat an unlinked stream as Frame capture")
 link (raw, "frame_mic_ec_capture")
 link ("frame_mic_ec_source", loopback)
 link (mic, "recorder")
@@ -137,11 +159,12 @@ audio.objects[ids["idle-default"]].state = "suspended"
 add_node ("idle-targeted", "Stream/Input/Audio", nil, false, mic)
 audio.objects[ids["idle-targeted"]].state = "suspended"
 advance (250)
-assert (ready == "true", "a complete recording path should pass the startup check")
+assert (enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source"),
+    "the actual Frame recording should enable the selected echo canceller")
 advance (2000)
 assert (enabled ("frame_mic_ec_source") and enabled ("eq_source"), "idle streams must not trigger filter fallback")
 logged ("event=tracker.ready", 1)
-logged ("event=route.verified recorders=1", 1)
+logged ("event=route.observed recorders=1", 1)
 for _, name in ipairs ({ "idle-default", "idle-targeted" }) do
   streams:remove (ids[name])
   audio:remove (ids[name])
@@ -224,16 +247,22 @@ audio:remove (ids.recorder)
 links:remove ("second-recorder")
 streams:remove (ids["second-recorder"])
 audio:remove (ids["second-recorder"])
+add_node ("external-mic", "Audio/Source")
 add_node ("external-recorder", "Stream/Input/Audio", nil, false, "external-mic")
+link ("external-mic", "external-recorder")
 local previous_messages = #messages
 advance (2000)
 assert (#messages == previous_messages, "a recorder outside the built-in path must not produce route evidence")
+assert (not enabled ("eq_source") and not enabled ("echo_cancel_sink"),
+    "a USB-only recorder must not activate either side of the built-in filter chain")
 
+links:remove ("external-recorder")
 streams:remove (ids["external-recorder"])
 audio:remove (ids["external-recorder"])
 streams.callbacks["objects-changed"] ()
 set ("frame-mic.echo-cancel", false)
 set ("frame-mic.noise-mode", 1)
+stores.default[0]["default.audio.source"] = "external-mic"
 add_node ("retry-recorder", "Stream/Input/Audio", nil, false, mic)
 link (mic, "retry-recorder")
 link (raw, loopback)
@@ -252,3 +281,58 @@ link (raw, loopback)
 advance (3000)
 assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v2_source"), "do not retry repeatedly on a broken route")
 logged ("reason=noise_fallback_reconnected", 1)
+
+
+-- A stream explicitly using Frame still gets processing with an external default.
+-- An intentionally raw recorder and another Frame recorder with a broken path
+-- must not replace the healthy recorder's route.
+local ORDER = "filter.smart.after"
+local eq_order = stores.filters[ids.eq_source]
+local original_order = '[ "system-order" ]'
+stores.default[0]["default.audio.source"] = "external-mic"
+eq_order[ORDER] = original_order
+set ("frame-mic.noise-mode", 1)
+assert (eq_order[ORDER] == original_order)
+set ("frame-mic.noise-mode", 4)
+assert (enabled ("frame_mic_fft_v2_source") and eq_order[ORDER]:find ("system-order", 1, true)
+    and eq_order[ORDER]:find ("frame-mic-tuner-fft-v2", 1, true))
+link (raw, "frame_mic_fft_v2_capture")
+link ("frame_mic_fft_v2_source", loopback)
+add_node ("direct-raw", "Stream/Input/Audio", nil, false, raw)
+link (raw, "direct-raw")
+add_node ("frame-without-upstream", "Stream/Input/Audio", nil, false, "eq_source")
+link ("eq_source", "frame-without-upstream")
+advance (1250)
+assert (enabled ("frame_mic_fft_v2_source"), "keep the shared filter while a Frame recorder has a working chain")
+logged ("capture_path=partial noise_in_path=partial", 1)
+
+-- Ending Frame capture restores our order. A later external edit is preserved.
+set ("frame-mic.noise-mode", 1)
+assert (eq_order[ORDER] == original_order)
+set ("frame-mic.noise-mode", 4)
+local external_order = '[ "new-external-order" ]'
+eq_order[ORDER] = external_order
+links:remove ("retry-recorder")
+streams:remove (ids["retry-recorder"])
+audio:remove (ids["retry-recorder"])
+links:remove ("frame-without-upstream")
+streams:remove (ids["frame-without-upstream"])
+audio:remove (ids["frame-without-upstream"])
+advance (250)
+assert (eq_order[ORDER] == external_order and not enabled ("frame_mic_fft_v2_source"))
+set ("frame-mic.noise-mode", 1)
+assert (eq_order[ORDER] == external_order, "idle writes must keep external metadata")
+
+-- Connectivity is independent of whether the requested stock stages are in the path.
+add_node ("stock-recorder", "Stream/Input/Audio", nil, false, mic)
+link (mic, "stock-recorder")
+link (raw, loopback)
+set ("frame-mic.echo-cancel", true)
+set ("frame-mic.auto-gain", true)
+set ("frame-mic.noise-mode", 2)
+advance (1250)
+assert (enabled ("ns_source") and enabled ("echo_cancel_source"),
+    "a diagnostic-only observation must not turn off either filter")
+assert (messages[#messages]:find ("noise_requested=2 noise_policy=2", 1, true)
+    and messages[#messages]:find ("capture_path=linked noise_in_path=unverified echo_in_path=unverified", 1, true),
+    "the current recording is connected while its stock stages are still unverified")

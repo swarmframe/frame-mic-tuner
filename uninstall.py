@@ -161,41 +161,18 @@ def change_mute(path, muted):
 def tracker_start_ready(objects, pid):
     settings = shared.metadata(objects, "sm-settings")
     filters = shared.metadata_entries(objects, "filters")
-    if (settings is None or not LEGACY_SETTINGS <= settings.keys() or filters is None
-            or not shared.tracker_ready(objects, pid) or not shared.tracker_graph_compatible(objects)):
+    if settings is None or not LEGACY_SETTINGS <= settings.keys() or filters is None:
+        return False
+    if not shared.tracker_ready(objects, pid):
         return False
 
-    if not live_audio_defaults(objects):
-        return False
-    # A recorder can appear after Lua published its startup marker.
-    mic = shared.microphone(objects, shared.FRAME_MIC)
-    mic_targets = {shared.FRAME_MIC, str(mic["id"]), str(shared.node_props(mic).get("object.serial", ""))}
-    mic_targets.discard("")
-    mic_targets.add(shared.FRAME_MIC.removeprefix("alsa_loopback_device."))
-    active_inputs = set()
-    for obj in objects:
-        if obj.get("type") != "PipeWire:Interface:Link":
-            continue
-        link = obj.get("info") or {}
-        if link.get("state") == "active":
-            active_inputs.add(link.get("input-node-id"))
-    using_frame = node_name(shared.metadata(objects, "default").get("default.audio.source")) == shared.FRAME_MIC
-    for obj in objects:
-        props = shared.node_props(obj)
-        if props.get("media.class") != "Stream/Input/Audio" or props.get("node.virtual") in (True, "true"):
-            continue
-        if (obj.get("info") or {}).get("state") != "running":
-            continue
-        target = props.get("target.object")
-        if (str(target) in mic_targets or (using_frame and target is None)) and obj.get("id") not in active_inputs:
-            return False
-
-    # The Lua marker confirms the expected values. Verify that pw-dump can see
-    # the boolean entries for the current node IDs, including newly added nodes.
+    # The Lua tracker verifies its own writes. Check for a capture-stage entry
+    # without treating the rest of the audio graph as a tracker dependency.
     observed = {entry.get("subject") for entry in filters
                 if entry.get("key") == "filter.smart.disabled"
                 and (isinstance(entry.get("value"), bool) or entry.get("value") in ("true", "false"))}
-    return all(obj.get("id") in observed for obj in shared.tracker_filter_nodes(objects))
+    return any(obj.get("id") in observed for obj in shared.tracker_filter_nodes(objects)
+               if shared.node_props(obj).get("node.name") in ("echo_cancel_source", "dsp_source"))
 
 
 def check_tracker_start(fragment):
@@ -237,6 +214,67 @@ def stage_native_config(fragment, runtime):
     else:
         value = str(shadow)
     shared.atomic_write(runtime / "native.env", f"{key}={json.dumps(value, ensure_ascii=False)}\n")
+
+
+def check_native_recovery():
+    try:
+        if native_audio_running(shared.graph()):
+            shared.log("frame-mic-diag level=notice event=tracker.native_recovered")
+            return
+    except (shared.OperationError, ValueError):
+        pass
+    shared.log("frame-mic-diag level=notice event=tracker.native_recovery_unverified")
+
+
+def tracker_load_failed(feature, pid, invocation):
+    if not (pid and pid.isdecimal() and re.fullmatch(r"[0-9a-f]{32}", invocation)):
+        return False
+    journal = shared.run("journalctl", "--user", "--boot", "--no-pager", "--output=cat",
+                         f"_SYSTEMD_USER_UNIT={shared.WIREPLUMBER}", f"_SYSTEMD_INVOCATION_ID={invocation}",
+                         f"_PID={pid}", timeout=2)
+    component = re.escape(f"'{feature} [script/lua: ")
+    return re.search(
+        rf"(?:optional component {component}[^\n]+\]' failed to load:|"
+        rf"skipping component {component}[^\n]+\]' because some of its dependencies were not loaded)",
+        journal.stdout,
+    ) is not None
+
+
+def guard_tracker(home, fragment, runtime):
+    pending = runtime / "native-pending"
+    if pending.exists():
+        pending.unlink(missing_ok=True)
+        check_native_recovery()
+        return False
+    if (runtime / "native.env").exists() or not fragment.is_file():
+        return False
+    policy = fragment.read_text(encoding="utf-8")
+    marker = re.search(r'^\s*provides = "(custom\.frame-mic-tracker\.[0-9a-f]{32})",?\s*$', policy, re.M)
+    if not marker:
+        return False
+    try:
+        check_tracker_start(fragment)
+        return False
+    except (shared.OperationError, ValueError) as error:
+        shared.log(f"frame-mic-diag level=warning event=tracker.start_unverified detail={error}")
+    if not tracker_load_failed(marker[1], os.environ.get("MAINPID"), os.environ.get("INVOCATION_ID", "")):
+        return False
+    with shared.operation_lock(home):
+        if not fragment.is_file() or fragment.read_text(encoding="utf-8") != policy:
+            return False
+        pending.touch()
+        try:
+            try:
+                fragment.unlink()
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                stage_native_config(fragment, runtime)
+        except (shared.OperationError, OSError, ValueError):
+            pending.unlink(missing_ok=True)
+            raise
+    shared.log("frame-mic-diag level=warning event=tracker.load_failed action=restore_steamos_tracker")
+    return True
 
 
 def unit_status(unit):
@@ -1076,26 +1114,27 @@ def main():
     modes.add_argument("--record-config", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-started", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-native", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--guard-tracker", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--stage-native-config", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-active", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--run-filters", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     home, current, state_path = shared.user_paths()
 
+    if args.guard_tracker:
+        try:
+            return 42 if guard_tracker(home, *args.guard_tracker) else 0
+        except (shared.OperationError, OSError, ValueError) as error:
+            shared.log(f"frame-mic-diag level=warning event=tracker.guard_unverified detail={error}")
+            return 0
     if args.tracker_started:
         try:
             check_tracker_start(args.tracker_started)
-            return 0
         except (shared.OperationError, ValueError) as error:
-            shared.log(f"frame-mic-diag level=warning event=tracker.start_failed detail={error}")
-            return 1
+            shared.log(f"frame-mic-diag level=warning event=tracker.start_unverified detail={error}")
+        return 0
     if args.tracker_native:
-        try:
-            shared.wait_for_graph(native_audio_running, "SteamOS audio after the tracker startup fallback", timeout=8)
-        except (shared.OperationError, ValueError) as error:
-            shared.log(f"frame-mic-diag level=warning event=tracker.native_recovery_failed detail={error}")
-            return 1
-        shared.log("frame-mic-diag level=notice event=tracker.native_recovered")
+        check_native_recovery()
         return 0
     if args.stage_native_config:
         stage_native_config(*args.stage_native_config)

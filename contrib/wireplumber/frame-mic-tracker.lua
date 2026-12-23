@@ -10,14 +10,12 @@
 --     wpctl settings --save frame-mic.noise-suppression true  # ノイズ除去を入れる
 --     wpctl settings --save frame-mic.auto-gain false         # エコー除去の自動音量調整を切る
 --   設定を変えると、使用中のマイクにもその場で反映する（PipeWire の再起動は要らない）
--- - 既定のマイクが Frame の内蔵マイクでないときは、何も入れない（Valve はそのマイクにエコー除去の予備を入れる）
+-- - Frame の内蔵マイクの処理経路に接続している録音ストリームがある間だけ段を入れる。
 -- - エコー除去は、出力によらず本体（echo_cancel_*）だけを使い、予備（echo_cancel_fallback_*、SteamOS 20261015 から）は
 --   使わない。Valve は Frame のスピーカー以外の出力で予備を使い、その消す音の側を今の出力の手前に入れるが、
 --   USB-C のドングルではそこから出力へのつながりが動き出せず、音が全部出なくなった（0.3.4）。予備のマイクの側だけを
 --   使うと、消す音の側が動かないのでマイクが無音になる。本体の消す音の側は Frame のスピーカーの手前に入る
 --   （20261015 より前と同じ）。本体と予備を両方入れると、自動音量調整が 2 回かかってマイクの声が大きくなりすぎる
--- エコー除去の予備が無い SteamOS（20261015 より前）では、0.3.3 までと同じく、名前の頭で見分けて全部の段を入れる
--- （そのころの Valve の tracker も、マイクを使うアプリがいれば全部入れていた）
 -- - 「一定の雑音を消す」（Frame Mic Tuner のノイズ除去。frame-mic-denoise.conf を別プロセスで動かす）も、
 --   frame-mic.noise-mode で切り替える。並びはいつもアプリ寄りの最後（エコー除去・Valve のノイズ除去の後ろ）。
 --   WirePlumber は新しく来たフィルターを、ほかのフィルターの filter.smart.after に名前が無いかぎりマイク寄りに置くので、
@@ -37,11 +35,9 @@ local NS_FILTERS = {
   [5] = { source = "frame_mic_xiphrnn_source", capture = "frame_mic_xiphrnn_capture", name = "frame-mic-tuner-xiphrnn" },
 }
 local ns_modes = {}
-local own_filters = {}
 local watched_nodes = {}
 for mode, filter in pairs (NS_FILTERS) do
   ns_modes[filter.source] = mode
-  own_filters[filter.name] = true
   watched_nodes[filter.capture] = true
   watched_nodes[filter.source] = true
 end
@@ -68,6 +64,7 @@ local GAIN_KEY = "frame-mic.auto-gain"
 
 local state = {
   stream_count = 0,
+  frame_capture = false,
   source = "",  -- 既定のマイク（default.audio.source の名前）
 }
 local tracker_ready = false
@@ -92,7 +89,7 @@ local selected_ec, selected_ns
 local requested_noise, policy_noise, requested_echo
 local echo_enabled
 local missing_ec_node, missing_noise_node
-local diagnosed_plan, diagnosed_noise, diagnosed_echo
+local diagnosed_route
 local bypass_checks = 0
 
 -- フィルターのノード（Valve の設定で steamos.mic_filter = true が付いているもの）
@@ -114,87 +111,83 @@ local metadata_om = ObjectManager {
   }
 }
 
--- 既定のマイクが Frame の内蔵マイク（Valve のループバックのラッパー）か
-local function builtin_source ()
-  return state.source == BUILTIN_SOURCE_LOOPBACK
-end
-
 -- エコー除去の予備があるか（SteamOS 20261015 から）
 local function has_fallback ()
   return filters_om:lookup { Constraint { "node.name", "=", "echo_cancel_fallback_source" } } ~= nil
 end
 
--- エコー除去に、自動音量調整なしの方（frame_mic_ec_*）を使うか: 自動音量調整がオフで、そのノードがあるとき
--- （frame-mic-tuner-denoise.service が止まっていれば、Valve の本体のまま）。設定が無いとき（nil）はオンとして扱う
-local function valve_ec_use ()
-  return builtin_source () and not selected_ec
-end
-
-local function own_ec_use ()
-  return builtin_source () and selected_ec
-end
-
--- 予備があるときの段ごとの決まり。use = 今の既定のマイクでこの段を入れるか、key = 切れる設定。
--- ここに無いフィルター（エコー除去の予備）は入れない
-local RULES = {
-  eq_source = { use = builtin_source },
-  echo_cancel_source = { use = valve_ec_use, key = ECHO_KEY },
-  echo_cancel_sink = { use = valve_ec_use, key = ECHO_KEY },
-  [OWN_EC_SOURCE] = { use = own_ec_use, key = ECHO_KEY },
-  [OWN_EC_SINK] = { use = own_ec_use, key = ECHO_KEY },
+local VALVE_CAPTURE_STAGES = {
+  eq_source = "eq_capture",
+  echo_cancel_source = "echo_cancel_capture",
+  echo_cancel_fallback_source = "echo_cancel_fallback_capture",
+  ns_source = "ns_capture",
+  dsp_source = "dsp_capture",
 }
 
--- 予備が無いときの決まり（0.3.3 まで）: ノード名の頭から、どの設定でオン・オフするかを決める
--- 戻り値: 設定のキー（nil なら常にマイクの使用状況だけで決める。EQ など）と、ほかに要る条件（nil なら無し）
-local function legacy_rule_for (name)
-  if name == OWN_EC_SOURCE or name == OWN_EC_SINK then
-    return ECHO_KEY, function () return selected_ec end
-  end
-  if name:find ("^echo_cancel") then
-    return ECHO_KEY, function () return not selected_ec end
-  end
-  return nil, nil
+local function managed_filter (name)
+  return VALVE_CAPTURE_STAGES[name] or ns_modes[name] or name == OWN_EC_SOURCE or name == OWN_EC_SINK
+      or name == "echo_cancel_sink" or name == "echo_cancel_fallback_sink" or name == "dsp_sink"
 end
 
--- Valve のマイク側のフィルター（Audio/Source）の filter.smart.after に、こちらのフィルターの名前を足す:
--- 「一定の雑音を消す」はすべてに（アプリ寄りの最後に置く）、自動音量調整なしのエコー除去は EQ に（Valve の
--- エコー除去と同じく EQ のアプリ寄りに置く）。足した値がもう書いてあれば何もしない（書くたびに WirePlumber が
--- つなぎ直すので）
-local function put_own_filters (metadata, node)
-  local name = node.properties ["node.name"] or ""
-  if ns_modes[name] or node.properties ["media.class"] ~= "Audio/Source" then
-    return
+local function node_enabled (name, mode, fallback)
+  if not state.frame_capture or bypass_filters then return false end
+  if ns_modes[name] then return mode == ns_modes[name] end
+  if name == "eq_source" then return true end
+  if name == "ns_source" then return mode == 2 end
+  if name == "dsp_source" or name == "dsp_sink" then return not fallback and mode == 2 end
+  if not Settings.get_boolean (ECHO_KEY) then return false end
+  if name == OWN_EC_SOURCE or name == OWN_EC_SINK then return selected_ec end
+  return not selected_ec and (name == "echo_cancel_source" or name == "echo_cancel_sink")
+end
+
+-- Preserve the effective runtime order, and restore it only if our write is
+-- still the current value on the same node and metadata object.
+local order_overrides = {}
+local ORDER_KEY = "filter.smart.after"
+local function put_own_filters (metadata, node, noise_name, own_echo)
+  local props = node.properties
+  local name = props["node.name"]
+  if not VALVE_CAPTURE_STAGES[name] or props["media.class"] ~= "Audio/Source" then return end
+  local id = props["object.id"]
+  local generation = props["object.serial"] or id
+  local current = metadata:find (id, ORDER_KEY)
+  local override = order_overrides[id]
+  if override and (current ~= override.value or generation ~= override.generation
+      or metadata ~= override.metadata) then
+    override = nil
+    order_overrides[id] = nil
   end
-  local add = {}
-  for mode = 3, 5 do
-    table.insert (add, NS_FILTERS[mode].name)
-  end
-  if name == "eq_source" then
-    table.insert (add, OWN_EC_FILTER)
-  end
-  local node_id = node.properties ["object.id"]
-  local names = {}
-  local original = node.properties ["filter.smart.after"]
-  if type (original) == "string" then
-    local parsed = Json.Raw (original):parse ()
-    if type (parsed) == "table" then
-      for _, v in ipairs (parsed) do
-        if type (v) == "string" and not own_filters[v] and v ~= OWN_EC_FILTER then
-          table.insert (names, v)
-        end
-      end
+  local previous = current
+  if override then previous = override.previous end
+  local additions = {}
+  if noise_name then additions[#additions + 1] = noise_name end
+  if own_echo and name == "eq_source" then additions[#additions + 1] = OWN_EC_FILTER end
+  local value = previous
+  if #additions > 0 then
+    local base = previous or props[ORDER_KEY]
+    local values = {}
+    if base ~= nil then
+      local json = Json.Raw (base)
+      if not json or not json:is_array () then return end
+      values = json:parse ()
+      if type (values) ~= "table" then return end
     end
+    local present = {}
+    for _, entry in ipairs (values) do
+      if type (entry) ~= "string" then return end
+      present[entry] = true
+    end
+    local original_count = #values
+    for _, addition in ipairs (additions) do
+      if not present[addition] then values[#values + 1] = addition end
+    end
+    if #values ~= original_count then value = Json.Array (values):to_string () end
   end
-  for _, v in ipairs (add) do
-    table.insert (names, v)
-  end
-  local quoted = {}
-  for _, v in ipairs (names) do
-    table.insert (quoted, '"' .. v .. '"')
-  end
-  local value = "[ " .. table.concat (quoted, ", ") .. " ]"
-  if metadata:find (node_id, "filter.smart.after") ~= value then
-    metadata:set (node_id, "filter.smart.after", "Spa:String:JSON", value)
+  if current ~= value then metadata:set (id, ORDER_KEY, "Spa:String:JSON", value) end
+  if value ~= previous then
+    order_overrides[id] = { generation = generation, metadata = metadata, previous = previous, value = value }
+  else
+    order_overrides[id] = nil
   end
 end
 
@@ -211,35 +204,8 @@ end
 -- 既定のマイクを読み直す
 local function read_defaults ()
   local defaults = metadata_om:lookup { Constraint { "metadata.name", "=", "default" } }
-  if defaults == nil then
-    return
-  end
-  local source = default_name (defaults, "default.audio.source")
-  -- 内蔵マイクのループバックがまだできていない間は、前の値のまま（Valve と同じ）
-  if source == BUILTIN_SOURCE then
-    return
-  end
-  state.source = source
-end
-
--- 1 つのフィルターを今の状態に合わせる
-local function node_enabled (name, mode, fallback)
-  if state.stream_count == 0 or bypass_filters then return false end
-  if ns_modes[name] then
-    return builtin_source () and mode == ns_modes[name]
-  end
-  if name == "ns_source" then
-    return mode == 2 and (not fallback or builtin_source ())
-  end
-  if not fallback and (name:find ("^ns_") or name:find ("^dsp_")) then
-    return mode == 2
-  end
-  if fallback then
-    local rule = RULES[name]
-    return rule ~= nil and rule.use () and (rule.key == nil or Settings.get_boolean (rule.key))
-  end
-  local key, extra = legacy_rule_for (name)
-  return (key == nil or Settings.get_boolean (key)) and (extra == nil or extra ())
+  state.source = defaults and default_name (defaults, "default.audio.source") or ""
+  return defaults
 end
 
 local function set_disabled (metadata, id, value)
@@ -250,15 +216,9 @@ end
 
 local function capture_for_source (name)
   if name == BUILTIN_SOURCE_LOOPBACK then return BUILTIN_CAPTURE_LOOPBACK end
-  local stage = name:match ("^(.*)_source$")
-  if stage and (ns_modes[name] or stage == "eq" or stage:find ("^echo_cancel")
-      or stage:find ("^frame_mic_ec") or stage:find ("^ns") or stage:find ("^dsp")) then
-    return stage .. "_capture"
-  end
-end
-
-local function frame_route_source (name)
-  return name and (name == BUILTIN_SOURCE or capture_for_source (name))
+  if name == OWN_EC_SOURCE then return "frame_mic_ec_capture" end
+  local mode = ns_modes[name]
+  return mode and NS_FILTERS[mode].capture or VALVE_CAPTURE_STAGES[name]
 end
 
 local function node_generation (names)
@@ -272,19 +232,23 @@ local function node_generation (names)
   return table.concat (ids, ":")
 end
 
-local function recording_routes ()
-  local nodes, by_name, by_serial, inputs = {}, {}, {}, {}
+local function recording_routes (defaults)
+  local nodes, by_name, by_serial, by_path, inputs = {}, {}, {}, {}, {}
   for node in audio_nodes:iterate () do
     local props = node.properties
     local id, name = props ["object.id"], props ["node.name"]
     if id and name then
       local entry = { name = name, group = props ["node.link-group"], id = id,
-        serial = props ["object.serial"] or id, autoconnect = props ["node.autoconnect"] ~= "false",
+        serial = props ["object.serial"] or id,
         recorder = props ["media.class"] == "Stream/Input/Audio" and props ["node.virtual"] ~= "true",
-        target = props ["target.object"], node = node }
+        target = props ["target.object"], target_id = props ["node.target"],
+        frame_source = name == BUILTIN_SOURCE_LOOPBACK or
+            (props ["steamos.mic_filter"] == "true" and capture_for_source (name)),
+        dont_move = props ["node.dont-move"] == "true", node = node }
       nodes[id] = entry
       by_name[name] = entry
       by_serial[entry.serial] = entry
+      if props["object.path"] then by_path[props["object.path"]] = entry end
     end
   end
   local ec_playback_linked = false
@@ -306,26 +270,43 @@ local function recording_routes ()
   for id, node in pairs (nodes) do
     if node.recorder then
       local incoming = inputs[id]
-      local tracks_frame, active = false, false
+      local frame_inputs, active, other_source = {}, false, false
       for _, link in ipairs (incoming or {}) do
-        active = active or link.active
-        if link.source and frame_route_source (link.source.name) then
-          tracks_frame = true
+        if link.source then
+          if link.source.frame_source then
+            frame_inputs[#frame_inputs + 1] = link
+            active = active or link.active
+          else
+            other_source = true
+          end
         end
       end
-      local target = by_name[node.target] or by_serial[node.target]
-      local reconnecting = not incoming and frame_recorders[node.serial]
-      local recording = active or node.node:get_state () == "running" or reconnecting
-      if recording and (tracks_frame or (not incoming and (reconnecting or
-          frame_route_source (target and target.name or node.target) or (node.autoconnect and not node.target)))) then
+      local running = node.node:get_state () == "running"
+      if #frame_inputs > 0 and (active or running or frame_recorders[node.serial]) then
         current[node.serial] = true
-        monitored[#monitored + 1] = incoming or {}
+        if active or running then monitored[#monitored + 1] = frame_inputs end
+      elseif not other_source and frame_recorders[node.serial] then
+        -- Keep a previously observed Frame recorder through a relink only
+        -- while its effective target still permits the Frame path.
+        local target = defaults and not node.dont_move and defaults:find (id, "target.object")
+        local target_id = defaults and not node.dont_move and defaults:find (id, "target.node")
+        if not target and not target_id then
+          target, target_id = node.target, node.target_id
+        end
+        local destination = by_name[target] or by_path[target] or by_serial[target]
+            or (not target and nodes[target_id])
+        local name = destination and destination.name or target
+        if capture_for_source (name) or (not target and not target_id and state.source == BUILTIN_SOURCE_LOOPBACK) then
+          current[node.serial] = true
+          if running then monitored[#monitored + 1] = {} end
+        end
       end
     end
   end
   frame_recorders = current
 
-  local function connected_recordings (filter_source)
+  local function connected_recordings (filter_source, require_all)
+    require_all = not not require_all
     local through_filter
     local function connected (incoming, filtered, depth)
       local active = false
@@ -341,25 +322,34 @@ local function recording_routes ()
       if source.name == BUILTIN_SOURCE then return filtered end
       if depth == 0 then return false end
       local capture = by_name[capture_for_source (source.name)]
-      return capture and capture.group == source.group
-          and connected (inputs[capture.id], filtered or source.name == filter_source, depth - 1)
+      return capture and capture.group and capture.group == source.group
+          and connected (inputs[capture.id], filtered or source.name == filter_source
+              or (type (filter_source) == "table" and filter_source[source.name]), depth - 1)
     end
+    -- The filter chain is shared. A problem confined to one recorder should
+    -- not replace a route that another recorder is successfully using.
     for _, incoming in ipairs (monitored) do
-      if not connected (incoming, filter_source == nil, 8) then return false end
+      local valid = connected (incoming, filter_source == nil, 8)
+      if valid ~= require_all then return valid end
     end
-    return true
+    return require_all or #monitored == 0
   end
-  return connected_recordings, ec_playback_linked or #monitored == 0, #monitored
+  return connected_recordings, ec_playback_linked or #monitored == 0, #monitored, next (current) ~= nil
 end
 
 -- すべてのフィルターを今の状態に合わせる
 local apply_all
 local function watch_recording_route ()
-  if not builtin_source () or state.stream_count == 0 then
+  if state.stream_count == 0 then
     route_timer = false
     return false
   end
-  local routes, ec_playback_linked, monitored = recording_routes ()
+  local routes, ec_playback_linked, monitored, recording = recording_routes (read_defaults ())
+  if recording ~= state.frame_capture then
+    apply_all (recording)
+    return true
+  end
+  if not recording then return true end
   if bypass_retry_recorders then
     for serial in pairs (frame_recorders) do
       if not bypass_retry_recorders[serial] then
@@ -375,21 +365,36 @@ local function watch_recording_route ()
   if route_ready then
     route_failures = 0
     bypass_checks = 0
-    -- The route check also succeeds with no matching recorders. Only publish
-    -- positive link evidence after inspecting at least one recording path.
-    if monitored > 0 and (diagnosed_plan ~= route_plan or diagnosed_noise ~= requested_noise or
-        diagnosed_echo ~= requested_echo) then
+    -- Only publish observations after inspecting at least one recording path.
+    if monitored > 0 then
+      -- Observe the stock stages without making them conditions for recovery.
+      local valve_noise = { ns_source = true, dsp_source = true }
+      local valve_echo = { echo_cancel_source = true, dsp_source = true }
+      local noise_stage = selected_ns or (policy_noise == 2 and valve_noise)
+      local echo_stage = selected_ec and OWN_EC_SOURCE or (echo_enabled and valve_echo)
+      local function stage_status (stage)
+        if not stage then return "off" end
+        if routes (stage, true) then return "linked" end
+        return routes (stage) and "partial" or "unverified"
+      end
+      local capture_path = routes (nil, true) and "linked" or "partial"
+      local noise_in_path, echo_in_path = stage_status (noise_stage), stage_status (echo_stage)
       local ec_reason = requested_echo and (not ec_pair and "nodes_unavailable" or ec_fallback and "link_failed")
       local ns_reason = requested_noise ~= policy_noise and (not noise_pair and "nodes_unavailable" or "link_failed")
-      local degraded = ec_reason or ns_reason or bypass_filters
-      local log = degraded and Log.warning or Log.notice
-      log (("frame-mic-diag level=%s event=route.verified recorders=%d noise_requested=%d noise_policy=%d" ..
-          " custom_noise=%s custom_ec=%s noise_fallback=%s ec_fallback=%s bypass=%s"
-          .. " noise_node_issue=%s ec_node_issue=%s"):format (
-          degraded and "warning" or "notice", monitored, requested_noise, policy_noise, selected_ns or "none",
-          tostring (not not selected_ec), ns_reason or "none", ec_reason or "none", tostring (bypass_filters),
-          missing_noise_node or "none", missing_ec_node or "none"))
-      diagnosed_plan, diagnosed_noise, diagnosed_echo = route_plan, requested_noise, requested_echo
+      local diagnosis = table.concat ({ route_plan, requested_noise, tostring (requested_echo),
+        monitored, capture_path, noise_in_path, echo_in_path, ec_reason or "none", ns_reason or "none" }, "/")
+      if diagnosis ~= diagnosed_route then
+        local degraded = ec_reason or ns_reason or bypass_filters or capture_path == "partial"
+            or (noise_stage and noise_in_path ~= "linked") or (echo_stage and echo_in_path ~= "linked")
+        local log = degraded and Log.warning or Log.notice
+        log (("frame-mic-diag level=%s event=route.observed recorders=%d noise_requested=%d noise_policy=%d" ..
+            " custom_noise=%s custom_ec=%s noise_fallback=%s ec_fallback=%s bypass=%s"
+            .. " capture_path=%s noise_in_path=%s echo_in_path=%s noise_node_issue=%s ec_node_issue=%s"):format (
+            degraded and "warning" or "notice", monitored, requested_noise, policy_noise, selected_ns or "none",
+            tostring (not not selected_ec), ns_reason or "none", ec_reason or "none", tostring (bypass_filters),
+            capture_path, noise_in_path, echo_in_path, missing_noise_node or "none", missing_ec_node or "none"))
+        diagnosed_route = diagnosis
+      end
     end
     -- Wait for a usable raw path, then retry once for these recorders and settings.
     -- Keep a working bypass if re-enabling the filters breaks the path again.
@@ -426,7 +431,7 @@ local function watch_recording_route ()
       if bypass_checks == ROUTE_CONFIRM_CHECKS then
         Log.warning (("frame-mic-diag level=warning event=route.unverified reason=bypass_did_not_reconnect recorders=%d")
             :format (monitored))
-        diagnosed_plan = nil
+        diagnosed_route = nil
       end
     end
   else
@@ -451,19 +456,24 @@ local function watch_recording_route ()
   return true
 end
 
-apply_all = function ()
+apply_all = function (recording)
   local metadata = metadata_om:lookup { Constraint { "metadata.name", "=", "filters" } }
   if metadata == nil then
     return
   end
-  read_defaults ()
-  local recording = builtin_source () and state.stream_count > 0
+  if recording == nil and state.stream_count > 0 then
+    local defaults = read_defaults ()
+    local _, _, _, in_use = recording_routes (defaults)
+    recording = in_use
+  end
+  recording = not not recording
+  state.frame_capture = recording
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
   local mode = trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base and trial_mode or noise_mode ()
   local filter = NS_FILTERS[mode]
   local echo = Settings.get_boolean (ECHO_KEY)
-  local ec = state.stream_count > 0 and echo and Settings.get_boolean (GAIN_KEY) == false
+  local ec = recording and echo and Settings.get_boolean (GAIN_KEY) == false
   if not recording or mode ~= requested_noise or echo ~= echo_enabled or ec ~= requested_echo then
     bypass_retry_recorders, bypass_ready_checks = nil, 0
   end
@@ -480,7 +490,7 @@ apply_all = function ()
   end
   if not recording then
     bypass_filters, route_ready, frame_recorders = false, false, {}
-    diagnosed_plan, bypass_checks = nil, 0
+    diagnosed_route, bypass_checks = nil, 0
   end
   if recording and filter and (not noise_pair or noise_fallback) then mode = 2 end
   policy_noise = mode
@@ -492,26 +502,35 @@ apply_all = function ()
   if plan ~= route_plan or not recording then
     route_plan, route_failures, route_ready = plan, 0, false
   end
-  if recording and not route_timer then
+  if state.stream_count > 0 and not route_timer then
     route_timer = true
     Core.timeout_add (250, watch_recording_route)
   end
   local fallback = has_fallback ()
   local enable = {}
-  -- Disable the previous route before enabling the new one.
+  -- Disable the previous route before changing its order or enabling the new one.
   for node in filters_om:iterate () do
     local name = node.properties ["node.name"] or ""
-    local id = node.properties ["object.id"]
-    put_own_filters (metadata, node)
-    local enabled = node_enabled (name, mode, fallback)
-    if enabled then
-      table.insert (enable, id)
-    else
-      set_disabled (metadata, id, "true")
+    if managed_filter (name) then
+      local id = node.properties ["object.id"]
+      local enabled = node_enabled (name, mode, fallback)
+      if enabled then
+        table.insert (enable, id)
+      else
+        set_disabled (metadata, id, "true")
+      end
+      if expected then
+        expected[id] = enabled and "false" or "true"
+        has_capture_filter = has_capture_filter or name == "echo_cancel_source" or name == "dsp_source"
+      end
     end
-    if expected then
-      expected[id] = enabled and "false" or "true"
-      has_capture_filter = has_capture_filter or name == "echo_cancel_source" or name == "dsp_source"
+  end
+  local noise_name = recording and selected_ns and NS_FILTERS[mode].name
+  for node in filters_om:iterate () do
+    local name = node.properties ["node.name"] or ""
+    if VALVE_CAPTURE_STAGES[name] then
+      local enabled = node_enabled (name, mode, fallback)
+      put_own_filters (metadata, node, enabled and noise_name, enabled and selected_ec)
     end
   end
   for _, id in ipairs (enable) do
@@ -520,7 +539,7 @@ apply_all = function ()
   if has_capture_filter and managers_ready and (not recording or route_ready) then
     -- PipeWire と同期してから、書いた値をノードごとに読み返す。
     Core.sync (function (error)
-      if error or tracker_ready or (builtin_source () and state.stream_count > 0 and not route_ready) then return end
+      if error or tracker_ready or (state.frame_capture and not route_ready) then return end
       for node_id, disabled in pairs (expected) do
         if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
       end
@@ -544,12 +563,13 @@ audio_nodes:connect ("object-removed", function (_, node)
   if watched_nodes[node.properties ["node.name"]] then apply_all () end
 end)
 
-filters_om:connect ("object-added", function ()
-  apply_all ()
+filters_om:connect ("object-added", function (_, node)
+  if managed_filter (node.properties ["node.name"]) then apply_all () end
 end)
 -- 自動音量調整なしのエコー除去のプロセスが止まったら、Valve の本体に戻す
-filters_om:connect ("object-removed", function ()
-  apply_all ()
+filters_om:connect ("object-removed", function (_, node)
+  order_overrides[node.properties ["object.id"]] = nil
+  if managed_filter (node.properties ["node.name"]) then apply_all () end
 end)
 metadata_om:connect ("object-added", function ()
   apply_all ()
@@ -580,7 +600,7 @@ SimpleEventHook {
     EventInterest {
       Constraint { "event.type", "=", "metadata-changed" },
       Constraint { "metadata.name", "=", "default" },
-      Constraint { "event.subject.key", "=", "default.audio.source" },
+      Constraint { "event.subject.key", "c", "default.audio.source", "target.object", "target.node" },
     }
   },
   execute = function (event)
