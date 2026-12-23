@@ -14,6 +14,7 @@ import tempfile
 
 
 TEMP = Path(__file__).resolve().parents[1] / "temp"
+SAVED_IP = TEMP / "steam-frame-ip"
 COLLECTOR = Path(__file__).with_name("collect_frame_logs.py")
 EVENTS = "diagnostics/events.txt"
 DIAGNOSTIC_EVENT = re.compile(r"frame-mic-diag level=(notice|warning) event=([a-z][a-z0-9_.]*)\b")
@@ -86,6 +87,24 @@ def headset_ip(explicit, saved):
     return str(ipaddress.ip_address(explicit))
 
 
+def save_headset_ip(address, saved):
+    saved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=saved.parent) as work:
+        cache = Path(work) / saved.name
+        cache.write_text(address + "\n", encoding="ascii")
+        cache.replace(saved)
+
+
+def headset_ssh(address):
+    return [
+        "ssh", "-T", "-o", "BatchMode=no", "-o", "ControlPath=none",
+        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=3", "-o", "PubkeyAuthentication=no",
+        "-o", "PreferredAuthentications=keyboard-interactive,password", f"steamos@{address}",
+        "LC_ALL=C TMPDIR=/tmp python3 -B -",
+    ]
+
+
 def unpack(stream, destination):
     with tarfile.open(fileobj=stream, mode="r:gz") as archive:
         for item in archive:
@@ -99,13 +118,6 @@ def unpack(stream, destination):
 
 
 def fetch(address, parent):
-    ssh = [
-        "ssh", "-T", "-o", "BatchMode=no", "-o", "ControlPath=none",
-        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
-        "-o", "ServerAliveCountMax=3", "-o", "PubkeyAuthentication=no",
-        "-o", "PreferredAuthentications=keyboard-interactive,password", f"steamos@{address}",
-        "LC_ALL=C TMPDIR=/tmp python3 -B -",
-    ]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     destination = parent / stamp
     with tempfile.TemporaryDirectory(prefix=".collect-", dir=parent) as work:
@@ -113,7 +125,7 @@ def fetch(address, parent):
         # OpenSSH reads the password from the terminal. Standard input carries
         # the script and standard output carries the diagnostic archive.
         with tempfile.TemporaryFile(dir=work) as stream:
-            subprocess.run(ssh, input=COLLECTOR.read_bytes(), stdout=stream, check=True)
+            subprocess.run(headset_ssh(address), input=COLLECTOR.read_bytes(), stdout=stream, check=True)
             stream.seek(0)
             unpack(stream, staging)
         manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
@@ -127,16 +139,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ip", nargs="?", help="Set or replace the saved Steam Frame IP address")
     args = parser.parse_args()
-    saved = TEMP / "steam-frame-ip"
     try:
-        address = headset_ip(args.ip, saved)
+        address = headset_ip(args.ip, SAVED_IP)
         parent = TEMP / "logs"
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination, manifest, summary = fetch(address, parent)
-        with tempfile.TemporaryDirectory(dir=TEMP) as work:
-            cache = Path(work) / saved.name
-            cache.write_text(address + "\n", encoding="ascii")
-            cache.replace(saved)
+        save_headset_ip(address, SAVED_IP)
         print(f"Saved to {destination}")
         print(f"Diagnostic events observed: {summary['events_observed']} ({summary['warnings_observed']} warnings). "
               "See diagnostics/summary.json and diagnostics/events.txt.")

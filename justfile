@@ -12,3 +12,7 @@ up-version part="patch":
 # Fetch Steam Frame diagnostics and exported WAVs into temp/logs.
 logs ip="":
     python3 -B scripts/logs.py {{quote(ip)}}
+
+# Check the Steam Frame for uninstall remnants and verify its audio stack.
+check-clean ip="" baseline="":
+    python3 -B scripts/check_clean.py --baseline {{quote(baseline)}} -- {{quote(ip)}}

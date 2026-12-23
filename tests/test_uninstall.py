@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import apply_release as installer
 import install_shared as shared
@@ -167,6 +167,7 @@ class UninstallTests(unittest.TestCase):
                   "info": {"props": {shared.TRACKER_READY: True, "application.process.id": 123}}}
         graph = [mic, speaker, *filtered, defaults, filters, settings, client]
 
+        self.assertFalse(removal.tracker_start_ready([obj for obj in graph if obj is not filters], "123"))
         self.assertFalse(removal.tracker_start_ready(graph, "123"))
         observed = {"subject": 12, "key": "filter.smart.disabled", "value": True}
         filters["metadata"] = [{**observed, "subject": 999}]
@@ -305,6 +306,71 @@ class UninstallTests(unittest.TestCase):
             with patch.object(shared, "wait_for_graph", side_effect=shared.OperationError("Incompatible")):
                 self.assertEqual(installer.stage_tracker(source, self.paths), shared.NATIVE_POLICY)
             self.assertEqual(self.dropin.read_text(), "custom.frame-mic-tracker\n")
+
+    def test_install_checks_the_registry_when_idle_filter_metadata_is_omitted(self):
+        graph = self.native_audio_graph()
+        graph[3]["info"]["props"]["node.name"] = shared.FRAME_MIC
+        graph.extend({"info": {"props": {"node.name": name, "steamos.mic_filter": True, "filter.smart": True}}}
+                     for name in ("eq_source", "echo_cancel_source", "echo_cancel_sink", "ns_source",
+                                  "echo_cancel_fallback_source", "echo_cancel_fallback_sink"))
+        filters = {"props": {"metadata.name": "filters"}, "metadata": []}
+        unrelated = 'Found "steamos-filters" metadata 78\n'
+        with patch.object(shared, "run", return_value=SimpleNamespace(stdout=unrelated)) as run:
+            self.assertFalse(installer.tracker_install_compatible(graph[:-1]))
+            self.assertTrue(installer.tracker_install_compatible([*graph, filters]))
+            run.assert_not_called()
+            for invalid in (unrelated, unrelated + 'Found "filters" metadata invalid\n', ""):
+                run.return_value.stdout = invalid
+                with self.assertRaisesRegex(shared.OperationError, 'did not list the "filters" metadata object'):
+                    installer.tracker_install_compatible(graph)
+            run.return_value.stdout = unrelated + 'Found "filters" metadata 50\n'
+            self.assertTrue(installer.tracker_install_compatible(graph))
+            run.assert_called_with("pw-metadata", "--list", timeout=2)
+
+    def test_install_recovers_from_idle_registry_failure(self):
+        for path in (self.binary, self.installed, self.denoise, self.dropin):
+            path.unlink()
+        entry = self.fake_release(self.home / "new", "new version")
+        native_tracker = self.write(self.home / "valve.lua", "Valve tracker\n")
+        self.install_graph = self.native_audio_graph()
+        self.install_graph[3]["info"]["props"]["node.name"] = shared.FRAME_MIC
+        self.install_graph.append({"info": {"props": {"node.name": "dsp_source",
+                                                     "steamos.mic_filter": True, "filter.smart": True}}})
+        guard_id = f"frame-mic-guard-v3-{os.fsencode(self.dropin).hex()}"
+
+        def systemctl(*args, **kwargs):
+            if args == ("show", "--property=ExecStartPre,ExecStartPost,ExecStopPost", shared.WIREPLUMBER):
+                return SimpleNamespace(stdout="\n".join(f"{phase}=argv[] {guard_id} arg"
+                                          for phase in ("ExecStartPre", "ExecStartPost", "ExecStopPost")))
+            return self.fake_systemctl(*args, **kwargs)
+
+        def run(*args, **kwargs):
+            if args == ("pw-metadata", "--list"):
+                return registry()
+            return SimpleNamespace(stdout="", stderr="", returncode=1)
+
+        clock = iter(range(40))
+        with patch.object(installer, "VALVE_TRACKER", native_tracker), \
+                patch.object(shared, "wait_for_graph", self.wait_for_graph), \
+                patch.object(shared, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None)), \
+                patch.object(shared, "systemctl", systemctl), patch.object(shared, "log") as log, \
+                patch.object(shared, "run", run):
+            registry = Mock(side_effect=shared.OperationError("pw-metadata timed out"))
+            self.assertEqual(self.install_package(entry), 0)
+            self.assertEqual(self.dropin.read_text(), shared.NATIVE_POLICY)
+            messages = [call.args[0] for call in log.call_args_list]
+            self.assertTrue(any("pw-metadata timed out" in message for message in messages))
+            self.assertTrue(any("Custom noise removal is unavailable" in message for message in messages))
+            self.assertFalse(any("Noise removal will start" in message for message in messages))
+
+            registry = Mock(side_effect=[shared.OperationError("pw-metadata timed out"),
+                                         SimpleNamespace(stdout='Found "filters" metadata 50\n')])
+            self.assertEqual(self.install_package(entry), 0)
+            self.assertEqual(registry.call_count, 2)
+
+        self.assertIn(shared.TRACKER_FEATURE, self.dropin.read_text())
+        self.assertFalse(self.filter_active)
+        self.assertNotIn(("restart", shared.WIREPLUMBER), self.system_calls)
 
     def test_failed_audio_reload_preserves_recovery_and_retries(self):
         self.pulse_active = True

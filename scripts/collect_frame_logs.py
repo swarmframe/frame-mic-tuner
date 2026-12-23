@@ -127,6 +127,9 @@ def collect_graph(bundle):
         "source-volume.txt": ("wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"),
         "sink-volume.txt": ("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"),
         "pw-link.txt": ("pw-link", "-lIv"),
+        # pw-dump can omit idle metadata even when PipeWire has registered it.
+        "metadata-objects.txt": ("pw-metadata", "--list"),
+        "metadata-filters.txt": ("pw-metadata", "-n", "filters"),
         "metadata-settings.txt": ("pw-metadata", "-n", "settings"),
         "pw-top.txt": ("pw-top", "-b", "-n", "3"),
         "alsa-capture.txt": ("arecord", "-l"),
