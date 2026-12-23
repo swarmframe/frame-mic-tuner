@@ -168,6 +168,7 @@ void SpectralDenoiserV2::reset() noexcept {
     input_.fill(0);
     accum_.fill(0);
     ready_.fill(0);
+    popCenter_ = 0;
     silent_ = 0;
     position_ = 0;
     pitchSignal_.fill(0.0f);
@@ -842,6 +843,55 @@ void SpectralDenoiserV2::applyTransientGains() noexcept {
     }
 }
 
+int SpectralDenoiserV2::isolatedPop(float energy, float edgeEnergy) const noexcept {
+    // Each peak belongs to the middle hop of exactly one analysis window.
+    // This leaves context on both sides even when it straddles an output hop.
+    int center = 0;
+    for (int i = 1; i < frame_; ++i) {
+        if (std::abs(input_[i]) > std::abs(input_[center])) center = i;
+    }
+    if (center < hop_ / 2 || center >= hop_ + hop_ / 2) return 0;
+    if (std::abs(input_[center]) < 0.06f) return 0;  // Keep quiet mouth sounds.
+
+    // A sharp impact followed by a short, smoother ring. Require both:
+    // unvoiced attacks continue, while short broadband clicks lack the ring.
+    const int unit = std::max(1, transientSamples_ / 4);  // ~0.5 ms
+    float core = 0;
+    float sharpest = 0;
+    for (int i = center - unit; i < center + unit; ++i) {
+        core += input_[i] * input_[i];
+        const float edge = input_[i] - input_[i - 1];
+        sharpest = std::max(sharpest, edge * edge);
+    }
+    if (core < 0.5f * energy || sharpest < 0.08f * edgeEnergy) return 0;
+
+    float ring = 0;
+    float ringEdges = 0;
+    for (int i = center + unit; i < center + 4 * unit; ++i) {
+        ring += input_[i] * input_[i];
+        const float edge = input_[i] - input_[i - 1];
+        ringEdges += edge * edge;
+    }
+    if (core + ring < 0.90f * energy || ring < 0.08f * energy ||
+        ringEdges * energy > 0.5f * edgeEnergy * ring) return 0;
+    return center;
+}
+
+void SpectralDenoiserV2::attenuatePop(int center) noexcept {
+    // Shape the reconstructed samples only, including any overlap from the
+    // preceding window. Fade in before the edge and out after the resonance.
+    const int unit = std::max(1, transientSamples_ / 4);
+    // Use twice the steady-noise attenuation in dB for the impulse core.
+    const float depth = 1.0f - floorGain_ * floorGain_;
+    const int fadeEnd = center + std::min(10 * unit, hop_ / 2);
+    const int end = std::min(hop_, fadeEnd);
+    for (int i = std::max(0, center - 2 * unit); i < end; ++i) {
+        const float attack = static_cast<float>(i - center + 2 * unit) / unit;
+        const float release = static_cast<float>(fadeEnd - i) / (2 * unit);
+        ready_[i] *= 1.0f - depth * std::min({1.0f, attack, release});
+    }
+}
+
 void SpectralDenoiserV2::processFrame() noexcept {
     float energy = 0;
     float firstHalfEnergy = 0;
@@ -885,8 +935,7 @@ void SpectralDenoiserV2::processFrame() noexcept {
     }
     fft(false);
 
-    // A localized pop should pass through, but must not leave a broadband
-    // rise in the estimator after the samples that caused it are gone.
+    // Keep localized transients out of the broadband noise estimate.
     const bool fullBandTransient = peak > 0.80f * energy && peak > frame_ * 1e-7f;
     // A nearby fan can hide a lip or tongue click in the full-band energy.
     // First differences expose the short burst above the low motor rumble.
@@ -942,12 +991,17 @@ void SpectralDenoiserV2::processFrame() noexcept {
     fft(true);
 
     const float scale = 1.0f / frame_;
-    for (int i = 0; i < frame_; ++i) accum_[i] += spectrum_[i].real() * scale * window_[i];
-    std::copy_n(accum_.begin(), hop_, ready_.begin());
+    for (int i = 0; i < hop_; ++i) {
+        ready_[i] = accum_[i] + spectrum_[i].real() * scale * window_[i];
+        accum_[i] = spectrum_[i + hop_].real() * scale * window_[i + hop_];
+    }
+    // Finish any envelope crossing the hop before handling the next peak.
+    if (popCenter_) attenuatePop(popCenter_ - hop_);
+    popCenter_ = fullBandTransient && upperBandTransient && floorGain_ < 1.0f
+        ? isolatedPop(energy, edgeEnergy) : 0;
+    if (popCenter_) attenuatePop(popCenter_);
     removeRumbleTone();
     removeMainsHum();
-    std::copy_n(accum_.begin() + hop_, hop_, accum_.begin());
-    std::fill_n(accum_.begin() + hop_, hop_, 0);
     std::copy_n(input_.begin() + hop_, hop_, input_.begin());
 }
 
@@ -1258,7 +1312,14 @@ void SpectralDenoiserV2::fft(bool inverse) noexcept {
         const int j = bitReverse_[i];
         if (j > i) std::swap(spectrum_[i], spectrum_[j]);
     }
-    for (int size = 2; size <= frame_; size *= 2) {
+    // The first stage has unit twiddles in both directions.
+    for (int i = 0; i < frame_; i += 2) {
+        const auto even = spectrum_[i];
+        const auto odd = spectrum_[i + 1];
+        spectrum_[i] = even + odd;
+        spectrum_[i + 1] = even - odd;
+    }
+    for (int size = 4; size <= frame_; size *= 2) {
         const int half = size / 2;
         const int stepSize = frame_ / size;
         for (int start = 0; start < frame_; start += size) {

@@ -72,6 +72,8 @@ private:
     void processFrame() noexcept;
     void reduceCoherentNoise(bool transient) noexcept;
     void applyTransientGains() noexcept;
+    int isolatedPop(float energy, float edgeEnergy) const noexcept;
+    void attenuatePop(int center) noexcept;
     void fft(bool inverse) noexcept;
     void resetNoiseEstimator() noexcept;
     void updateGains(bool completeLevelDrop) noexcept;
@@ -111,6 +113,7 @@ private:
     int unvoicedHoldHops_;
     int unvoicedMaxHops_;
     int transientSamples_;
+    int popCenter_ = 0;
     int pitchDecimation_;
     int pitchMinLag_;
     int pitchMaxLag_;
@@ -146,7 +149,7 @@ private:
     float floorGain_ = 0.1f;
     std::array<float, kMaxFrame> window_;
     std::array<float, kMaxFrame> input_;
-    std::array<float, kMaxFrame> accum_;
+    std::array<float, kMaxFrame / 2> accum_;
     std::array<float, kMaxFrame / 2> ready_;
     std::array<std::complex<float>, kMaxFrame> spectrum_;
     std::array<std::complex<float>, kMaxFrame / 2> twiddle_;

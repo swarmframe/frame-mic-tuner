@@ -446,6 +446,43 @@ void checkFftImpulseRecovery(const char* v2) {
     }
 }
 
+void checkFftIsolatedPop(const char* v2) {
+    // A sharp impact followed by a damped resonance, then a separate
+    // aspirated onset. Move the impact across both FFT and output boundaries.
+    const auto background = whiteNoise(2 * kRate, 0.0005f, 342);
+    const auto air = whiteNoise(background.size(), 0.015f, 343);
+    for (int offset : {0, 255, 256, 511}) {
+        const int start = 112 * 512 + offset;
+        auto input = background;
+        for (int i = 0; i < 192; ++i) {
+            const double t = static_cast<double>(i) / kRate;
+            input[start + i] += static_cast<float>(0.115 * std::sin(2 * kPi * 2100 * t) * std::exp(-1300 * t));
+        }
+        input[start] -= 0.16f;
+        const int onset = start + kRate / 8;
+        for (int i = 0; i < kRate / 20; ++i) input[onset + i] += air[i];
+        input[onset] += 0.16f;
+
+        const auto output = process(v2, input, 137);
+        const double time = static_cast<double>(start) / kRate;
+        const double reduction = level(input, output, time, time + 0.002);
+        require(reduction < -35 && reduction > -45,
+                "FFT-v2 missed or double-attenuated a loud isolated ringing pop");
+        require(level(input, output, time + 0.125, time + 0.128, true) > -3,
+                "FFT-v2 suppressed an aspirated onset after a pop");
+        auto quiet = input;
+        for (int i = start; i < start + 192; ++i) quiet[i] *= 0.1f;
+        const auto soft = process(v2, quiet, 137);
+        require(level(quiet, soft, time, time + 0.002, true) > -4,
+                "FFT-v2 suppressed a quiet mouth click with a ringing tail");
+        const auto inPlace = process(v2, input, 512, 20, kRate, true);
+        require(inPlace.audio == output.audio, "FFT-v2 pop reduction depends on host buffers");
+        const auto bypass = process(v2, input, 137, 0);
+        require(std::abs(bypass.audio[start + bypass.delay] - input[start]) < 1e-6f,
+                "FFT-v2 changed an isolated pop at zero strength");
+    }
+}
+
 void checkFftDriftingFanWithMouthClick(const char* v2) {
     std::array<float, 7> harmonics;
     for (std::size_t h = 0; h < harmonics.size(); ++h) {
@@ -784,6 +821,7 @@ int main(int argc, char** argv) {
         checkFftSubBassVoice(argv[2]);
         checkFftRumblingAirflow(argv[2]);
         checkFftImpulseRecovery(argv[2]);
+        checkFftIsolatedPop(argv[2]);
         checkFftDriftingFanWithMouthClick(argv[2]);
         checkFftQuietBreathBesideFan(argv[2]);
         checkFftWhisperOverWhiteNoise(argv[2]);
