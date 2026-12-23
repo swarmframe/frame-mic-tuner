@@ -353,8 +353,6 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
             shared.systemctl("stop", shared.FILTER)
             if policy == shared.NATIVE_POLICY:
                 shared.log("Custom noise removal is unavailable with the SteamOS microphone tracker.")
-            else:
-                shared.log("Noise removal will start when WirePlumber loads the custom microphone tracker.")
         launcher = destinations[desktop]
         shared.durable_mkdir(launcher.parent)
         shared.atomic_write(launcher, (release / desktop).read_text(encoding="utf-8"), mode=0o644)
@@ -462,11 +460,18 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
         shared.log(f"Could not read panel status: {error}")
         autostart_state, panel_running = "unknown", False
     shared.log(f"Installed {binary} (start with SteamVR: {autostart_state or 'unknown'}).")
+    dashboard_path = "+ (launch a program) > Dragon Mic, then the dragon icon."
     if policy != shared.NATIVE_POLICY:
-        shared.log("Restart the headset to apply the guarded microphone configuration.")
-    shared.log("Open it from the SteamVR dashboard: + (launch a program) > Dragon Mic, then the dragon icon.")
-    if panel_running:
-        shared.log("Quit the running panel or restart SteamVR to use the new version.")
+        shared.log("=" * 56)
+        shared.log("INSTALLATION COMPLETE - HEADSET RESTART REQUIRED")
+        shared.log("Restart your Steam Frame before using Dragon Mic.")
+        shared.log("After restarting, open the SteamVR dashboard.")
+        shared.log(dashboard_path)
+        shared.log("=" * 56)
+    else:
+        shared.log(f"Open it from the SteamVR dashboard: {dashboard_path}")
+        if panel_running:
+            shared.log("Quit the running panel or restart SteamVR to use the new version.")
 
 
 def check_requirements(source):

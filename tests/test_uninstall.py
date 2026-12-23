@@ -446,12 +446,16 @@ class UninstallTests(unittest.TestCase):
             messages = [call.args[0] for call in log.call_args_list]
             self.assertTrue(any("pw-metadata timed out" in message for message in messages))
             self.assertTrue(any("Custom noise removal is unavailable" in message for message in messages))
-            self.assertFalse(any("Noise removal will start" in message for message in messages))
+            self.assertNotIn("INSTALLATION COMPLETE - HEADSET RESTART REQUIRED", messages)
 
+            log.reset_mock()
             registry = Mock(side_effect=[shared.OperationError("pw-metadata timed out"),
                                          SimpleNamespace(stdout='Found "filters" metadata 50\n')])
             self.assertEqual(self.install_package(entry), 0)
             self.assertEqual(registry.call_count, 2)
+            messages = [call.args[0] for call in log.call_args_list]
+            self.assertIn("INSTALLATION COMPLETE - HEADSET RESTART REQUIRED", messages)
+            self.assertIn("Restart your Steam Frame before using Dragon Mic.", messages)
 
         self.assertIn(shared.TRACKER_FEATURE, self.dropin.read_text())
         self.assertFalse(self.filter_active)
@@ -1242,7 +1246,9 @@ class UninstallTests(unittest.TestCase):
                         patch.object(shared, "wait_for_graph", self.check_graph):
                     with self.assertRaises(shared.OperationError):
                         self.install_package(new)
-                    self.assertFalse(any(call.args[0].startswith("Installed ") for call in log.call_args_list))
+                    messages = [call.args[0] for call in log.call_args_list]
+                    self.assertFalse(any(message.startswith("Installed ") for message in messages))
+                    self.assertNotIn("INSTALLATION COMPLETE - HEADSET RESTART REQUIRED", messages)
                 self.assertEqual(restarts, [] if failure in ("enable", "not-enabled")
                                  else ["new version", "old version"])
                 self.assertEqual(self.binary.read_text(), "old version")
