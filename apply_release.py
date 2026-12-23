@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+# Internal helper invoked by install.sh.
 """Install or update Frame Mic Tuner on Steam Frame."""
 
 import argparse

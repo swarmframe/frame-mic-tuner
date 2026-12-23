@@ -327,7 +327,9 @@ def release_files(directory):
     if manifest.is_symlink() or manifest.stat().st_uid != os.getuid():
         raise OperationError(f"Unexpected release manifest: {manifest}")
     names = {Path(name) for name in manifest.read_text(encoding="utf-8").splitlines()}
-    root_files = {APP, *DENOISE_PLUGINS, "install.sh", "install.py", "uninstall.py", SHARED_MODULE,
+    # Keep install.py in the allowlist for cleanup of older extracted releases.
+    root_files = {APP, *DENOISE_PLUGINS, "install.sh", "apply_release.py", "install.py",
+                  "uninstall.py", SHARED_MODULE,
                   "README.md", "README.sc.md", "LICENSE", "THIRD_PARTY_LICENSES.md", "CHANGELOG.md"}
     if not {Path("install.sh"), Path("uninstall.py"), Path(APP)} <= names:
         raise OperationError(f"Incomplete release manifest: {manifest}")

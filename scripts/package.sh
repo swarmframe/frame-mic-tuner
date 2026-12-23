@@ -61,8 +61,8 @@ for plugin in "${plugins[@]}"; do
     strip "$root/$plugin"
 done
 install -m644 contrib/denoise/* "$root/contrib/denoise/"
-install -m755 install.sh install.py uninstall.py "$root/"
-install -m644 install_shared.py "$root/"
+install -m755 install.sh uninstall.py "$root/"
+install -m644 apply_release.py install_shared.py "$root/"
 install -m644 LICENSE THIRD_PARTY_LICENSES.md README.md README.sc.md CHANGELOG.md "$root/"
 install -Dm644 assets/app-icon.png "$root/assets/app-icon.png"
 install -m644 "contrib/$name.service" "contrib/$name.desktop" contrib/config.example.json "$root/contrib/"

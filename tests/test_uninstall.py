@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import install as installer
+import apply_release as installer
 import install_shared as shared
 import uninstall as removal
 
@@ -435,24 +435,27 @@ class UninstallTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_release_cleanup_only_removes_packaged_files(self):
-        release = self.home / "extracted"
-        owned = ["install.sh", "install.py", "uninstall.py", shared.SHARED_MODULE, shared.APP,
-                 "contrib/icons/frame-mic-tuner-48.png", *shared.DENOISE_PLUGINS, "third_party/rnnoise/COPYING"]
-        for name in owned:
-            self.write(release / name, "owned\n")
-        self.write(release / shared.RELEASE_MANIFEST, "\n".join(owned) + "\n")
-        extra = self.write(release / "contrib/icons/personal.txt", "keep me\n")
-        helpers = removal.remove_release(release)
-        self.assertEqual(helpers, {release / "uninstall.py", release / shared.SHARED_MODULE})
-        self.assertTrue(extra.is_file())
-        self.assertTrue((release / "uninstall.py").is_file())
-        self.assertTrue((release / shared.SHARED_MODULE).is_file())
-        self.assertFalse((release / "install.sh").exists())
-        for plugin in shared.DENOISE_PLUGINS:
-            self.assertFalse((release / plugin).exists())
-        removal.finish_uninstall(release / "uninstall.py", self.installed, self.state_path, helpers)
-        self.assertTrue(extra.is_file())
-        self.assertFalse((release / shared.SHARED_MODULE).exists())
+        for helper in ("apply_release.py", "install.py"):
+            with self.subTest(helper=helper):
+                release = self.home / helper
+                owned = ["install.sh", helper, "uninstall.py", shared.SHARED_MODULE, shared.APP,
+                         "contrib/icons/frame-mic-tuner-48.png", *shared.DENOISE_PLUGINS, "third_party/rnnoise/COPYING"]
+                for name in owned:
+                    self.write(release / name, "owned\n")
+                self.write(release / shared.RELEASE_MANIFEST, "\n".join(owned) + "\n")
+                extra = self.write(release / "contrib/icons/personal.txt", "keep me\n")
+                helpers = removal.remove_release(release)
+                self.assertEqual(helpers, {release / "uninstall.py", release / shared.SHARED_MODULE})
+                self.assertTrue(extra.is_file())
+                self.assertTrue((release / "uninstall.py").is_file())
+                self.assertTrue((release / shared.SHARED_MODULE).is_file())
+                self.assertFalse((release / "install.sh").exists())
+                self.assertFalse((release / helper).exists())
+                for plugin in shared.DENOISE_PLUGINS:
+                    self.assertFalse((release / plugin).exists())
+                removal.finish_uninstall(release / "uninstall.py", self.installed, self.state_path, helpers)
+                self.assertTrue(extra.is_file())
+                self.assertFalse((release / shared.SHARED_MODULE).exists())
 
     def test_mute_record_identifies_route_before_mutation(self):
         config = shared.make_state(False)
@@ -575,13 +578,13 @@ class UninstallTests(unittest.TestCase):
     def fake_release(self, path, version):
         repo = Path(__file__).resolve().parents[1]
         shutil.copytree(repo / "contrib", path / "contrib")
-        for name in ("install.py", "uninstall.py", shared.SHARED_MODULE):
+        for name in ("apply_release.py", "uninstall.py", shared.SHARED_MODULE):
             shutil.copyfile(repo / name, path / name)
         self.write(path / shared.APP, version)
         for plugin in shared.DENOISE_PLUGINS:
             self.write(path / plugin, version)
         self.write(path / "vendor/frame-updater/frame-update.sh", version)
-        return path / "install.py"
+        return path / "apply_release.py"
 
     def install_package(self, entry, *args, read_graph=None):
         with patch.object(sys, "platform", "linux"), \

@@ -42,4 +42,4 @@ if ! command -v python3 >/dev/null 2>&1; then
     echo "Missing tool: python3" >&2
     exit 1
 fi
-exec python3 "$here/install.py" "$@"
+exec python3 "$here/apply_release.py" "$@"
