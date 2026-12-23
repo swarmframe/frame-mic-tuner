@@ -739,13 +739,15 @@ def uninstall(home, state_path, current, script):
             roots.extend({key: Path(value) for key, value in dirs.items()} for dirs in state["roots"])
         for dirs in roots:
             shared.check_tracker_fragment(shared.wp_dropin(dirs["config"]))
+            shared.check_playback_fragment(shared.wp_playback_dropin(dirs["config"]))
         files, trees, filter_configs, update_scripts = collected_paths(home, roots)
         # The installed uninstaller is the retry entry point until verification succeeds.
         files.discard(installed_script)
         if state:
             trees.update(Path(path) for path in state["builds"])
         policy_present = any(shared.present(path) for dirs in roots for path in (
-            shared.wp_dropin(dirs["config"]), dirs["config"] / shared.TRACKER_GUARD))
+            shared.wp_dropin(dirs["config"]), shared.wp_playback_dropin(dirs["config"]),
+            dirs["config"] / shared.TRACKER_GUARD))
         has_audio_files = policy_present or any(shared.present(file) for file in filter_configs)
 
         stop_unit(shared.UPDATE)
@@ -769,6 +771,10 @@ def uninstall(home, state_path, current, script):
             dropin = shared.wp_dropin(dirs["config"])
             shared.check_tracker_fragment(dropin)
             shared.remove(dropin)
+            playback = shared.wp_playback_dropin(dirs["config"])
+            shared.check_playback_fragment(playback)
+            shared.remove(playback)
+            files.discard(playback)
             guard = dirs["config"] / shared.TRACKER_GUARD
             if shared.present(guard):
                 shared.remove(guard)

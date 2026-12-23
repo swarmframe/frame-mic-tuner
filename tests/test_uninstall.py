@@ -1064,6 +1064,19 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(shared.present(launcher))
         self.assertFalse(shared.present(icon))
 
+    def test_playback_state_policy_is_installed_with_native_tracker_and_uninstalled(self):
+        self.record_flat_fork_install()
+        entry = self.fake_release(self.home / "new", "new version")
+        fragment = shared.wp_playback_dropin(self.paths["config"])
+        template = entry.parent / "contrib/wireplumber" / shared.PLAYBACK_POLICY
+        with patch.object(installer, "stage_tracker", return_value=shared.NATIVE_POLICY):
+            self.assertEqual(self.install_package(entry), 0)
+
+        self.assertEqual(fragment.read_bytes(), template.read_bytes())
+        self.assertEqual(self.dropin.read_text(), shared.NATIVE_POLICY)
+        self.run_uninstall()
+        self.assertFalse(shared.present(fragment))
+
     def test_fresh_install_enable_failure_removes_published_links(self):
         for path in (self.binary, self.installed, self.denoise, self.dropin):
             path.unlink()
@@ -1367,12 +1380,13 @@ class UninstallTests(unittest.TestCase):
         self.record_flat_fork_install()
         entry = self.fake_release(self.home / "new", "new version")
         paths = shared.release_destinations(self.home, self.paths)
-        for name, path in paths.items():
+        old_paths = {name: path for name, path in paths.items() if name != shared.PLAYBACK_POLICY}
+        for name, path in old_paths.items():
             if path != self.dropin:
                 self.write(path, f"old {name}")
         self.binary.write_bytes(b"\x7fELF\xff")
         self.binary.chmod(0o751)
-        old_bytes = {name: path.read_bytes() for name, path in paths.items()}
+        old_bytes = {name: path.read_bytes() for name, path in old_paths.items()}
         point_to = installer.point_to
 
         def interrupt_migration(path, target):
@@ -1385,7 +1399,8 @@ class UninstallTests(unittest.TestCase):
 
         self.assertFalse(self.binary.is_symlink())
         self.assertFalse(self.installed.is_symlink())
-        self.assertEqual({name: path.read_bytes() for name, path in paths.items()}, old_bytes)
+        self.assertEqual({name: path.read_bytes() for name, path in old_paths.items()}, old_bytes)
+        self.assertFalse(shared.present(paths[shared.PLAYBACK_POLICY]))
         self.assertEqual(self.binary.stat().st_mode & 0o777, 0o751)
         self.assertEqual(self.install_package(entry), 0)
         self.assertEqual(self.binary.read_text(), "new version")

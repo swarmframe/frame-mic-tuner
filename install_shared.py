@@ -36,6 +36,7 @@ UNIT_TARGETS = {PANEL: ("steamvr.service",), FILTER: ("pipewire.service", WIREPL
 TRACKER_GUARD = f"systemd/user/{WIREPLUMBER}.d/90-frame-mic-guard.conf"
 TRACKER_FEATURE = "custom.frame-mic-tracker"
 TRACKER_READY = "frame-mic.tracker-ready"
+PLAYBACK_POLICY = "91-frame-mic-tuner-playback.conf"
 STEAMOS_FILTERS = "steamos-filters"
 FRAME_MIC = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source"
 VAD_CONTROLS = ("noise_suppressor_mono:VAD Threshold (%)", "noise_suppressor_mono:VAD Grace Period (ms)")
@@ -240,6 +241,23 @@ def wp_dropin(config):
     return config / "wireplumber/wireplumber.conf.d/90-frame-mic.conf"
 
 
+def wp_playback_dropin(config):
+    return wp_dropin(config).with_name(PLAYBACK_POLICY)
+
+
+def check_playback_fragment(path):
+    if not present(path):
+        return
+    if path.is_file():
+        with path.open(encoding="utf-8") as fragment:
+            if fragment.readline().rstrip("\n") == "# Frame Mic Tuner playback state policy":
+                return
+    elif path.is_symlink() and path.readlink().parts[-2:] == ("current", PLAYBACK_POLICY) and not path.exists():
+        # An interrupted install can publish the link before activating its release.
+        return
+    raise OperationError(f"Existing WirePlumber fragment belongs to another configuration: {path}")
+
+
 def tracker_filter_nodes(objects):
     return [obj for obj in objects if (props := node_props(obj))
             and props.get("steamos.mic_filter") in (True, "true")
@@ -290,6 +308,7 @@ def release_destinations(home, paths):
         **{name: data / APP / name for name in (FILTER_CONFIG, FILTER_COMPAT_CONFIG)},
         "frame-mic-tracker.lua": data / "wireplumber/scripts/frame-mic-tracker.lua",
         "90-frame-mic.conf": wp_dropin(paths["config"]),
+        PLAYBACK_POLICY: wp_playback_dropin(paths["config"]),
     }
     for size in (48, 128, 256):
         destinations[f"{APP}-{size}.png"] = data / f"icons/hicolor/{size}x{size}/apps/{APP}.png"

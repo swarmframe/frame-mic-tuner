@@ -401,6 +401,7 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
     journal = store / "pending-activation.json"
     restore_activation(journal)
     destinations = shared.release_destinations(home, paths)
+    shared.check_playback_fragment(destinations[shared.PLAYBACK_POLICY])
     binary = destinations[shared.APP]
     if panel_update and not binary.is_file():
         raise shared.OperationError("Frame Mic Tuner was removed before the update could be installed.")
@@ -426,6 +427,7 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
         "frame-update.sh": source / "vendor/frame-updater/frame-update.sh",
         **{name: build / name for name in shared.DENOISE_PLUGINS},
         "frame-mic-tracker.lua": tracker / "frame-mic-tracker.lua",
+        shared.PLAYBACK_POLICY: tracker / shared.PLAYBACK_POLICY,
         **{f"{shared.APP}-{size}.png": contrib / f"icons/{shared.APP}-{size}.png" for size in (48, 128, 256)},
     }
     executables = {shared.APP, f"{shared.APP}-uninstall", "frame-update.sh"}
@@ -491,6 +493,7 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
         shared.log(f"Open it from the SteamVR dashboard: {dashboard_path}")
         if panel_running:
             shared.log("Quit the running panel or restart SteamVR to use the new version.")
+        shared.log("Restart your Steam Frame to load the WirePlumber playback state rule.")
 
 
 def check_requirements(source):
