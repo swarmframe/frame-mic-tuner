@@ -165,6 +165,29 @@ class CleanupCheckTests(unittest.TestCase):
         self.assertEqual(audit.unknown, {"A system stop job for pipewire.service is still pending"})
         self.assertTrue(all(call.args[1] == "--system" for call in command.call_args_list))
 
+    def test_running_audio_sockets_are_ready_and_pulse_endpoint_is_probed(self):
+        services = check_frame_services
+        active = {"LoadState": "loaded", "ActiveState": "active", "SubState": "running", "MainPID": "123"}
+        fields = dict.fromkeys(services.AUDIO_UNITS, active)
+        fields[services.PIPEWIRE_SOCKET] = {**active, "Listen": "/run/user/1000/pipewire-0 (Stream)"}
+        fields[services.uninstall.PIPEWIRE_PULSE_SOCKET] = {**active, "Listen": "/run/user/1000/pulse/native (Stream)"}
+        response = CompletedProcess([], 0, stdout=("Server Name: PulseAudio (on PipeWire 1.6.8)\n"
+                                                   "Default Sink: speakers\nDefault Source: mic\n"))
+        audit = check_frame_clean.Audit()
+        with patch.object(shared, "run", return_value=response) as command:
+            services.inspect_audio_units(audit, fields, {})
+            services.inspect_pulse(audit, fields)
+            command.assert_called_once_with("pactl", "--server=unix:/run/user/1000/pulse/native", "info")
+        self.assertFalse(audit.health or audit.unknown)
+
+        fields[services.uninstall.PIPEWIRE_PULSE_SOCKET] = active
+        audit = check_frame_clean.Audit()
+        with patch.object(shared, "run") as command:
+            services.inspect_audio_units(audit, fields, {})
+            services.inspect_pulse(audit, fields)
+            command.assert_not_called()
+        self.assertTrue(any("no usable native socket" in item for item in audit.health))
+
     def test_journal_checks_the_last_stop_and_requires_history_when_unavailable(self):
         services = check_frame_services
         entry = {"USER_UNIT": services.PIPEWIRE_SOCKET, "JOB_RESULT": "done"}

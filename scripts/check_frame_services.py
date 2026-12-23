@@ -46,6 +46,12 @@ def inspect_manager(audit, scope, app_marker):
             audit.unknown.add(f"A {scope} {operation} job for {name} is still pending")
 
 
+def socket_ready(fields):
+    # Socket activation transitions an active socket from listening to running.
+    return (fields.get("LoadState") == "loaded" and fields.get("ActiveState") == "active"
+            and fields.get("SubState") in ("listening", "running") and bool(fields.get("Listen")))
+
+
 def inspect_audio_units(audit, fields, before):
     for unit in AUDIO_UNITS:
         current = fields.get(unit)
@@ -66,7 +72,7 @@ def inspect_audio_units(audit, fields, before):
             audit.health.add(f"Expected {unit} to be active, found {active}")
         elif active == "active":
             if unit.endswith(".socket"):
-                ready = sub == "listening" and bool(current.get("Listen"))
+                ready = socket_ready(current)
             else:
                 ready = sub == "running" and current.get("MainPID", "0").isdigit() and int(current["MainPID"]) > 0
             if not ready:
@@ -82,11 +88,14 @@ def inspect_pulse(audit, fields):
     pulse = fields.get(uninstall.PIPEWIRE_PULSE, {})
     socket = fields.get(uninstall.PIPEWIRE_PULSE_SOCKET, {})
     if pulse.get("ActiveState") != "active":
-        if pulse.get("ActiveState") == "inactive" and socket.get("SubState") == "listening":
-            audit.notes.add("PulseAudio compatibility is idle with a listening socket. The audit left it idle.")
+        if pulse.get("ActiveState") == "inactive" and socket_ready(socket):
+            if socket["SubState"] == "listening":
+                audit.notes.add("PulseAudio compatibility is idle with a listening socket. The audit left it idle.")
+            else:
+                audit.unknown.add("PulseAudio compatibility is idle while its socket reports running")
         return
-    if socket.get("SubState") != "listening" or socket.get("ActiveState") != "active":
-        audit.health.add("Running PulseAudio compatibility service has no listening socket")
+    if not socket_ready(socket):
+        audit.health.add("Running PulseAudio compatibility service has no usable native socket")
         return
     match = re.search(r"(/\S+) \(Stream\)", socket.get("Listen", ""))
     if not match:

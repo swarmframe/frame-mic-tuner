@@ -662,9 +662,16 @@ class UninstallTests(unittest.TestCase):
             self.stop_unit(removal.PIPEWIRE_PULSE)
         self.system_calls.clear()
 
-        with patch.object(removal, "stop_unit", self.stop_pulse_unit):
+        with patch.object(removal, "stop_unit", self.stop_pulse_unit), patch.object(shared, "log") as log:
             self.run_uninstall()
 
+        messages = [call.args[0] for call in log.call_args_list]
+        completed = next(index for index, message in enumerate(messages) if message.startswith("Uninstall verified."))
+        guidance = " ".join(messages[completed + 1:])
+        self.assertIn("microphone test", guidance)
+        self.assertIn("reboot the headset", guidance)
+        self.assertIn("systemctl --user restart steamvr.service", guidance)
+        self.assertNotIn(("restart", "steamvr.service"), self.system_calls)
         self.assertLess(self.system_calls.index(("stop", removal.PIPEWIRE_PULSE_SOCKET)),
                         self.system_calls.index(("stop", removal.PIPEWIRE_PULSE)))
         self.assertLess(self.system_calls.index(("stop", removal.PIPEWIRE_PULSE)),

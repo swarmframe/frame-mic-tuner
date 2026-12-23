@@ -760,7 +760,8 @@ def uninstall(home, state_path, current, script):
             snapshot_pulse_state(state)
             shared.write_state(state_path, state)
         if state is not None and not state["audio_reloaded"]:
-            shared.log("Reloading SteamOS audio. Active games or streaming sessions may need to reconnect.")
+            shared.log("Reloading SteamOS audio. Dashboard sounds, microphone input, and audio in open apps "
+                       "may be interrupted. Active games and streaming sessions may need to reconnect.")
             reload_audio(state_path, state, state_roots, mute_root)
 
         for path in sorted(files):
@@ -807,6 +808,12 @@ def uninstall(home, state_path, current, script):
         finish_uninstall(script, installed_script, state_path, release_helpers)
         shared.log("Uninstall verified. Application services, processes, files and private caches are gone.")
         shared.log("Shared system journal, older shared application-list caches and user-downloaded copies are retained.")
+        if state is not None and state["audio_reloaded"]:
+            shared.log("If SteamVR dashboard sounds or the microphone test stop working, restart SteamVR "
+                       "on the headset or reboot the headset.")
+            shared.log("To restart SteamVR from the headset terminal, run 'systemctl --user restart steamvr.service'. "
+                       "This ends the current VR session.")
+            shared.log("Reopen any other apps that lost audio, or reconnect Steam Link if you were streaming.")
 
 
 def main():
