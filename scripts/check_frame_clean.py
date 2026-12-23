@@ -28,6 +28,13 @@ class Audit:
         self.residues = set()
         self.unknown = set()
         self.notes = set()
+        self.blocked = set()
+
+    def filesystem_error(self, scan, path, error, owner=None):
+        if isinstance(error, PermissionError) and path.is_absolute() and os.geteuid() != 0:
+            self.blocked.add((scan, os.fspath(path), owner))
+        elif not isinstance(error, FileNotFoundError):
+            self.unknown.add(f"Filesystem {path}: {error}")
 
     def attempt(self, label, probe, *args):
         try:
@@ -36,18 +43,10 @@ class Audit:
             self.unknown.add(f"{label}: {error}")
             return None
 
-    def finish(self):
+    def findings(self):
         for label, findings in (("RESIDUE", self.residues), ("UNVERIFIED", self.unknown), ("INFO", self.notes)):
             for item in sorted(findings):
-                print(f"[{label}] {item}")
-        if self.residues:
-            print("Result: uninstall remnants or audio changes found.")
-            return 1
-        if self.unknown:
-            print("Result: cleanup could not be verified.")
-            return 2
-        print("No uninstall remnants found in the inspected scope. Native audio checks passed.")
-        return 0
+                yield f"[{label}] {item}"
 
 
 def recorded_state(text):
@@ -82,21 +81,28 @@ def known_paths(audit, home, roots, state_path, records):
                 # The manifest may already be deleted after a partial cleanup.
                 files.update(directory / name for name in (shared.APP, "uninstall.py", shared.SHARED_MODULE))
     for path in sorted(files | trees):
-        if audit.attempt(f"Path {path}", exists, path):
-            audit.residues.add(f"Path {path}")
+        inspect_path(audit, path)
     return filter_configs, update_scripts
 
 
-def walk(audit, root, *, owner=None, deadline=math.inf):
-    def on_error(error):
-        if not isinstance(error, FileNotFoundError):
-            audit.unknown.add(f"Filesystem scan: {error}")
+def inspect_path(audit, path):
+    try:
+        if exists(path):
+            audit.residues.add(f"Path {path}")
+    except OSError as error:
+        audit.filesystem_error("path", path, error)
+
+
+def walk(audit, root, *, scan, owner=None, deadline=math.inf):
+    def on_error(error, path=root):
+        blocked_path = Path(error.filename) if error.filename else path
+        audit.filesystem_error(scan, blocked_path, error, owner)
 
     def descend(path, device):
         try:
             info = path.lstat()
         except OSError as error:
-            on_error(error)
+            on_error(error, path)
             return False
         return (stat.S_ISDIR(info.st_mode) and info.st_dev == device
                 and (owner is None or info.st_uid == owner))
@@ -121,52 +127,77 @@ def walk(audit, root, *, owner=None, deadline=math.inf):
         yield parent, subdirs, files
 
 
+def related_tree(audit, root, deadline):
+    for directory, subdirs, files in walk(audit, root, scan="related", deadline=deadline):
+        if "CMakeLists.txt" in files and {"install.sh", "install_shared.py"} <= set(files):
+            audit.notes.add(f"Source checkout {directory}")
+            subdirs.clear()
+            continue
+        if shared.RELEASE_MANIFEST in files:
+            audit.residues.add(f"Extracted release {directory / shared.RELEASE_MANIFEST}")
+        for name in (*subdirs, *files):
+            if APP_MARKER.search(name) and name != shared.RELEASE_MANIFEST:
+                path = directory / name
+                if f"Path {path}" in audit.residues:
+                    continue
+                if name in subdirs or name.endswith((".tar.gz", ".tar.xz", ".tar.zst", ".zip", ".wav")):
+                    audit.notes.add(f"Related file or directory {path}")
+                else:
+                    audit.residues.add(f"Path {path}")
+
+
+def inspect_temp_path(audit, path, owner):
+    try:
+        if path.lstat().st_uid == owner:
+            audit.residues.add(f"Temporary path {path}")
+    except OSError as error:
+        audit.filesystem_error("temp-entry", path, error, owner)
+
+
+def temp_tree(audit, root, owner, deadline):
+    for directory, subdirs, files in walk(audit, root, scan="temp", owner=owner, deadline=deadline):
+        for name in (*subdirs, *files):
+            if APP_MARKER.search(name) or name == shared.RELEASE_MANIFEST:
+                inspect_temp_path(audit, directory / name, owner)
+
+
 def related_files(audit, home, roots):
     deadline = time.monotonic() + 30
-    extra = {dirs[key] for dirs in roots for key in ("config", "data", "cache", "runtime", "wp_state")}
-    locations = {home, *extra}
+    locations = {home, *(dirs[key] for dirs in roots for key in ("config", "data", "cache", "runtime", "wp_state"))}
+    scanned = {}
     for root in sorted(locations):
-        if root.is_dir() and any(parent in locations and parent.stat().st_dev == root.stat().st_dev
-                                 for parent in root.parents):
+        try:
+            info = root.stat()
+        except OSError as error:
+            audit.filesystem_error("related", root, error)
             continue
-        for directory, subdirs, files in walk(audit, root, deadline=deadline):
-            if "CMakeLists.txt" in files and {"install.sh", "install_shared.py"} <= set(files):
-                audit.notes.add(f"Source checkout {directory}")
-                subdirs.clear()
-                continue
-            if shared.RELEASE_MANIFEST in files:
-                audit.residues.add(f"Extracted release {directory / shared.RELEASE_MANIFEST}")
-            for name in (*subdirs, *files):
-                if APP_MARKER.search(name) and name != shared.RELEASE_MANIFEST:
-                    path = directory / name
-                    if f"Path {path}" in audit.residues:
-                        continue
-                    if path.is_dir() or name.endswith((".tar.gz", ".tar.xz", ".tar.zst", ".zip", ".wav")):
-                        audit.notes.add(f"Related file or directory {path}")
-                    else:
-                        audit.residues.add(f"Path {path}")
+        if any(scanned.get(parent) == info.st_dev for parent in root.parents):
+            continue
+        related_tree(audit, root, deadline)
+        scanned[root] = info.st_dev
     for root in (Path("/tmp"), Path("/var/tmp")):
-        for directory, subdirs, files in walk(audit, root, owner=os.getuid(), deadline=deadline):
-            for name in (*subdirs, *files):
-                if APP_MARKER.search(name) or name == shared.RELEASE_MANIFEST:
-                    path = directory / name
-                    info = audit.attempt(f"Path {path}", path.lstat)
-                    if info and info.st_uid == os.getuid():
-                        audit.residues.add(f"Temporary path {path}")
+        temp_tree(audit, root, os.getuid(), deadline)
 
 
-def read_config(audit, path):
+def read_config(audit, path, *, privileged=False):
     if path.is_symlink():
         target = os.readlink(path)
         if APP_MARKER.search(target):
             audit.residues.add(f"Configuration link {path} -> {target}")
+        if privileged:
+            raise ValueError("Protected configuration is a symlink")
     try:
         info = path.stat()
     except FileNotFoundError:
         return
     if not stat.S_ISREG(info.st_mode):
         return
-    with path.open("rb") as source:
+    def open_config(name, flags):
+        return os.open(name, flags | os.O_NONBLOCK | (os.O_NOFOLLOW if privileged else 0))
+
+    with open(path, "rb", opener=open_config) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("Configuration is not a regular file")
         text = source.read(1024 * 1024 + 1)
     if len(text) > 1024 * 1024:
         raise ValueError("Configuration exceeds 1 MiB")
@@ -175,8 +206,27 @@ def read_config(audit, path):
         if setting.startswith(("#", ";", "--")):
             continue
         if APP_MARKER.search(setting) or STOCK_TRACKER_DISABLED.search(setting):
-            audit.residues.add(f"Application or tracker override in {path}: {setting[:180]}")
+            audit.residues.add(f"Application or tracker override in {path}")
             break
+
+
+def inspect_config_file(audit, path, *, privileged=False):
+    try:
+        read_config(audit, path, privileged=privileged)
+    except OSError as error:
+        audit.filesystem_error("config-file", path, error)
+    except ValueError as error:
+        audit.unknown.add(f"Configuration {path}: {error}")
+
+
+def config_tree(audit, root, deadline=math.inf, *, privileged=False):
+    for directory, subdirs, files in walk(audit, root, scan="config-tree", deadline=deadline):
+        for name in (*subdirs, *files):
+            path = directory / name
+            if APP_MARKER.search(name):
+                audit.residues.add(f"Configuration path {path}")
+            elif path.suffix in (".conf", ".lua", ".desktop", ".service", ".socket", ".target", ".timer", ".path"):
+                inspect_config_file(audit, path, privileged=privileged)
 
 
 def inspect_config(audit, roots, environments):
@@ -190,13 +240,7 @@ def inspect_config(audit, roots, environments):
             if value := environment.get(key):
                 locations.update(Path(part) for part in value.split(":") if Path(part).is_absolute())
     for root in sorted(locations):
-        for directory, subdirs, files in walk(audit, root):
-            for name in (*subdirs, *files):
-                path = directory / name
-                if APP_MARKER.search(name):
-                    audit.residues.add(f"Configuration path {path}")
-                elif path.suffix in (".conf", ".lua", ".desktop", ".service", ".socket", ".target", ".timer", ".path"):
-                    audit.attempt(f"Configuration {path}", read_config, audit, path)
+        config_tree(audit, root)
 
 
 def inspect_state(audit, roots, mute_root):
@@ -207,6 +251,8 @@ def inspect_state(audit, roots, mute_root):
             temporary = shared.install_tmp(path)
             if audit.attempt(f"Path {temporary}", exists, temporary):
                 audit.residues.add(f"Path {temporary}")
+            if not audit.attempt(f"Path {path}", exists, path):
+                continue
             text = audit.attempt(f"WirePlumber state {path}", uninstall.wp_state_text, path) or ""
             for line in text.splitlines():
                 key, separator, value = line.partition("=")
@@ -365,7 +411,7 @@ def inspect(audit, home, current, state_path, baseline):
         audit.attempt("Historical audio values", check_preferences, audit, objects, baseline or state, saved_mutes)
 
 
-def main(baseline_text=None):
+def collect_audit(baseline_text):
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={os.environ['XDG_RUNTIME_DIR']}/bus")
     audit = Audit()
@@ -373,11 +419,59 @@ def main(baseline_text=None):
         baseline = audit.attempt("Baseline", recorded_state, baseline_text)
     else:
         baseline = None
-    print("Checking Steam Frame files, user services and audio state…", flush=True)
     try:
         home, current, state_path = shared.user_paths()
         with shared.operation_lock(home):
             inspect(audit, home, current, state_path, baseline)
     except (shared.OperationError, OSError, ValueError) as error:
         audit.unknown.add(str(error))
-    return audit.finish()
+    return audit
+
+
+def report(baseline_text):
+    audit = collect_audit(baseline_text)
+    print(json.dumps({
+        "findings": list(audit.findings()),
+        "residue": bool(audit.residues),
+        "unknown": bool(audit.unknown),
+        "blocked": sorted(audit.blocked),
+    }))
+    return 0
+
+
+def privileged_audit(checks):
+    audit = Audit()
+    if os.geteuid() != 0:
+        audit.unknown.add("The protected filesystem checks require sudo on the Steam Frame")
+        return audit
+    deadline = time.monotonic() + 30
+    for scan, name, owner in checks:
+        path = Path(name)
+        if not path.is_absolute() or ".." in path.parts:
+            audit.unknown.add(f"Invalid protected path {path}")
+        elif scan == "path":
+            inspect_path(audit, path)
+        elif scan == "config-file":
+            inspect_config_file(audit, path, privileged=True)
+        elif scan == "temp-entry":
+            inspect_temp_path(audit, path, owner)
+        elif path.is_symlink():
+            audit.unknown.add(f"Protected scan root is a symlink: {path}")
+        elif scan == "related":
+            related_tree(audit, path, deadline)
+        elif scan == "temp":
+            temp_tree(audit, path, owner, deadline)
+        elif scan == "config-tree":
+            config_tree(audit, path, deadline, privileged=True)
+        else:
+            audit.unknown.add(f"Unknown filesystem check for {path}")
+    return audit
+
+
+def report_privileged(checks):
+    audit = privileged_audit(checks)
+    for line in audit.findings():
+        print(line)
+    # Keep the two flags independent because a privileged pass can find both
+    # a remnant and a second path that remains unreadable.
+    return 10 + bool(audit.residues) + 2 * bool(audit.unknown)

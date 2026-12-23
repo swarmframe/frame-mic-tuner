@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shlex
 from subprocess import CompletedProcess
 import tempfile
 import unittest
@@ -21,13 +22,19 @@ def node(name, kind, **props):
     return {"info": {"props": {"node.name": name, "media.class": kind, **props}}}
 
 
+def audit_response(**fields):
+    report = {"findings": [], "residue": False, "unknown": False, "blocked": [], **fields}
+    return CompletedProcess([], 0, stdout=json.dumps(report).encode())
+
+
 class CleanupCheckTests(unittest.TestCase):
     def test_missing_cache_is_written_and_reused_even_when_residue_is_found(self):
         with tempfile.TemporaryDirectory() as work:
             saved = Path(work) / "temp/steam-frame-ip"
             with (patch.object(logs, "SAVED_IP", saved), patch("sys.argv", ["check_clean.py"]),
                   patch("builtins.input", side_effect=["192.0.2.10"]) as prompt,
-                  patch.object(check_clean.subprocess, "run", return_value=CompletedProcess([], 11)) as ssh):
+                  contextlib.redirect_stdout(io.StringIO()),
+                  patch.object(check_clean.subprocess, "run", return_value=audit_response(residue=True)) as ssh):
                 self.assertEqual(check_clean.main(), 1)
                 self.assertEqual(saved.read_text(), "192.0.2.10\n")
                 self.assertEqual(check_clean.main(), 1)
@@ -35,6 +42,57 @@ class CleanupCheckTests(unittest.TestCase):
                 for call in ssh.call_args_list:
                     self.assertEqual(call.args[0], logs.headset_ssh("192.0.2.10"))
                     compile(call.kwargs["input"], "<ssh>", "exec")
+
+    def test_permission_failure_is_rechecked_and_sudo_rejection_is_not_clean(self):
+        path = "/run/user/1000/systemd/inaccessible/dir"
+        response = audit_response(blocked=[["related", path, None]])
+        with tempfile.TemporaryDirectory() as work:
+            saved = Path(work) / "steam-frame-ip"
+            saved.write_text("192.0.2.10\n")
+            with (patch.object(logs, "SAVED_IP", saved), patch("sys.argv", ["check_clean.py"]),
+                  patch.object(check_clean.sys.stdin, "isatty", return_value=True),
+                  patch.object(check_clean.subprocess, "run") as ssh):
+                for remote_status, expected in ((10, 0), (11, 1), (12, 2), (13, 1), (1, 2)):
+                    with self.subTest(remote_status=remote_status), contextlib.redirect_stdout(io.StringIO()) as output:
+                        ssh.reset_mock()
+                        ssh.side_effect = [response, CompletedProcess([], remote_status)]
+                        self.assertEqual(check_clean.main(), expected)
+                        argv = ssh.call_args.args[0]
+                        self.assertEqual(argv[1], "-tt")
+                        sudo = shlex.split(argv[-1])
+                        self.assertEqual(sudo[:6], ["sudo", "--", "/usr/bin/python3", "-I", "-B", "-c"])
+                        compile(sudo[-1], "<sudo ssh>", "exec")
+                        if remote_status in (1, 12, 13):
+                            self.assertIn("Some checks remain unverified", output.getvalue())
+                        if remote_status == 1:
+                            self.assertIn(f"[UNVERIFIED] Protected path {path}", output.getvalue())
+
+    def test_privileged_pass_walks_denied_directory_and_finds_residue(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            residual = root / "frame-mic-tuner-uninstall"
+            residual.touch()
+
+            def denied(top, *, onerror):
+                onerror(PermissionError(13, "Permission denied", top))
+                yield from ()
+
+            audit = check_frame_clean.Audit()
+            with patch.object(check_frame_clean.os, "walk", side_effect=denied):
+                check_frame_clean.related_tree(audit, root, float("inf"))
+            self.assertEqual(list(audit.blocked), [("related", str(root), None)])
+            with patch.object(check_frame_clean.os, "geteuid", return_value=0):
+                privileged = check_frame_clean.privileged_audit(list(audit.blocked))
+            self.assertEqual(privileged.residues, {f"Path {residual}"})
+            self.assertFalse(privileged.unknown)
+
+    def test_privileged_denial_remains_unverified(self):
+        audit = check_frame_clean.Audit()
+        path = Path("/access/blocked")
+        with patch.object(check_frame_clean.os, "geteuid", return_value=0):
+            audit.filesystem_error("related", path, PermissionError(13, "Permission denied", path))
+        self.assertTrue(audit.unknown)
+        self.assertFalse(audit.blocked)
 
     def test_inventory_catches_broken_launcher_and_historical_custom_config(self):
         with tempfile.TemporaryDirectory() as work:
@@ -63,22 +121,21 @@ class CleanupCheckTests(unittest.TestCase):
         )]
         with (patch.object(check_frame_clean, "STOCK_TRACKER", Path(__file__)),
               patch.object(shared, "graph", return_value=client),
-              patch.object(check_frame_clean, "manager_graph", return_value=manager) as dump,
-              contextlib.redirect_stdout(io.StringIO())):
+              patch.object(check_frame_clean, "manager_graph", return_value=manager) as dump):
             audit = check_frame_clean.Audit()
             check_frame_clean.inspect_audio(audit)
-            self.assertEqual(audit.finish(), 0)
+            self.assertFalse(audit.residues or audit.unknown)
 
             manager.append(metadata("filters", {"filter.smart.after": ["frame-mic-tuner-denoise"]}))
             audit = check_frame_clean.Audit()
             check_frame_clean.inspect_audio(audit)
-            self.assertEqual(audit.finish(), 1)
             self.assertTrue(any("filter.smart.after" in item for item in audit.residues))
 
             dump.side_effect = shared.OperationError("manager socket unavailable")
             audit = check_frame_clean.Audit()
             check_frame_clean.inspect_audio(audit)
-            self.assertEqual(audit.finish(), 2)
+            self.assertTrue(audit.unknown)
+            self.assertFalse(audit.residues)
 
     def test_saved_audio_preferences_are_compared_to_recorded_values(self):
         audit = check_frame_clean.Audit()

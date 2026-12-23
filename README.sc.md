@@ -172,6 +172,8 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 卸载后，在电脑上运行 `just check-clean`。它使用同一个 `temp/steam-frame-ip`，也接受 `just check-clean <新 IP>`。脚本通过 SSH 只读检查安装和更新残留、进程和自启、WirePlumber 的磁盘状态，以及 PipeWire 中的默认设备和 SteamOS 原生麦克风滤镜。退出码 `0` 表示检查范围内通过，`1` 表示发现残留或音频值有差异，`2` 表示无法完成验证。
 
+文件扫描遇到权限拒绝时，命令会另开一次 SSH 连接，用头显上的 `sudo` 只读复查这些路径。终端可能再次提示输入 SSH 或 `sudo` 密码。复查仍然无法读取的路径会标为 `UNVERIFIED`。音频检查使用 `steamos` 用户会话。
+
 如有同一头显、同一次安装在卸载前用 `just logs` 保存的 `app/restore.json`，可运行 `just check-clean "" temp/logs/<时间戳>/app/restore.json`。空的 IP 参数复用缓存。这份记录可用于核对历史安装路径、VAD 和静音。源码、下载的压缩包和手动导出的 WAV 会作为相关文件提示。共享日志仍按系统规则保留。
 
 ## 隐私

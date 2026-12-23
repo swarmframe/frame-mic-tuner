@@ -172,6 +172,8 @@ Start with `diagnostics/summary.json` for service status, the tracker's readines
 
 After uninstalling, run `just check-clean` on your computer. It shares `temp/steam-frame-ip` with `just logs` and accepts `just check-clean <new-ip>`. The read-only SSH check inspects installation and update files, processes, autostart, saved WirePlumber state, and the live PipeWire graph for default devices and native SteamOS microphone filters. Exit code `0` means the inspected scope passed, `1` means remnants or audio differences were found, and `2` means verification was incomplete.
 
+If the filesystem check encounters a permission error, the command opens another SSH connection and uses `sudo` on the headset to recheck the affected paths. The terminal may prompt for the SSH or `sudo` password. Paths still inaccessible appear as `UNVERIFIED`. Audio checks run in the `steamos` user session.
+
 To compare historical paths, VAD and mute values, pass an `app/restore.json` collected with `just logs` before uninstalling the same installation on the same headset. Use `just check-clean "" temp/logs/<timestamp>/app/restore.json` to keep the cached IP. Source checkouts, downloaded archives and exported WAVs appear as related files. SteamOS manages shared log retention.
 
 ## Privacy
