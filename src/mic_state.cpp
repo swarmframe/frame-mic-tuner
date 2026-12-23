@@ -11,6 +11,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
@@ -537,6 +540,24 @@ void parseSettingsList(const std::string& text, MicState& state) {
 
 namespace {
 bool readOwnEchoPresent();  // 下（parseNodePresent のあと）で定義
+
+bool firstInstallNeedsRestart() {
+    namespace fs = std::filesystem;
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || home[0] == '\0') return false;
+    const fs::path store = fs::path(home) / ".local/state/frame-mic-tuner/installations";
+    const fs::path current = store / "current";
+    std::error_code ec;
+    if (fs::exists(store / "pending-activation.json", ec) || ec) return false;
+
+    std::ifstream marker(current / "first-install-boot");
+    std::ifstream boot("/proc/sys/kernel/random/boot_id");
+    std::string bootId, installBootId, fragment;
+    return std::getline(boot, bootId) && !bootId.empty() &&
+           std::getline(marker, installBootId) && installBootId == bootId &&
+           std::getline(marker, fragment, '\0') && !fragment.empty() &&
+           fs::equivalent(fragment, current / "90-frame-mic.conf", ec);
+}
 }  // namespace
 
 MicState readMicState(bool withAutostart) {
@@ -564,6 +585,10 @@ MicState readMicState(bool withAutostart) {
     const CommandResult links = runCommand(linkArgv);
     if (links.ok()) {
         parseLinks(links.out, state);
+        if (state.readError == MicError::NotInstalled && !state.echoKnown && !state.nsKnown &&
+            !state.hasNoiseSelector && firstInstallNeedsRestart()) {
+            state.readError = MicError::FirstInstallNeedsRestart;
+        }
     } else {
         if (state.readError == MicError::None) state.readError = MicError::ReadLinks;
     }

@@ -113,6 +113,18 @@ void drawLabel(const Canvas& ui, Rect r, const std::string& label, double size, 
     ui.text(x + checkW, centerBaseline(r.y, r.h, fitted), shown, fitted, c, isBold);
 }
 
+void drawCompactLabel(const Canvas& ui, Rect r, const std::string& label, Rgb color) {
+    const double room = r.w - 12;
+    const double size = ui.fit(label, kControlSize, 13, room, true);
+    const std::string shown = ui.ellipsize(label, size, room, true);
+    cairo_set_font_face(ui.cr, ui.bold);
+    cairo_set_font_size(ui.cr, size);
+    cairo_text_extents_t ink;
+    cairo_text_extents(ui.cr, shown.c_str(), &ink);
+    ui.text(r.x + (r.w - ink.width) / 2 - ink.x_bearing,
+            r.y + (r.h - ink.height) / 2 - ink.y_bearing, shown, size, color, true);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -190,7 +202,7 @@ void drawPanelBackground(const Canvas& ui, double w, double h) {
 // ============================================================================
 
 std::vector<Rect> drawSegmented(const Canvas& ui, Rect r, const std::vector<std::string>& labels, int selected,
-                                bool enabled) {
+                                bool enabled, SegmentedStyle style) {
     std::vector<Rect> hits;
     const int n = static_cast<int>(labels.size());
     if (n == 0) return hits;
@@ -213,7 +225,12 @@ std::vector<Rect> drawSegmented(const Canvas& ui, Rect r, const std::vector<std:
             } else if (look != Look::Idle) {
                 fillRounded(ui.cr, option, 24, look == Look::Down ? kControlDown : kControlHover);
             }
-            drawLabel(ui, option, labels[i], kControlSize, on ? kOnAccent : kOptionText, on, on);
+            const Rgb color = on ? kOnAccent : kOptionText;
+            if (style == SegmentedStyle::Compact) {
+                drawCompactLabel(ui, option, labels[i], color);
+            } else {
+                drawLabel(ui, option, labels[i], kControlSize, color, on, on);
+            }
         }
     });
     if (!enabled) hits.assign(hits.size(), Rect {});

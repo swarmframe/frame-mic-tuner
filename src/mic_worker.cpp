@@ -990,7 +990,8 @@ void MicWorker::run() {
             continue;
         }
         const bool retrySettings = settingsRetries > 0 && (!state_.echoKnown || !state_.nsKnown) &&
-                                   state_.readError != MicError::NotInstalled;
+                                   state_.readError != MicError::NotInstalled &&
+                                   state_.readError != MicError::FirstInstallNeedsRestart;
         const bool pollDefaults = !monitor.defaultsReady() || !state_.devices.defaultsKnown || retrySettings;
         if (checkDefaults || (pollDefaults && now >= nextDefaultPoll)) {
             const bool lostMetadata = checkDefaults && !monitor.defaultsReady();

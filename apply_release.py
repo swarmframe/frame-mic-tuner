@@ -19,6 +19,8 @@ import install_shared as shared
 
 
 VALVE_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+FIRST_INSTALL_BOOT = "first-install-boot"
 
 
 def check_install_conflict(home, paths, state_path, state):
@@ -271,10 +273,23 @@ def filters_ready(objects):
                for _, capture in required)
 
 
+def first_install_boot(current, binary):
+    try:
+        boot_id = BOOT_ID.read_text(encoding="ascii").strip()
+        if binary.is_file():
+            with (current / FIRST_INSTALL_BOOT).open(encoding="utf-8") as marker:
+                if marker.readline().strip() != boot_id:
+                    return ""
+    except (OSError, UnicodeError):
+        return ""
+    return boot_id
+
+
 def activate_release(home, paths, release, source, autostart, denoise_changed, journal, destinations, known_destinations):
     store = release.parent
     current = store / "current"
     previous = store / "previous"
+    install_boot_id = first_install_boot(current, destinations[shared.APP])
     unit_dir = paths["config"] / "systemd/user"
     guard = paths["config"] / shared.TRACKER_GUARD
     contrib = source / "contrib"
@@ -322,7 +337,6 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
         link_live_paths(store, destinations, known_destinations)
         policy = stage_tracker(contrib / "wireplumber", paths)
         (release / "90-frame-mic.conf").write_text(policy, encoding="utf-8")
-        sync_release(release)
 
         install_integration(unit_dir / shared.PANEL, panel_text)
         unit_changed = install_integration(unit_dir / shared.FILTER, filter_text)
@@ -340,6 +354,11 @@ def activate_release(home, paths, release, source, autostart, denoise_changed, j
         except (shared.OperationError, ValueError):
             objects = shared.wait_for_graph(lambda _: True, "the running PipeWire graph before activation", timeout=5)
         tracker_active = shared.tracker_ready(objects)
+        if install_boot_id and not tracker_active and policy != shared.NATIVE_POLICY:
+            # Keep the marker in the activated release so rollback and uninstall remove it with that release.
+            fragment = shared.wp_dropin(paths["config"])
+            (release / FIRST_INSTALL_BOOT).write_text(f"{install_boot_id}\n{fragment}", encoding="utf-8")
+        sync_release(release)
         old_release = current.readlink()
         point_to(previous, old_release)
         point_to(current, Path(release.name))

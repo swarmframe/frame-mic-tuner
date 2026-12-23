@@ -142,6 +142,7 @@ struct UiText {
     // ---- 失敗 ----
     const char* errReadSettings;   ///< 設定を読めない（wpctl）
     const char* errNotInstalled;   ///< 切り替えの仕組みが入っていない
+    const char* firstInstallNeedsRestart;
     const char* errReadLinks;      ///< つながりを読めない（pw-link）
     const char* errWriteSettings;  ///< 切り替えに失敗（wpctl）
     const char* errWriteAutostart; ///< 自動起動の切り替えに失敗（systemctl）

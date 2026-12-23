@@ -852,6 +852,7 @@ std::string errorText(MicError error, const UiText& text) {
         case MicError::None: break;
         case MicError::ReadSettings: return text.errReadSettings;
         case MicError::NotInstalled: return text.errNotInstalled;
+        case MicError::FirstInstallNeedsRestart: return text.firstInstallNeedsRestart;
         case MicError::ReadLinks: return text.errReadLinks;
         case MicError::WriteSettings: return text.errWriteSettings;
         case MicError::WriteAutostart: return text.errWriteAutostart;
@@ -1658,7 +1659,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         ui.text(kInnerX, top + 56 + 15, ui.ellipsize(t.gainHint, hintSize, kInnerW), hintSize, rgb(kTextMuted));
     }
 
-    // ノイズ除去: 見出しの行（右に、使えない理由か今の種類の説明）と、3 つから選ぶ切り替え（横いっぱい）。
+    // ノイズ除去: 見出しの行（右に、使えない理由か今の種類の説明）と、5 つから選ぶ切り替え（横いっぱい）。
     // 一定の雑音を消すは、設定がまだ無い（入れたあと Frame を再起動していない）間は押せない
     const bool steadyDisabled = state.steadyMissing;
     const bool advancedDisabled = !state.hasNoiseSelector;
@@ -1709,7 +1710,8 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         if (disabled[i] && part.contains(ui.pointer.x, ui.pointer.y)) modeUi.pointer = {};
     }
     const auto modeHits = frame_ui::drawSegmented(modeUi, modeRect,
-        {t.off, t.nsModeValve, t.nsModeSteady, t.nsModeFftV2, t.nsModeXiphRnn}, selected);
+        {t.off, t.nsModeValve, t.nsModeSteady, t.nsModeFftV2, t.nsModeXiphRnn}, selected, true,
+        frame_ui::SegmentedStyle::Compact);
     for (size_t i = 0; i < actions.size(); ++i) {
         if (!disabled[i]) {
             addButton({actions[i]}, modeHits[i]);
@@ -2314,7 +2316,7 @@ void MicPanel::drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Con
     const MicError error = state.writeError != MicError::None ? state.writeError : state.readError;
     if (error != MicError::None) {
         note = errorText(error, t);
-        noteIsError = true;
+        noteIsError = error != MicError::FirstInstallNeedsRestart;
     } else if (gainNote_ != nullptr) {
         note = gainNote_;
         noteIsError = gainNoteDanger_;

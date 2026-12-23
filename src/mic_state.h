@@ -102,6 +102,7 @@ enum class MicError {
     None,
     ReadSettings,    ///< 設定を読めない（wpctl）
     NotInstalled,    ///< 設定が見つからない（切り替えの仕組みが入っていない）
+    FirstInstallNeedsRestart, ///< The first installation is waiting for a headset restart.
     ReadLinks,       ///< つながりを読めない（pw-link）
     WriteSettings,   ///< 切り替えに失敗（wpctl）
     WriteAutostart,  ///< 自動起動の切り替えに失敗（systemctl）

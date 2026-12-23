@@ -1004,6 +1004,26 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(state["legacy"])
         self.assertEqual(state["releases"], [str(entry.parent)])
         self.assertIn(icon, shared.release_files(entry.parent))
+        marker = self.state_path.parent / "installations/current" / installer.FIRST_INSTALL_BOOT
+        self.assertFalse(marker.exists())
+
+    def test_first_install_restart_marker_follows_the_active_release(self):
+        for path in (self.binary, self.installed, self.denoise, self.dropin):
+            path.unlink()
+        boot_id = self.write(self.home / "boot_id", "install-boot\n")
+        entry = self.fake_release(self.home / "first", "first version")
+        update = self.fake_release(self.home / "update", "new version")
+        marker = self.state_path.parent / "installations/current" / installer.FIRST_INSTALL_BOOT
+
+        with patch.object(installer, "BOOT_ID", boot_id), \
+                patch.object(installer, "stage_tracker", return_value=f"{shared.TRACKER_FEATURE}\n"):
+            self.assertEqual(self.install_package(entry), 0)
+            self.assertEqual(marker.read_text(), f"install-boot\n{self.dropin}")
+            self.assertEqual(self.install_package(update), 0)
+            self.assertEqual(marker.read_text(), f"install-boot\n{self.dropin}")
+            boot_id.write_text("later-boot\n")
+            self.assertEqual(self.install_package(update), 0)
+            self.assertFalse(marker.exists())
 
     def test_install_replaces_legacy_launcher_symlink_with_a_file(self):
         self.record_flat_fork_install()

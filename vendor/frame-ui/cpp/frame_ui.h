@@ -228,17 +228,20 @@ void drawPanelBackground(const Canvas& ui, double w, double h);
 // 部品（描いて、当たり判定を返す。使えない部分の当たり判定は w = h = 0）
 // ============================================================================
 
+enum class SegmentedStyle { Checkmark, Compact };
+
 /**
- * 切り替え（2 つ以上の選択肢を 1 本のカプセルに並べる。選択中はピンク塗り ＋ ✓）。
+ * 切り替え（2 つ以上の選択肢を 1 本のカプセルに並べる。選択中はピンク塗り）。
  * @param ui 描く先
  * @param r 外枠（高さ kControlH）
  * @param labels 選択肢の文言（左から）
  * @param selected 選択中の番号（-1 ならどれも選ばない）
  * @param enabled 使えるか（false なら全体を薄くし、当たり判定は空）
+ * @param style Compact keeps the same label size and position whether selected or not.
  * @return 選択肢ごとの当たり判定（外枠を等分した、高さいっぱいの矩形）
  */
 std::vector<Rect> drawSegmented(const Canvas& ui, Rect r, const std::vector<std::string>& labels, int selected,
-                                bool enabled = true);
+                                bool enabled = true, SegmentedStyle style = SegmentedStyle::Checkmark);
 
 /** 数値の増減の当たり判定。 */
 struct StepperHits {

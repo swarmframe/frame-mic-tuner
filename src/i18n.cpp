@@ -60,14 +60,14 @@ const UiText kEnglish = {
     // Output and mic buttons
     "Output", "Mic", "%d", "Frame speakers", "Speaker", "Frame built-in mic", "Built-in", "%s mic",
     // Tabs
-    "Quick", "Fine-tune",
+    "Simple Mode", "Advanced Mode",
     // Quick
     "When listening on %s",
     "Earphones / headphones", "Frame speakers",
     "Quiet sounds come through", "Keeps speaker sound out of the mic",
     "Echo cancel: off", "Echo cancel: on", "Noise filter: off",
     "%s always uses this setting. It switches automatically when you connect it",
-    "Using the Fine-tune settings now",
+    "Using custom settings",
     "%s connected, so its saved settings are on", "Undo",
     // Fine-tune
     "Echo cancel", "Auto gain", "Noise filter", "Also cuts quiet mouth sounds", "On", "Off",
@@ -104,6 +104,7 @@ const UiText kEnglish = {
     "Autostart is not installed (run ./install.sh)", "Can't read the autostart state",
     // Errors
     "Read failed (wpctl)", "Mic switch is not installed (run ./install.sh, then reboot)",
+    "First installation complete. Restart your Steam Frame before using the app.",
     "Path read failed (pw-link)", "Switch failed (wpctl)", "Autostart change failed (systemctl)",
     "Can't start recording (PipeWire)", "Can't play (PipeWire)", "Can't change the noise filter (pw-cli)",
     "Echo cancel switch failed (wpctl)", "Noise filter switch failed (wpctl)",
@@ -142,7 +143,7 @@ const UiText kSimplifiedChinese = {
     // 声音输出与麦克风
     "声音输出", "麦克风", "%d 个", "Frame 扬声器", "扬声器", "Frame 内置麦克风", "Frame 内置", "%s 的麦克风",
     // 标签页
-    "简单设置", "精细调整",
+    "简单模式", "高级模式",
     // 简单设置
     "%s 的预设",
     "耳机", "Frame 扬声器",
@@ -185,6 +186,7 @@ const UiText kSimplifiedChinese = {
     "重新安装后可设置自启动", "无法读取自启动状态",
     // 错误
     "无法读取设置", "设置不可用，请重新安装并重启 Frame",
+    "首次安装已完成，请重启 Steam Frame 后再使用。",
     "无法读取收音流程", "无法应用设置", "无法更改自启动",
     "无法录音", "无法播放录音", "无法调整自带RNN",
     "无法切换回声消除", "无法切换降噪",
