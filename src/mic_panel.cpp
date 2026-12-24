@@ -1584,7 +1584,7 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
     if (noiseMenuOpen_) drawNoiseModeMenu(ui, t, state, mode, known);
 }
 
-void MicPanel::drawQuick(const frame_ui::Canvas& ui, const UiText& t, const Config& /*config*/, const PanelModel& model,
+void MicPanel::drawQuick(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model,
                          bool echo, bool gain, NoiseMode mode, bool known, const std::string& outputName) {
     const bool ns = mode != NoiseMode::Off;  // プリセットはどちらもノイズ除去オフ（Valve のも、一定の雑音を消すも使わない）
     cairo_t* cr = ui.cr;
@@ -1621,7 +1621,9 @@ void MicPanel::drawQuick(const frame_ui::Canvas& ui, const UiText& t, const Conf
             const Rect tag {tagX, cy - 27 + c * 30, tagW, 24};
             fillRounded(cr, tag, 12, selected ? kOnAccent : kBg);
             if (!selected) strokeRounded(cr, tag, 12, kBorder, 2);
-            ui.text(tag.x + 11, frame_ui::centerBaseline(tag.y, tag.h, 13), tags[c], 13,
+            const bool centerLabel = c == 1 && config.language == Language::Sc;
+            const double labelX = centerLabel ? tag.x + (tag.w - ui.measure(tags[c], 13, true)) / 2 : tag.x + 11;
+            ui.text(labelX, frame_ui::centerBaseline(tag.y, tag.h, 13), tags[c], 13,
                     rgb(selected ? kAccentText : kText), true);
         }
 
