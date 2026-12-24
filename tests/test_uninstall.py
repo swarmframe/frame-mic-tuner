@@ -1813,20 +1813,28 @@ with open(sys.argv[1], "r+b") as source:
         props = {"node.name": "frame-mic-tuner-capture-health", "frame-mic.capture-warm": True,
                  "frame-mic.capture-health": "flowing", "frame-mic.capture-epoch": "4/1/52,53"}
         probe = {"type": "PipeWire:Interface:Node", "info": {"state": "running", "props": props}}
-        self.assertFalse(removal.capture_startup_settled([metadata, probe]))
-        status["value"] = "ready"
-        self.assertFalse(removal.capture_startup_settled([metadata]))
-        self.assertFalse(removal.capture_startup_settled([metadata, probe]))
-        props["frame-mic.capture-epoch"] = epoch["value"]
-        self.assertTrue(removal.capture_startup_settled([metadata, probe]))
-        for result in ("fallback", "disabled"):
+        links = [{"type": "PipeWire:Interface:Link", "info": {"state": "active", "props": {"object.serial": serial}}}
+                 for serial in (61, 62)]
+        self.assertFalse(removal.capture_startup_settled([metadata, probe, *links]))
+        for result in ("ready", "fallback"):
             with self.subTest(result=result):
                 status["value"] = result
-                self.assertTrue(removal.capture_startup_settled([metadata]))
+                props["frame-mic.capture-epoch"] = "4/1/52,53"
+                self.assertFalse(removal.capture_startup_settled([metadata, *links]))
+                self.assertFalse(removal.capture_startup_settled([metadata, probe, *links]))
+                props["frame-mic.capture-epoch"] = epoch["value"]
+                self.assertFalse(removal.capture_startup_settled([metadata, probe, links[0]]))
+                self.assertTrue(removal.capture_startup_settled([metadata, probe, *links]))
+        status["value"] = "bypass"
+        self.assertFalse(removal.capture_startup_settled([metadata, probe, *links]))
+        status["value"] = "disabled"
+        self.assertTrue(removal.capture_startup_settled([metadata]))
         metadata["metadata"].clear()
         self.assertFalse(removal.capture_startup_settled([metadata]))
         legacy_tracker = {"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}}
         self.assertTrue(removal.capture_startup_settled([metadata, legacy_tracker]))
+        metadata["metadata"].append(epoch)
+        self.assertFalse(removal.capture_startup_settled([metadata, legacy_tracker]))
 
     def test_uninstall_removes_plugins_and_unit_without_persistent_settings_metadata(self):
         objects = [obj for obj in self.native_audio_graph()

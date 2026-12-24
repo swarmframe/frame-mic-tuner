@@ -16,6 +16,7 @@ namespace {
 
 constexpr char kHealthKey[] = "frame-mic.capture-health";
 constexpr char kWarmKey[] = "frame-mic.capture-warm";
+constexpr char kProbeRetryKey[] = "frame-mic.capture-probe-retry";
 constexpr char kEpochKey[] = "frame-mic.capture-epoch";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
@@ -134,6 +135,8 @@ struct CaptureProbe {
     CaptureHealth health;
     bool requestedWarm = false;
     bool runningWarm = false;
+    unsigned long long requestedProbeRetry = 0;
+    unsigned long long runningProbeRetry = 0;
     unsigned retryDelay = 0;
     CaptureEpoch requestedEpoch {};
 
@@ -178,6 +181,9 @@ struct CaptureProbe {
                 if (!key || std::string_view(key) == kWarmKey) {
                     probe.requestedWarm = key && value && std::string_view(value) == "true";
                 }
+                if (!key || std::string_view(key) == kProbeRetryKey) {
+                    probe.requestedProbeRetry = key && value ? std::strtoull(value, nullptr, 10) : 0;
+                }
                 if (!key || std::string_view(key) == kEpochKey) {
                     probe.requestedEpoch = {};
                     const std::string_view epoch = value ? value : "";
@@ -198,14 +204,16 @@ struct CaptureProbe {
         filters = nullptr;
         filtersId = PW_ID_ANY;
         requestedWarm = false;
+        requestedProbeRetry = 0;
         requestedEpoch = {};
     }
 
     void update() {
         const auto state = health.stream ? pw_stream_get_state(health.stream, nullptr) : PW_STREAM_STATE_UNCONNECTED;
-        if (runningWarm != requestedWarm || state == PW_STREAM_STATE_ERROR ||
+        const bool retryRequested = requestedWarm && runningProbeRetry != requestedProbeRetry;
+        if (retryRequested || runningWarm != requestedWarm || state == PW_STREAM_STATE_ERROR ||
             state == PW_STREAM_STATE_UNCONNECTED) {
-            if (retryDelay && runningWarm == requestedWarm) {
+            if (retryDelay && !retryRequested && runningWarm == requestedWarm) {
                 --retryDelay;
                 return;
             }
@@ -216,6 +224,7 @@ struct CaptureProbe {
             health.flowing = false;
             health.requestedEpoch = health.publishedEpoch = {};
             runningWarm = requestedWarm;
+            runningProbeRetry = requestedProbeRetry;
             retryDelay = 2000 / kCheckMs;
             if (!connectHealthProbe(core, health, streamListener, runningWarm)) {
                 std::fprintf(stderr, "frame-mic-diag event=filters.capture_probe_unavailable\n");

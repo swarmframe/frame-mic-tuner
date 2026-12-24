@@ -191,12 +191,21 @@ def check_tracker_start(fragment):
 def capture_startup_settled(objects):
     filters = shared.metadata(objects, "filters") or {}
     status = filters.get("frame-mic.capture-status")
+    epoch = filters.get("frame-mic.capture-epoch")
     # Older trackers don't publish capture readiness. Keep their startup behavior.
     if status is None:
-        return shared.tracker_ready(objects)
-    if status in ("disabled", "fallback"):
+        return epoch is None and shared.tracker_ready(objects)
+    if status == "disabled":
         return True
-    if status != "ready" or not (epoch := filters.get("frame-mic.capture-epoch")):
+    if status not in ("ready", "fallback") or not isinstance(epoch, str):
+        return False
+    _, separation, serials = epoch.rpartition("/")
+    if not separation or not serials:
+        return False
+    active_links = {str(shared.node_props(obj).get("object.serial", obj.get("id")))
+                    for obj in objects if obj.get("type") == "PipeWire:Interface:Link"
+                    and obj.get("info", {}).get("state") == "active"}
+    if not active_links.issuperset(serials.split(",")):
         return False
     return any(obj.get("type") == "PipeWire:Interface:Node"
                and obj["info"].get("state") == "running"
@@ -1219,7 +1228,7 @@ def main():
 
     if args.wait_capture_startup:
         try:
-            shared.wait_for_graph(capture_startup_settled, "initial microphone capture readiness", timeout=10)
+            shared.wait_for_graph(capture_startup_settled, "initial microphone capture readiness", timeout=20)
         except (shared.OperationError, ValueError) as error:
             # Leave the audio services running so the tracker can continue to recover.
             shared.log(f"frame-mic-diag level=warning event=filters.startup_unverified detail={error}")
