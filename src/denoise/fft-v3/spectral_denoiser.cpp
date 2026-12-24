@@ -1310,10 +1310,26 @@ void SpectralDenoiserV3::removeWhine() noexcept {
     for (int i = -radius; i <= radius; ++i) spectrum_[k + i] -= weights[i + radius] * line;
 }
 
-void SpectralDenoiserV3::applyTransientGains() noexcept {
+void SpectralDenoiserV3::applyTransientGains(bool possibleHighFrequencyPop) noexcept {
     if (age_ < startupHops_) return;
     Bins powers;
     for (int k = 0; k < bins_; ++k) powers[k] = std::norm(spectrum_[k]);
+    // During a level drop the preceding voice can leave the mask wide open.
+    // A brief burst concentrated above the speech band can then pass at
+    // unity. Measure its shape above the fan and vowel fundamentals.
+    float highFrequencyPop = 0;
+    if (possibleHighFrequencyPop && hop_ * binHz_ >= 16000.0f) {
+        const int firstUpper = static_cast<int>(1600.0f / binHz_) + 1;
+        const int firstRing = static_cast<int>(std::ceil(8500.0f / binHz_));
+        const int lastRing = static_cast<int>(16000.0f / binHz_);
+        float upperPower = 0;
+        float ringPower = 0;
+        for (int k = firstUpper; k <= hop_; ++k) {
+            upperPower += powers[k];
+            if (k >= firstRing && k <= lastRing) ringPower += powers[k];
+        }
+        highFrequencyPop = confidence(ringPower / std::max(upperPower, kPowerFloor), 0.45f, 0.65f);
+    }
     for (int k = 0; k < bins_; ++k) {
         const int left = std::max(0, k - 1);
         const int right = std::min(bins_ - 1, k + 1);
@@ -1324,7 +1340,14 @@ void SpectralDenoiserV3::applyTransientGains() noexcept {
         const float excess = std::max(0.0f, 1.0f - 1.30f * background / std::max(present, kPowerFloor));
         // A localized transient freezes the noise estimator. Interpolate
         // from the last posterior to unity with the unexplained fraction.
-        spectrum_[k] *= gain_[k] + (1.0f - gain_[k]) * excess;
+        float gain = gain_[k] + (1.0f - gain_[k]) * excess;
+        if (highFrequencyPop > 0.0f) {
+            // Lower only the upper bins. The synthesis windows blend
+            // the repair into the adjacent hops.
+            const float reject = highFrequencyPop * confidence(k * binHz_, 6500.0f, 9000.0f);
+            gain -= reject * std::max(0.0f, gain - floorGain_);
+        }
+        spectrum_[k] *= gain;
     }
 }
 
@@ -1570,7 +1593,11 @@ void SpectralDenoiserV3::processFrame() noexcept {
         resetPhaseHistory();
         voicedSupport_ *= 0.93f;
     }
-    if (transient && floorGain_ < 1.0f) applyTransientGains();
+    if (transient && floorGain_ < 1.0f) {
+        const bool possibleHighFrequencyPop = !pop && levelDrop &&
+            upperBandTransient && peakEdges > 0.85f * edgeEnergy;
+        applyTransientGains(possibleHighFrequencyPop);
+    }
     if (energy > 0 && !transient && floorGain_ < 1.0f) {
         for (int k = 0; k < bins_; ++k) spectrum_[k] *= gain_[k];
     }

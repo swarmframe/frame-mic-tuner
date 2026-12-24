@@ -403,7 +403,10 @@ bool needSteadyWrite(const SteadyParams& now, double db, bool onlyIfChanged, con
  */
 void parseSettingsList(const std::string& text, MicState& state);
 
-/** Read the WirePlumber settings without inspecting the PipeWire graph or autostart. */
+/** Parse one PipeWire metadata snapshot containing the live settings and schema. */
+bool parseSettingsDump(const std::string& dump, MicState& state);
+
+/** Read the WirePlumber settings without inspecting audio nodes or autostart. */
 MicState readMicSettings();
 
 /**

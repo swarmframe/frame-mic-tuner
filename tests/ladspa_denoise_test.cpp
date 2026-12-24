@@ -676,6 +676,47 @@ void checkFftIsolatedPop(const char* v2) {
     }
 }
 
+void checkFftVoiceTailPop(const char* v3) {
+    auto bed = whiteNoise(2 * kRate, 0.00015f, 731);
+    double phase = 0;
+    for (int i = 0; i < static_cast<int>(bed.size()); ++i) {
+        const double t = static_cast<double>(i) / kRate;
+        phase += 2 * kPi * (155 + 8 * std::sin(2 * kPi * 2.7 * t)) / kRate;
+        const double envelope = std::clamp(std::min((t - 0.64) / 0.08, (1.34 - t) / 0.12), 0.0, 1.0);
+        bed[i] += 0.0009 * std::sin(2 * kPi * 310 * t) +
+            0.08 * envelope * envelope * (std::sin(phase) + 0.40 * std::sin(2 * phase) +
+                0.21 * std::sin(4 * phase) + 0.16 * std::sin(6 * phase));
+    }
+    const auto clean = process(v3, bed, 137);
+    for (int offset : {0, 127, 255, 256, 384, 511}) {
+        const int start = 137 * 512 + offset;
+        const int length = kRate / 500;
+        for (int frequency : {2100, 12300}) {
+            // Both bursts are below the loud impact detector's threshold.
+            // Only the isolated upper-band ringing should be attenuated.
+            auto input = bed;
+            Audio burst(input.size());
+            for (int i = 0; i < length; ++i) {
+                burst[start + i] = 0.014 * std::sin(2 * kPi * frequency * i / kRate) * std::exp(-i / 14.0);
+                input[start + i] += burst[start + i];
+            }
+            auto output = process(v3, input, 513);
+            require(std::equal(clean.audio.begin(), clean.audio.begin() + start, output.audio.begin()),
+                    "filter changed the preceding speech while repairing a tail pop");
+            for (int i = start; i < start + length; ++i) {
+                output.audio[i + output.delay] -= clean.audio[i + clean.delay];
+            }
+            const double retained = level(burst, output, static_cast<double>(start) / kRate,
+                                          static_cast<double>(start + length) / kRate, true);
+            if (frequency == 12300) {
+                require(retained < -12, "filter retained a quiet high-frequency pop after speech");
+            } else {
+                require(retained > -3, "filter suppressed a quiet mouth click after speech");
+            }
+        }
+    }
+}
+
 void checkFftPopOverVoice(const char* v2) {
     for (const auto& [rate, hop] : {std::pair{8000, 64}, {16000, 128}, {44100, 512},
                                     {48000, 512}, {96000, 1024}, {192000, 2048}}) {
@@ -1040,6 +1081,36 @@ void checkFftColoredNoiseStep(const char* v2) {
     }
 }
 
+void checkFftSoftVoiceDetail(const char* v2) {
+    constexpr double start = 2.0;
+    constexpr double duration = 1.55;
+    auto background = whiteNoise(5 * kRate, 1.0f, 8);
+    shapeNoise(background, 680);
+    setRms(background, 0.0001f);
+    auto detail = whiteNoise(background.size(), 1.0f, 11);
+    shapeNoise(detail, 3100, true);
+    shapeNoise(detail, 3100, true);
+    shapeNoise(detail, 8500);
+    setRms(detail, 0.00022f);
+    auto mix = background;
+    double phase = 0;
+    for (int i = 0; i < duration * kRate; ++i) {
+        const double time = static_cast<double>(i) / kRate;
+        const double envelope = std::min({1.0, time / 0.025, (duration - time) / 0.23});
+        const double modulation = 1.0 + 0.10 * std::sin(2 * kPi * 3.7 * time);
+        phase += 2 * kPi * (139 + 8 * std::sin(2 * kPi * 3 * time)) / kRate;
+        const int sample = static_cast<int>(start * kRate) + i;
+        detail[sample] *= envelope * modulation;
+        mix[sample] += detail[sample] + 0.008 * envelope * modulation *
+            (std::sin(phase) + 0.42 * std::sin(2 * phase) + 0.37 * std::sin(3 * phase) + 0.15 * std::sin(5 * phase));
+    }
+    const auto output = process(v2, mix, 513);
+    require(level(detail, output, 2.55, 3.2, true) > -3,
+            "filter learned the upper-band detail of a sustained soft voice as noise");
+    require(level(background, output, 4.2, 4.8) < -12,
+            "filter left the background open after a soft voice");
+}
+
 void checkFftWeakOnset(const char* v2) {
     auto mix = whiteNoise(5 * kRate, 0.002f, 225);
     const auto shape = whiteNoise(mix.size(), 1.0f, 877);
@@ -1172,12 +1243,14 @@ int main(int argc, char** argv) {
         checkFftReconstruction(argv[2]);
         checkFftStrength(argv[2]);
         const bool fftV3 = argc == 3;
+        if (fftV3) checkFftVoiceTailPop(argv[2]);
         checkStreaming(argv[2], kRate, 1024, 0, fftV3);
         checkStreaming(argv[2], 8000, 128, 0, fftV3);
         checkStreaming(argv[2], 16000, 256, 0, fftV3);
         checkStreaming(argv[2], 44100, 1024, 0, fftV3);
         checkStreaming(argv[2], 96000, 2048, 0, fftV3);
         if (argc == 4) {
+            checkFftSoftVoiceDetail(argv[2]);
             pluginUnderTest = argv[3];
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);

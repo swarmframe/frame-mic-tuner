@@ -71,6 +71,8 @@ local state = {
   source = "",  -- 既定のマイク（default.audio.source の名前）
 }
 local tracker_ready = false
+local ready_metadata
+local policy_generation = 0
 local managers_ready = false
 local route_ready = false
 local route_timer = false
@@ -114,9 +116,21 @@ local metadata_om = ObjectManager {
   }
 }
 
--- エコー除去の予備があるか（SteamOS 20261015 から）
-local function has_fallback ()
-  return filters_om:lookup { Constraint { "node.name", "=", "echo_cancel_fallback_source" } } ~= nil
+local function has_features (object, features)
+  return object:get_active_features () & features == features
+end
+
+local function node_properties (node)
+  if has_features (node, Features.PipewireObject.MINIMAL) then return node.properties end
+end
+
+local function find_metadata (name)
+  for metadata in metadata_om:iterate () do
+    if has_features (metadata, Feature.Proxy.BOUND | Feature.Metadata.DATA) then
+      local props = metadata["global-properties"]
+      if props and props["metadata.name"] == name then return metadata end
+    end
+  end
 end
 
 local VALVE_CAPTURE_STAGES = {
@@ -147,10 +161,8 @@ end
 -- still the current value on the same node and metadata object.
 local order_overrides = {}
 local ORDER_KEY = "filter.smart.after"
-local function put_own_filters (metadata, node, noise_name, own_echo)
-  local props = node.properties
-  local name = props["node.name"]
-  if not VALVE_CAPTURE_STAGES[name] or props["media.class"] ~= "Audio/Source" then return end
+local function put_own_filters (metadata, props, name, noise_name, own_echo)
+  if props["media.class"] ~= "Audio/Source" then return end
   local id = props["object.id"]
   local generation = props["object.serial"] or id
   local current = metadata:find (id, ORDER_KEY)
@@ -206,7 +218,7 @@ end
 
 -- 既定のマイクを読み直す
 local function read_defaults ()
-  local defaults = metadata_om:lookup { Constraint { "metadata.name", "=", "default" } }
+  local defaults = find_metadata ("default")
   state.source = defaults and default_name (defaults, "default.audio.source") or ""
   return defaults
 end
@@ -224,13 +236,13 @@ local function capture_for_source (name)
   return mode and NS_FILTERS[mode].capture or VALVE_CAPTURE_STAGES[name]
 end
 
-local function node_generation (names)
+local function node_generation (live_nodes, names)
   local ids = {}
   for i, name in ipairs (names) do
-    local node = audio_nodes:lookup { Constraint { "node.name", "=", name } }
-    if not node then return nil, name .. ":missing" end
-    if node:get_state () == "error" then return nil, name .. ":error" end
-    ids[i] = node.properties ["object.serial"] or node.properties ["object.id"]
+    local entry = live_nodes[name]
+    if not entry then return nil, name .. ":missing" end
+    if entry.state == "error" then return nil, name .. ":error" end
+    ids[i] = entry.generation
   end
   return table.concat (ids, ":")
 end
@@ -238,16 +250,17 @@ end
 local function recording_routes (defaults)
   local nodes, by_name, by_serial, by_path, inputs = {}, {}, {}, {}, {}
   for node in audio_nodes:iterate () do
-    local props = node.properties
-    local id, name = props ["object.id"], props ["node.name"]
+    local props = node_properties (node)
+    local id, name = props and props ["object.id"], props and props ["node.name"]
     if id and name then
+      local recorder = props ["media.class"] == "Stream/Input/Audio" and props ["node.virtual"] ~= "true"
       local entry = { name = name, group = props ["node.link-group"], id = id,
         serial = props ["object.serial"] or id,
-        recorder = props ["media.class"] == "Stream/Input/Audio" and props ["node.virtual"] ~= "true",
+        recorder = recorder,
         target = props ["target.object"], target_id = props ["node.target"],
         frame_source = name == BUILTIN_SOURCE_LOOPBACK or
             (props ["steamos.mic_filter"] == "true" and capture_for_source (name)),
-        dont_move = props ["node.dont-move"] == "true", node = node }
+        dont_move = props ["node.dont-move"] == "true", running = recorder and node:get_state () == "running" }
       nodes[id] = entry
       by_name[name] = entry
       by_serial[entry.serial] = entry
@@ -256,8 +269,8 @@ local function recording_routes (defaults)
   end
   local ec_playback_linked = false
   for link in links_om:iterate () do
-    local props = link ["global-properties"]
-    local input, output = props ["link.input.node"], props ["link.output.node"]
+    local props = has_features (link, Features.PipewireObject.MINIMAL) and link ["global-properties"]
+    local input, output = props and props ["link.input.node"], props and props ["link.output.node"]
     if input and output then
       local incoming = inputs[input] or {}
       incoming[#incoming + 1] = { source = nodes[output], active = link.state == "active" }
@@ -285,7 +298,7 @@ local function recording_routes (defaults)
           end
         end
       end
-      local running = node.node:get_state () == "running"
+      local running = node.running
       -- A paused Frame link can outlive a switch to a working external input.
       if active_frame or (not active_other and #frame_inputs > 0 and (running or frame_recorders[node.serial])) then
         current[node.serial] = true
@@ -462,8 +475,15 @@ local function watch_recording_route ()
 end
 
 apply_all = function (recording)
-  local metadata = metadata_om:lookup { Constraint { "metadata.name", "=", "filters" } }
-  if metadata == nil then
+  if not managers_ready then return end
+  policy_generation = policy_generation + 1
+  local metadata = find_metadata ("filters")
+  if tracker_ready and ready_metadata ~= metadata then
+    tracker_ready, ready_metadata = false, nil
+    Core.update_properties { ["frame-mic.tracker-ready"] = "false" }
+  end
+  if not metadata then
+    order_overrides = {}
     return
   end
   if recording == nil and state.stream_count > 0 then
@@ -505,10 +525,23 @@ apply_all = function (recording)
   requested_noise, requested_echo, echo_enabled = mode, ec, echo
   local pair = ec
   missing_ec_node, missing_noise_node = nil, nil
-  if ec then pair, missing_ec_node = node_generation (OWN_EC_NODES) end
+  local live_nodes = {}
+  if ec or (recording and filter) then
+    for node in audio_nodes:iterate () do
+      local props = node_properties (node)
+      local name = props and props ["node.name"]
+      local generation = props and (props ["object.serial"] or props ["object.id"])
+      if watched_nodes[name] and generation then
+        live_nodes[name] = { generation = generation, state = node:get_state () }
+      end
+    end
+  end
+  if ec then pair, missing_ec_node = node_generation (live_nodes, OWN_EC_NODES) end
   if pair ~= ec_pair then ec_pair, ec_fallback = pair, false end
   pair = nil
-  if recording and filter then pair, missing_noise_node = node_generation ({ filter.source, filter.capture }) end
+  if recording and filter then
+    pair, missing_noise_node = node_generation (live_nodes, { filter.source, filter.capture })
+  end
   if pair ~= noise_pair then
     noise_pair, noise_fallback = pair, false
     noise_retry_used, noise_ready_checks = false, 0
@@ -531,74 +564,88 @@ apply_all = function (recording)
     route_timer = true
     Core.timeout_add (250, watch_recording_route)
   end
-  local fallback = has_fallback ()
+  local live_filters, fallback = {}, false
+  for node in filters_om:iterate () do
+    local props = node_properties (node)
+    local name, id = props and props ["node.name"], props and props ["object.id"]
+    if id and managed_filter (name) then live_filters[id] = { name = name, props = props } end
+    fallback = fallback or name == "echo_cancel_fallback_source"
+  end
+  for id in pairs (order_overrides) do
+    if not live_filters[id] then order_overrides[id] = nil end
+  end
   local enable = {}
   -- Disable the previous route before changing its order or enabling the new one.
-  for node in filters_om:iterate () do
-    local name = node.properties ["node.name"] or ""
-    if managed_filter (name) then
-      local id = node.properties ["object.id"]
-      local enabled = node_enabled (name, mode, fallback)
-      if enabled then
-        table.insert (enable, id)
-      else
-        set_disabled (metadata, id, "true")
-      end
-      if expected then
-        expected[id] = enabled and "false" or "true"
-        has_capture_filter = has_capture_filter or name == "echo_cancel_source" or name == "dsp_source"
-      end
+  for id, entry in pairs (live_filters) do
+    local name = entry.name
+    local enabled = node_enabled (name, mode, fallback)
+    if enabled then
+      enable[#enable + 1] = id
+    else
+      set_disabled (metadata, id, "true")
+    end
+    if expected then
+      expected[id] = enabled and "false" or "true"
+      has_capture_filter = has_capture_filter or name == "echo_cancel_source" or name == "dsp_source"
     end
   end
   local noise_name = recording and selected_ns and NS_FILTERS[mode].name
-  for node in filters_om:iterate () do
-    local name = node.properties ["node.name"] or ""
+  for _, entry in pairs (live_filters) do
+    local name = entry.name
     if VALVE_CAPTURE_STAGES[name] then
       local enabled = node_enabled (name, mode, fallback)
-      put_own_filters (metadata, node, enabled and noise_name, enabled and selected_ec)
+      put_own_filters (metadata, entry.props, name, enabled and noise_name, enabled and selected_ec)
     end
   end
   for _, id in ipairs (enable) do
     set_disabled (metadata, id, "false")
   end
-  if has_capture_filter and managers_ready and (not recording or route_ready) then
+  if has_capture_filter and (not recording or route_ready) then
     -- PipeWire と同期してから、書いた値をノードごとに読み返す。
+    local generation = policy_generation
     Core.sync (function (error)
-      if error or tracker_ready or (state.frame_capture and not route_ready) then return end
+      if error or tracker_ready or generation ~= policy_generation or find_metadata ("filters") ~= metadata or
+          (state.frame_capture and not route_ready) then return end
       for node_id, disabled in pairs (expected) do
         if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
       end
       Core.update_properties { ["frame-mic.tracker-ready"] = "true" }
-      tracker_ready = true
+      tracker_ready, ready_metadata = true, metadata
       Log.notice ("frame-mic-diag level=notice event=tracker.ready stage=metadata_readback")
     end)
   end
 end
 
+local graph_dirty = false
+local function mark_graph_dirty ()
+  graph_dirty = true
+  policy_generation = policy_generation + 1
+end
+local function apply_graph_changes ()
+  if not graph_dirty then return end
+  graph_dirty = false
+  apply_all ()
+end
+
 local function watch_filter_node (_, node)
-  local name = node.properties ["node.name"]
+  local props = node_properties (node)
+  local name = props and props ["node.name"]
   if not watched_nodes[name] then return end
   node:connect ("state-changed", function (_, old, new)
     if old == "error" or new == "error" then apply_all () end
   end)
-  apply_all ()
+  mark_graph_dirty ()
 end
 audio_nodes:connect ("object-added", watch_filter_node)
-audio_nodes:connect ("object-removed", function (_, node)
-  if watched_nodes[node.properties ["node.name"]] then apply_all () end
-end)
-
-filters_om:connect ("object-added", function (_, node)
-  if managed_filter (node.properties ["node.name"]) then apply_all () end
-end)
--- 自動音量調整なしのエコー除去のプロセスが止まったら、Valve の本体に戻す
-filters_om:connect ("object-removed", function (_, node)
-  order_overrides[node.properties ["object.id"]] = nil
-  if managed_filter (node.properties ["node.name"]) then apply_all () end
-end)
-metadata_om:connect ("object-added", function ()
-  apply_all ()
-end)
+-- Proxies may already have lost their info during removal. Reconcile the
+-- remaining objects after the manager has processed the graph changes.
+audio_nodes:connect ("object-removed", mark_graph_dirty)
+audio_nodes:connect ("objects-changed", apply_graph_changes)
+for _, manager in ipairs ({ filters_om, metadata_om }) do
+  manager:connect ("object-added", mark_graph_dirty)
+  manager:connect ("object-removed", mark_graph_dirty)
+  manager:connect ("objects-changed", apply_graph_changes)
+end
 
 local subscription = Settings.subscribe ("frame-mic.*", function (_, key)
   if key == DEFERRED_KEY then return end
@@ -644,7 +691,8 @@ local streams_om = ObjectManager {
 local function read_streams ()
   local count = 0
   for node in streams_om:iterate () do
-    if node.properties ["node.virtual"] ~= "true" then
+    local props = node_properties (node)
+    if props and props ["node.virtual"] ~= "true" then
       count = count + 1
     end
   end

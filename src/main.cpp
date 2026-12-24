@@ -591,11 +591,12 @@ std::string describeNsParams(const NsParams& ns) {
  * @param p 値
  * @return 例:「消す強さ 20 dB（frame_mic_denoise_capture の id 88）」
  */
-std::string describeSteadyParams(const SteadyParams& p) {
-    if (!p.nodeKnown) return std::string(kSteadyNodeName) + " が見つかりません（" + kDenoiseServiceName + " が動いていない）";
+std::string describeSteadyParams(const SteadyParams& p, NoiseMode mode) {
+    const char* node = noisePluginNode(mode);
+    if (!p.nodeKnown) return std::string(node) + " が見つかりません（" + kDenoiseServiceName + " が動いていない）";
     char text[160];
     std::snprintf(text, sizeof(text), "消す強さ %s（%s の id %d）",
-                  p.dbKnown ? (std::to_string(static_cast<int>(std::lround(p.db))) + " dB").c_str() : "?", kSteadyNodeName,
+                  p.dbKnown ? (std::to_string(static_cast<int>(std::lround(p.db))) + " dB").c_str() : "?", node,
                   p.nodeId);
     return text;
 }
@@ -639,7 +640,7 @@ void logState(const MicState& state) {
                  "[マイク] 表示を更新: エコー除去 %s・自動音量調整 %s・ノイズ除去 %s（%s）・一定の雑音を消す %s（%s）・%s・%s・%s・自動起動 %s%s%s\n",
                  onOff(state.echoKnown, state.echo), gainValueText(state, "オン", "オフ").c_str(), onOff(state.nsKnown, state.ns),
                  describeNsParams(ns).c_str(), steadyValueText(state, "オン", "オフ").c_str(),
-                 describeSteadyParams(state.steadyParams).c_str(),
+                 describeSteadyParams(state.steadyParams, state.noiseMode()).c_str(),
                  !state.linksKnown ? "使用中か不明" : (state.inUse ? "使用中" : "未使用"),
                  !state.muteKnown ? "ミュート不明" : (state.muted ? "ミュート中" : "ミュートなし"),
                  describeChain(state).c_str(), autostartName(state.autostart), error != MicError::None ? "・失敗: " : "",
@@ -727,7 +728,7 @@ void printState(const MicState& state) {
     }
     std::printf("SteamOS RNN: %s\n", describeNsParams(state.nsParams).c_str());
     if (isFft(state.noiseMode()) || !state.hasNoiseSelector) {
-        std::printf("FFT: %s\n", describeSteadyParams(state.steadyParams).c_str());
+        std::printf("FFT: %s\n", describeSteadyParams(state.steadyParams, state.noiseMode()).c_str());
     }
     if (state.echoKnown && state.nsKnown) {
         // プリセット: イヤホン = エコー除去オフ・ノイズ除去オフ、スピーカー = エコー除去オン（自動音量調整オン）・ノイズ除去オフ
@@ -1381,6 +1382,10 @@ int runSelfTest() {
            parseSettingValue("Value: true (Saved: true)\n", value) && value);
     expect("wpctl: 「Setting '...' not found」→ 読めない",
            !parseSettingValue("Setting 'frame-mic.echo-cancel' not found\n", value));
+    expect("wpctl: an invalid boolean is not accepted", !parseSettingValue("Value: truebroken\n", value));
+    expect("wpctl: a missing value cannot come from the next setting",
+           !parseSettingFromList("- Id: frame-mic.echo-cancel\n- Name: another-setting\n  Value: true\n",
+                                 kEchoCancelKey, value));
     const std::string list =
         "Settings:\n\n- Id: frame-mic.echo-cancel\n  Value: false\t[Saved: false]\n\n"
         "- Id: frame-mic.noise-suppression\n  Default: false\n  Value: true\t[Saved: true]\n";
@@ -1449,6 +1454,52 @@ int runSelfTest() {
                           from040Off);
         expect("wpctl: 0.4.0 で一定の雑音を消すをオンにしたまま → オフに書く印、オフなら印なし、再起動後は印なし",
                from040.steadyLeftOn && !from040Off.steadyLeftOn && from040Off.steadyMissing && !withSteady.steadyLeftOn);
+    }
+
+    {
+        const std::string dump = R"([
+            {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"persistent-sm-settings"},"metadata":[
+                {"subject":0,"key":"frame-mic.noise-mode","value":3}]},
+            {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"schema-sm-settings"},"metadata":[
+                {"subject":0,"key":"frame-mic.echo-cancel","value":{"default":true}},
+                {"subject":0,"key":"frame-mic.noise-suppression","value":{"default":true}},
+                {"subject":0,"key":"frame-mic.auto-gain","value":{"default":true}},
+                {"subject":0,"key":"frame-mic.noise-mode","value":{"max":6}},
+                {"subject":0,"key":"frame-mic.noise-trial","value":{"max":6}},
+                {"subject":0,"key":"frame-mic.noise-deferred","value":{"max":6}}]},
+            {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"sm-settings"},"metadata":[
+                {"subject":0,"key":"frame-mic.echo-cancel","value":true},
+                {"subject":0,"key":"frame-mic.noise-suppression","value":false},
+                {"subject":0,"key":"frame-mic.auto-gain","value":false},
+                {"subject":0,"key":"frame-mic.noise-mode","value":6},
+                {"subject":0,"key":"frame-mic.noise-trial","value":0},
+                {"subject":0,"key":"frame-mic.noise-deferred","value":6}]}])";
+        MicState snapshot;
+        expect("PipeWire metadata: live values, schema bounds and deferred state",
+               parseSettingsDump(dump, snapshot) && snapshot.readError == MicError::None && snapshot.echo &&
+                   snapshot.nsKnown && !snapshot.ns && snapshot.gainKnown && !snapshot.gain &&
+                   snapshot.noiseMode() == NoiseMode::FftV3 && snapshot.noiseRoute == NoiseRoute::Deferred &&
+                   snapshot.noiseSchemaFor(NoiseMode::FftV3) == NoiseSchema::Supported);
+        std::string incomplete = dump;
+        const std::string gain = R"({"subject":0,"key":"frame-mic.auto-gain","value":false},)";
+        incomplete.erase(incomplete.find(gain), gain.size());
+        expect("PipeWire metadata: an advertised setting missing its live value invalidates the snapshot",
+               !parseSettingsDump(incomplete, snapshot) && snapshot.gainKnown && !snapshot.gain);
+        expect("PipeWire metadata: absent registries do not look like a missing installation",
+               !parseSettingsDump("[]", snapshot));
+        expect("PipeWire metadata: both ready registries without Frame keys confirm no settings installed",
+               parseSettingsDump(R"([
+                   {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"schema-sm-settings"},"metadata":[]},
+                   {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"sm-settings"},"metadata":[]}])",
+                   snapshot) && snapshot.readError == MicError::NotInstalled);
+
+        SteadyParams params;
+        params.nodeKnown = true;
+        params.nodeId = 114;
+        expect("FFT status identifies the selected plugin capture node",
+               describeSteadyParams(params, NoiseMode::FftV2).find("frame_mic_fft_v2_capture") != std::string::npos &&
+               describeSteadyParams(params, NoiseMode::FftV3).find("frame_mic_fft_v3_capture") != std::string::npos &&
+               describeSteadyParams(params, NoiseMode::FftLegacy).find(kSteadyNodeName) != std::string::npos);
     }
 
     // systemctl --user is-enabled の出力

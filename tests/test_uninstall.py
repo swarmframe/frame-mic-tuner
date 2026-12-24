@@ -1291,6 +1291,38 @@ with open(sys.argv[1], "r+b") as source:
             self.assertEqual(self.install_package(manual), 0)
             self.assertFalse(marker.exists())
 
+    def test_panel_update_keeps_the_live_filter_through_activation_and_rollback(self):
+        self.record_flat_fork_install()
+        old = self.fake_release(self.home / "old", "old version")
+        update = self.fake_release(self.cache.parent / "update/2/files", "panel update")
+        self.assertEqual(self.install_package(old), 0)
+        boot = self.write(self.home / "boot_id", "update-boot\n")
+        current = self.state_path.parent / "installations/current"
+        launcher = self.paths["data"] / f"applications/{shared.APP}.desktop"
+        atomic_write = shared.atomic_write
+        self.filter_active = True
+        self.system_calls.clear()
+
+        def fail_launcher(path, *args, **kwargs):
+            if path == launcher:
+                raise OSError("launcher write failed")
+            atomic_write(path, *args, **kwargs)
+
+        with patch.object(installer, "BOOT_ID", boot), \
+                patch.object(installer, "stage_tracker", return_value=f"{shared.TRACKER_FEATURE}\n"):
+            with patch.object(shared, "atomic_write", fail_launcher), self.assertRaisesRegex(
+                    OSError, "launcher write failed"):
+                self.install_package(update)
+            self.assertEqual(self.binary.read_text(), "old version")
+            self.assertFalse((current / installer.PANEL_UPDATE_BOOT).exists())
+            self.assertEqual(self.install_package(update), 0)
+
+        self.assertEqual(self.binary.read_text(), "panel update")
+        self.assertEqual((current / installer.PANEL_UPDATE_BOOT).read_text(), "update-boot\n")
+        self.assertTrue(self.filter_active)
+        for action in ("start", "stop", "restart"):
+            self.assertNotIn((action, shared.FILTER), self.system_calls)
+
     def test_install_replaces_legacy_launcher_symlink_with_a_file(self):
         self.record_flat_fork_install()
         old = self.fake_release(self.home / "old", "old version")

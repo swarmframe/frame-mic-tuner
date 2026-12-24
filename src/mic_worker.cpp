@@ -719,8 +719,10 @@ void MicWorker::run() {
     Clock::time_point nextApplyTry = Clock::now();
     Clock::time_point nextDevices = Clock::now();
     Clock::time_point nextDefaultPoll = after(kDefaultPollSec);
+    Clock::time_point nextSettingsPoll = nextDefaultPoll;
     bool initial = true;  // 始めた直後に 1 回、設定と一覧をまとめて読む（メインが今の出口の設定をかけるため）
-    int settingsRetries = 10;  // 始めた直後に設定を読めなかったときに、既定を見るついでに読み直す残りの回数
+    constexpr int settingsRetryLimit = 10;
+    int settingsRetries = settingsRetryLimit;
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_) {
         lock.unlock();
@@ -956,7 +958,12 @@ void MicWorker::run() {
             continue;
         }
         const Clock::time_point now = Clock::now();
-        if (initial || refreshNow_ || (active_ && now >= nextRefresh)) {
+        const bool settingsReady = state_.echoKnown && state_.nsKnown;
+        if (settingsReady) settingsRetries = settingsRetryLimit;
+        const bool retrySettings = settingsRetries > 0 && !settingsReady &&
+                                   state_.readError != MicError::FirstInstallNeedsRestart;
+        const bool settingsRetryDue = retrySettings && now >= nextSettingsPoll;
+        if (initial || refreshNow_ || (active_ && now >= nextRefresh) || settingsRetryDue) {
             // 自動起動の状態（systemctl）はめったに変わらないので、開いた直後と 5 秒おきだけ読む。
             // 出口とマイクの一覧（pw-dump）は、開いた直後と 5 秒おき・頼まれたとき
             const bool withAutostart = initial || refreshNow_ || now >= nextAutostart;
@@ -985,6 +992,8 @@ void MicWorker::run() {
             fresh.writeError = state_.writeError;  // 書き込みの失敗は、次に書き込みが成功するまで出しておく
             store(fresh);
             nextRefresh = after(kRefreshSec);
+            nextSettingsPoll = after(kDefaultPollSec);
+            if (settingsRetryDue) --settingsRetries;
             continue;
         }
         if (devicesNow_) {
@@ -1000,10 +1009,7 @@ void MicWorker::run() {
             nextDefaultPoll = after(kDefaultPollSec);
             continue;
         }
-        const bool retrySettings = settingsRetries > 0 && (!state_.echoKnown || !state_.nsKnown) &&
-                                   state_.readError != MicError::NotInstalled &&
-                                   state_.readError != MicError::FirstInstallNeedsRestart;
-        const bool pollDefaults = !monitor.defaultsReady() || !state_.devices.defaultsKnown || retrySettings;
+        const bool pollDefaults = !monitor.defaultsReady() || !state_.devices.defaultsKnown;
         if (checkDefaults || (pollDefaults && now >= nextDefaultPoll)) {
             const bool lostMetadata = checkDefaults && !monitor.defaultsReady();
             checkDefaults = false;
@@ -1024,10 +1030,8 @@ void MicWorker::run() {
             }
             const bool sameNames = sink == known.defaultSinkName && source == known.defaultSourceName;
             const bool same = known.defaultsKnown && sameNames;
-            if (!same || retrySettings) {
-                if (same) {
-                    --settingsRetries;
-                } else if (!sameNames) {
+            if (!same) {
+                if (!sameNames) {
                     diagnosticLog(LOG_NOTICE, "event=mic.default_changed output=%s input=%s",
                                   sink.empty() ? "none" : sink.c_str(), source.empty() ? "none" : source.c_str());
                 }
@@ -1127,6 +1131,7 @@ void MicWorker::run() {
         }
         Clock::time_point wakeAt = monitor.nextWake();
         if (pollDefaults) wakeAt = std::min(wakeAt, nextDefaultPoll);
+        if (retrySettings) wakeAt = std::min(wakeAt, nextSettingsPoll);
         if (active_) wakeAt = std::min(wakeAt, nextRefresh);
         if (applyPending) wakeAt = std::min(wakeAt, nextApplyTry);
         if (retryNoise) wakeAt = std::min(wakeAt, nextNoiseTry);

@@ -229,7 +229,7 @@ def restore_activation(journal):
     # meant activation had started. New journals also cover the migration.
     activated = (installed_current == {"target": rollback["release"]} if "release" in rollback
                  else installed_current != previous_current)
-    if not rollback["filter_may_have_changed"] and activated:
+    if not rollback.get("filter_change_tracked") and not rollback["filter_may_have_changed"] and activated:
         rollback["filter_may_have_changed"] = True
         shared.write_state(journal, rollback)
     shared.log("Restoring the installation before the interrupted or failed activation.")
@@ -317,6 +317,7 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
         "paths": {str(path): saved_path(path) for path in
                   (current, previous, guard, unit_dir / shared.PANEL, unit_dir / shared.FILTER, *enable_links)},
         "filter_was_active": active.returncode == 0,
+        "filter_change_tracked": True,
         "filter_may_have_changed": False,
     }
     # A first install can publish links whose targets only exist after activation.
@@ -349,13 +350,17 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
             if status != "enabled":
                 raise shared.OperationError(f"{unit} did not become enabled ({status or 'unknown'}).")
 
-        # A read failure does not tell us whether the running tracker is ready.
-        # Keep the previous release and its running filter if we cannot check.
-        try:
-            objects = shared.graph()
-        except (shared.OperationError, ValueError):
-            objects = shared.wait_for_graph(lambda _: True, "the running PipeWire graph before activation", timeout=5)
-        tracker_active = shared.tracker_ready(objects)
+        # The headset reloads the WirePlumber tracker at boot. Keep all running
+        # filter nodes intact while the old tracker is still in charge.
+        defer_filters = bool(boot_id and update_pending)
+        tracker_active = False
+        if not defer_filters or (first_install and policy != shared.NATIVE_POLICY):
+            # A read failure does not tell us whether the running tracker is ready.
+            try:
+                objects = shared.graph()
+            except (shared.OperationError, ValueError):
+                objects = shared.wait_for_graph(lambda _: True, "the running PipeWire graph before activation", timeout=5)
+            tracker_active = shared.tracker_ready(objects)
         # Keep restart markers in the release so they follow activation and rollback.
         if boot_id and first_install and not tracker_active and policy != shared.NATIVE_POLICY:
             fragment = shared.wp_dropin(paths["config"])
@@ -366,16 +371,19 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
         old_release = current.readlink()
         point_to(previous, old_release)
         point_to(current, Path(release.name))
-        rollback["filter_may_have_changed"] = True
-        shared.write_state(journal, rollback)
-        if tracker_active:
-            shared.systemctl("restart" if unit_changed or denoise_changed else "start", shared.FILTER)
-            shared.systemctl("is-active", "--quiet", shared.FILTER)
-            shared.wait_for_graph(filters_ready, f"the {shared.FILTER} PipeWire nodes", timeout=5)
+        if defer_filters:
+            shared.log("The updated microphone filters will load after restarting the headset.")
         else:
-            shared.systemctl("stop", shared.FILTER)
-            if policy == shared.NATIVE_POLICY:
-                shared.log("Custom noise removal is unavailable with the SteamOS microphone tracker.")
+            rollback["filter_may_have_changed"] = True
+            shared.write_state(journal, rollback)
+            if tracker_active:
+                shared.systemctl("restart" if unit_changed or denoise_changed else "start", shared.FILTER)
+                shared.systemctl("is-active", "--quiet", shared.FILTER)
+                shared.wait_for_graph(filters_ready, f"the {shared.FILTER} PipeWire nodes", timeout=5)
+            else:
+                shared.systemctl("stop", shared.FILTER)
+                if policy == shared.NATIVE_POLICY:
+                    shared.log("Custom noise removal is unavailable with the SteamOS microphone tracker.")
         launcher = destinations[desktop]
         shared.durable_mkdir(launcher.parent)
         shared.atomic_write(launcher, (release / desktop).read_text(encoding="utf-8"), mode=0o644)

@@ -8,6 +8,8 @@ local settings = {
 function Interest (value) return value end
 Constraint, EventInterest = Interest, Interest
 function SimpleEventHook () return { register = function () end } end
+Feature = { Proxy = { BOUND = 1 }, Metadata = { DATA = 1 << 16 } }
+Features = { PipewireObject = { MINIMAL = 1 | (1 << 4) } }
 local messages = {}
 local function log (message) messages[#messages + 1] = message end
 Log = { warning = log, notice = log }
@@ -32,15 +34,16 @@ function ObjectManager ()
     for _, object in pairs (self.objects) do coroutine.yield (object) end
   end) end
   function manager:add (id, object)
+    function object:get_active_features () return self.features or -1 end
     self.objects[id] = object
     if self.callbacks["object-added"] then self.callbacks["object-added"] (self, object) end
-    if self.callbacks["objects-changed"] then self.callbacks["objects-changed"] () end
+    if self.callbacks["objects-changed"] then self.callbacks["objects-changed"] (self) end
   end
   function manager:remove (id)
     local object = self.objects[id]
     self.objects[id] = nil
     if self.callbacks["object-removed"] then self.callbacks["object-removed"] (self, object) end
-    if self.callbacks["objects-changed"] then self.callbacks["objects-changed"] () end
+    if self.callbacks["objects-changed"] then self.callbacks["objects-changed"] (self) end
   end
   managers[#managers + 1] = manager
   return manager
@@ -101,6 +104,7 @@ local function add_metadata (name)
   stores[name] = values
   metadata:add (name, {
     properties = { ["metadata.name"] = name },
+    ["global-properties"] = { ["metadata.name"] = name },
     find = function (_, id, key) return values[id] and values[id][key] end,
     set = function (_, id, key, _, value)
       values[id] = values[id] or {}
@@ -172,6 +176,9 @@ for _, name in ipairs ({ "idle-default", "idle-targeted" }) do
   audio:remove (ids[name])
 end
 
+local departing = audio.objects[ids.frame_mic_ec_sink]
+departing.features = 0
+departing.properties = setmetatable ({}, { __index = function () error ("read a removed proxy") end })
 audio:remove (ids.frame_mic_ec_sink)
 filters:remove (ids.frame_mic_ec_sink)
 assert (not enabled ("frame_mic_ec_source") and enabled ("echo_cancel_source"), "missing EC sink must fall back")
@@ -402,3 +409,24 @@ advance (1250)
 assert (not enabled ("eq_source") and not enabled ("ns_source") and not enabled ("echo_cancel_sink"),
     "an old Frame link must not keep the built-in filters active after switching inputs")
 assert (#messages == before_switch_messages, "a paused Frame link must not trigger fallback on a live external input")
+
+-- Sync replies for replaced metadata or obsolete graph generations cannot
+-- publish readiness. The current generation can still publish it.
+local replies = {}
+Core.sync = function (cb) replies[#replies + 1] = cb end
+metadata:remove ("filters")
+assert (ready == "false", "losing filter metadata invalidates readiness")
+add_metadata ("filters")
+local old_reply = replies[#replies]
+assert (old_reply and ready == "false")
+metadata:remove ("filters")
+old_reply ()
+assert (ready == "false", "a removed metadata object cannot publish readiness")
+add_metadata ("filters")
+local earlier_reply = replies[#replies]
+set ("frame-mic.noise-mode", 1)
+assert (replies[#replies] ~= earlier_reply)
+earlier_reply ()
+assert (ready == "false", "an obsolete filter policy cannot publish readiness")
+replies[#replies] ()
+assert (ready == "true", "the current metadata and graph have been confirmed")

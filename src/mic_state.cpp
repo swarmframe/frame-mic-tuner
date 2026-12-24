@@ -10,6 +10,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <tuple>
 
 namespace {
 
@@ -134,12 +136,13 @@ bool parseSettingValue(const std::string& text, bool& value) {
     // "Value: true (Saved: true)" の形。一覧表示（wpctl settings）の "Value: true\t[Saved: true]" でも読める
     const size_t pos = text.find("Value: ");
     if (pos == std::string::npos) return false;
-    const std::string rest = text.substr(pos + 7);
-    if (startsWith(rest, "true")) {
+    const std::string_view rest = std::string_view(text).substr(pos + 7);
+    const std::string_view token = rest.substr(0, rest.find_first_of(" \t\r\n"));
+    if (token == "true") {
         value = true;
         return true;
     }
-    if (startsWith(rest, "false")) {
+    if (token == "false") {
         value = false;
         return true;
     }
@@ -153,7 +156,8 @@ std::string settingEntry(const std::string& text, const std::string& key) {
         const std::string marker = std::string(prefix) + key + "\n";
         const size_t begin = text.find(marker);
         if (begin == std::string::npos) continue;
-        const size_t end = text.find(std::string("\n") + prefix, begin + marker.size());
+        const size_t end = std::min(text.find("\n- Id: ", begin + marker.size() - 1),
+                                    text.find("\n- Name: ", begin + marker.size() - 1));
         return text.substr(begin, end == std::string::npos ? end : end - begin);
     }
     return {};
@@ -560,20 +564,9 @@ Autostart parseAutostart(const std::string& text) {
     return Autostart::Unknown;  // masked・static など（このアプリでは使わない形）
 }
 
-void parseSettingsList(const std::string& text, MicState& state) {
-    const std::string mode = settingEntry(text, kNoiseModeKey);
-    const std::string trial = settingEntry(text, kNoiseTrialKey);
-    state.noiseSelection = 0;
-    state.hasNoiseSelector = parseNoiseSelection(mode, state.noiseSelection);
-    state.noiseModeMax = parseNoiseMax(mode);
-    int trialSelection = 0;
-    state.hasNoiseTrial = parseNoiseSelection(trial, trialSelection);
-    state.noiseTrialMax = parseNoiseMax(trial);
-    state.echoKnown = parseSettingFromList(text, kEchoCancelKey, state.echo);
-    state.nsKnown = parseSettingFromList(text, kNoiseSuppressionKey, state.ns);
-    state.steadyKnown = parseSettingFromList(text, kSteadyNoiseKey, state.steady);
+namespace {
+void finishMicSettings(MicState& state, int deferred) {
     if (!state.steadyKnown) state.steady = false;
-    state.gainKnown = parseSettingFromList(text, kAutoGainKey, state.gain);
     if (!state.gainKnown) state.gain = true;
     // 一定の雑音を消す・自動音量調整だけが無い = 入れたあと Frame をまだ再起動していない（WirePlumber が前の
     // 90-frame-mic.conf のまま）。ほかの 2 つは使えるので、失敗にはしない
@@ -589,13 +582,121 @@ void parseSettingsList(const std::string& text, MicState& state) {
         state.steady = false;
     }
     state.steadyMissing = state.echoKnown && state.nsKnown && !state.steadyKnown;
+    state.noiseRoute = deferred == static_cast<int>(state.noiseMode()) ? NoiseRoute::Deferred : NoiseRoute::Unknown;
+    state.readError = state.echoKnown && state.nsKnown ? MicError::None : MicError::NotInstalled;
+}
+
+using SettingsEntries = std::map<std::string, const JsonValue*>;
+
+bool collectSettingsEntries(const JsonValue& metadata, SettingsEntries& entries) {
+    const JsonValue* rows = metadata.get("metadata");
+    if (!rows || rows->type != JsonValue::Type::Array) return false;
+    for (const JsonValue& row : rows->items) {
+        const JsonValue* subject = row.get("subject");
+        const JsonValue* key = row.get("key");
+        const JsonValue* value = row.get("value");
+        if (subject && subject->isNumber() && subject->number == 0 && key && key->isString() &&
+            startsWith(key->text, "frame-mic.") && (!value || !entries.emplace(key->text, value).second)) return false;
+    }
+    return true;
+}
+
+const JsonValue* settingValue(const SettingsEntries& entries, const char* key) {
+    const auto found = entries.find(key);
+    return found == entries.end() ? nullptr : found->second;
+}
+
+bool readSettingsBool(const SettingsEntries& entries, const char* key, bool& result) {
+    const auto* value = settingValue(entries, key);
+    if (!value || !value->isBool()) return false;
+    result = value->boolean;
+    return true;
+}
+
+std::optional<int> settingsInt(const JsonValue* value) {
+    if (!value || !value->isNumber() || value->number < 0 || value->number > INT_MAX ||
+        std::trunc(value->number) != value->number) return std::nullopt;
+    return static_cast<int>(value->number);
+}
+
+bool readSettingsSelection(const SettingsEntries& entries, const char* key, int& result) {
+    const auto value = settingsInt(settingValue(entries, key));
+    if (!value || *value > kMaxNoiseSelection - '0') return false;
+    result = *value;
+    return true;
+}
+}  // namespace
+
+void parseSettingsList(const std::string& text, MicState& state) {
+    const std::string mode = settingEntry(text, kNoiseModeKey);
+    const std::string trial = settingEntry(text, kNoiseTrialKey);
+    state.noiseSelection = 0;
+    state.hasNoiseSelector = parseNoiseSelection(mode, state.noiseSelection);
+    state.noiseModeMax = parseNoiseMax(mode);
+    int trialSelection = 0;
+    state.hasNoiseTrial = parseNoiseSelection(trial, trialSelection);
+    state.noiseTrialMax = parseNoiseMax(trial);
+    state.echoKnown = parseSettingFromList(text, kEchoCancelKey, state.echo);
+    state.nsKnown = parseSettingFromList(text, kNoiseSuppressionKey, state.ns);
+    state.steadyKnown = parseSettingFromList(text, kSteadyNoiseKey, state.steady);
+    state.gainKnown = parseSettingFromList(text, kAutoGainKey, state.gain);
     int deferred = 0;
     state.hasNoiseDeferral = parseNoiseSelection(settingEntry(text, kNoiseDeferredKey), deferred);
-    state.noiseRoute = deferred == static_cast<int>(state.noiseMode()) ? NoiseRoute::Deferred : NoiseRoute::Unknown;
-    if (!state.echoKnown || !state.nsKnown) {
-        // 一覧に無い = WirePlumber に frame-mic-tracker と 90-frame-mic.conf が入っていない
-        state.readError = MicError::NotInstalled;
+    finishMicSettings(state, deferred);
+}
+
+bool parseSettingsDump(const std::string& dump, MicState& state) {
+    JsonValue root;
+    std::string error;
+    if (!parseJson(dump, root, error) || root.type != JsonValue::Type::Array) return false;
+    const JsonValue* live = nullptr;
+    const JsonValue* schema = nullptr;
+    for (const auto& object : root.items) {
+        const auto* type = object.get("type");
+        const auto* props = object.get("props");
+        const auto* name = props ? props->get("metadata.name") : nullptr;
+        if (!type || type->text != "PipeWire:Interface:Metadata" || !name) continue;
+        if (name->text == "sm-settings") {
+            if (live) return false;
+            live = &object;
+        } else if (name->text == "schema-sm-settings") {
+            if (schema) return false;
+            schema = &object;
+        }
     }
+    SettingsEntries values, definitions;
+    if (!live || !schema || !collectSettingsEntries(*live, values) || !collectSettingsEntries(*schema, definitions))
+        return false;
+
+    MicState snapshot;
+    snapshot.loaded = true;
+    for (const auto& [key, known, value] : {
+             std::tuple{kEchoCancelKey, &snapshot.echoKnown, &snapshot.echo},
+             std::tuple{kNoiseSuppressionKey, &snapshot.nsKnown, &snapshot.ns},
+             std::tuple{kSteadyNoiseKey, &snapshot.steadyKnown, &snapshot.steady},
+             std::tuple{kAutoGainKey, &snapshot.gainKnown, &snapshot.gain}}) {
+        if (!definitions.count(key) && !values.count(key)) continue;
+        if (!definitions.count(key) || !readSettingsBool(values, key, *value)) return false;
+        *known = true;
+    }
+    int trial = 0;
+    int deferred = 0;
+    for (const auto& [key, known, value] : {
+             std::tuple{kNoiseModeKey, &snapshot.hasNoiseSelector, &snapshot.noiseSelection},
+             std::tuple{kNoiseTrialKey, &snapshot.hasNoiseTrial, &trial},
+             std::tuple{kNoiseDeferredKey, &snapshot.hasNoiseDeferral, &deferred}}) {
+        if (!definitions.count(key) && !values.count(key)) continue;
+        const auto* definition = settingValue(definitions, key);
+        if (!definition || !definition->isObject() || !readSettingsSelection(values, key, *value)) return false;
+        const auto max = settingsInt(definition->get("max"));
+        if (!max || *value > *max) return false;
+        if (key == kNoiseModeKey) snapshot.noiseModeMax = max;
+        if (key == kNoiseTrialKey) snapshot.noiseTrialMax = max;
+        *known = true;
+    }
+    finishMicSettings(snapshot, deferred);
+    state = std::move(snapshot);
+    return true;
 }
 
 namespace {
@@ -641,36 +742,78 @@ bool panelUpdateNeedsRestart() {
 MicState readMicSettings() {
     MicState state;
     state.loaded = true;
-    // 3 つの設定は、一覧表示 1 回でまとめて読む（wpctl の起動 1 回ぶん、キーごとに呼ぶのと同じ重さ）
+    const std::vector<std::string> metadataArgv = {"pw-dump", "Metadata"};
     const std::vector<std::string> settingsArgv = {"wpctl", "settings"};
-    CommandResult settings = runCommand(settingsArgv);
-    constexpr int retryTimeoutMs = 300;
-    const bool retry = settings.elapsedMs <= retryTimeoutMs &&
-                       (settings.status == CommandResult::Status::Failed ||
-                        settings.status == CommandResult::Status::MonitorFailed);
-    std::string initialFailure;
-    if (retry) {
-        // Keep the last published settings while a short read failure has time to clear.
-        initialFailure = describeCommand(settingsArgv, settings);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        settings = runCommand(settingsArgv, retryTimeoutMs);
+    constexpr int readTimeoutMs = 400;
+    constexpr auto retryDelay = std::chrono::milliseconds(120);
+    int attempts = 0;
+    const auto started = std::chrono::steady_clock::now();
+    std::string detail;
+    const auto remember = [&detail](const std::string& issue) {
+        if (!detail.empty()) detail += " | ";
+        detail += issue;
+    };
+    const auto read = [&](const std::vector<std::string>& args) {
+        ++attempts;
+        CommandResult result = runCommand(args, readTimeoutMs);
+        if (!result.ok()) remember(describeCommand(args, result));
+        return result;
+    };
+    // WirePlumber publishes the live settings and their schema through PipeWire.
+    // Read them together without loading wpctl's WirePlumber plugins on every poll.
+    const auto readMetadata = [&] {
+        const auto result = read(metadataArgv);
+        if (!result.ok()) return false;
+        if (!parseSettingsDump(result.out, state)) {
+            remember("incomplete WirePlumber settings metadata");
+            return false;
+        }
+        if (state.readError != MicError::None) remember("metadata keys missing");
+        return true;
+    };
+    bool metadata = readMetadata();
+    if (metadata && state.readError == MicError::NotInstalled && !state.echoKnown && !state.nsKnown &&
+        !state.hasNoiseSelector && firstInstallNeedsRestart()) {
+        state.readError = MicError::FirstInstallNeedsRestart;
     }
-    if (settings.ok()) {
-        parseSettingsList(settings.out, state);
-    } else {
-        state.readError = MicError::ReadSettings;
+    if (!metadata || state.readError == MicError::NotInstalled) {
+        std::this_thread::sleep_for(retryDelay);
+        metadata = readMetadata();
     }
-    const char* settingsStatus = !settings.ok() ? "command_failed" : state.readError == MicError::NotInstalled
-        ? "keys_missing" : state.hasNoiseSelector && state.gainKnown ? "ready" : "legacy_schema";
+    if (!metadata) {
+        // Compatibility for PipeWire builds that cannot dump settings metadata.
+        const auto readWpctl = [&] {
+            const auto result = read(settingsArgv);
+            state = {};
+            state.loaded = true;
+            state.readError = MicError::ReadSettings;
+            if (!result.ok() || result.out.find("Settings:") == std::string::npos) return;
+            parseSettingsList(result.out, state);
+            if (state.readError != MicError::None) remember("wpctl keys missing");
+        };
+        readWpctl();
+        if (state.readError != MicError::None) {
+            std::this_thread::sleep_for(retryDelay);
+            readWpctl();
+        }
+    }
+    const char* settingsStatus = state.readError == MicError::ReadSettings ? "read_failed" :
+        state.readError == MicError::FirstInstallNeedsRestart ? "restart_required" :
+        state.readError == MicError::NotInstalled ? "keys_missing" :
+        state.hasNoiseSelector && state.gainKnown ? "ready" : "legacy_schema";
     static thread_local DiagnosticState settingsHealth;
-    if (settingsHealth.changed(settingsStatus) || (retry && settings.ok())) {
-        diagnosticLog(state.readError == MicError::None ? LOG_NOTICE : LOG_WARNING,
+    static thread_local DiagnosticState settingsSource;
+    const bool changed = settingsHealth.changed(settingsStatus);
+    const bool sourceChanged = settingsSource.changed(metadata ? "metadata" : "wpctl");
+    if (changed || sourceChanged || (attempts > (metadata ? 1 : 3) && state.readError == MicError::None)) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        diagnosticLog(state.readError == MicError::None || state.readError == MicError::FirstInstallNeedsRestart
+                          ? LOG_NOTICE : LOG_WARNING,
                       "event=mic.settings outcome=%s echo_key=%d noise_key=%d mode_key=%d gain_key=%d"
-                      " attempts=%d duration_ms=%lld detail=%s%s%s",
+                      " source=%s attempts=%d duration_ms=%lld detail=%s",
                       settingsStatus, state.echoKnown, state.nsKnown, state.hasNoiseSelector, state.gainKnown,
-                      retry ? 2 : 1, settings.elapsedMs, initialFailure.c_str(),
-                      retry && !settings.ok() ? " | retry: " : "",
-                      settings.ok() ? "" : describeCommand(settingsArgv, settings).c_str());
+                      metadata ? "metadata" : "wpctl", attempts, static_cast<long long>(elapsed), detail.c_str());
     }
     return state;
 }

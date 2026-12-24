@@ -101,7 +101,7 @@ private:
     void updateRotorLock(bool transient) noexcept;
     void updateMotorRotation() noexcept;
     void removeWhine() noexcept;
-    void applyTransientGains() noexcept;
+    void applyTransientGains(bool possibleHighFrequencyPop) noexcept;
     bool ringingPop(int center) const noexcept;
     void attenuatePop(int center) noexcept;
     void analyze() noexcept;
