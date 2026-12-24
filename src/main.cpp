@@ -924,6 +924,7 @@ MicState fakeState(const Options& options) {
     state.echo = options.fakeEchoGiven ? options.fakeEcho : !earphones;
     state.nsKnown = true;
     state.hasNoiseSelector = !options.fakeSteadyMissing;
+    state.hasNoiseDeferral = state.hasNoiseSelector;
     state.ns = options.fakeNs && !options.fakeSteady;  // パネルと同じく、2 つはどちらか 1 つ
     // 自動音量調整の設定が無い（0.4.0 からの再起動前）なら、一定の雑音を消すも無い扱い（parseSettingsList と同じ）
     state.steadyMissing = options.fakeSteadyMissing || options.fakeGainMissing;
@@ -1399,6 +1400,15 @@ int runSelfTest() {
                                "\n- Id: frame-mic.noise-trial\n  Value: 6\n", selectedNoise);
         expect("Noise mode and trial recognize FFT-v3",
                selectedNoise.hasNoiseSelector && selectedNoise.hasNoiseTrial && selectedNoise.noiseMode() == NoiseMode::FftV3);
+        parseSettingsList(list + "\n- Id: frame-mic.noise-mode\n  Value: 6\n"
+                               "\n- Id: frame-mic.noise-deferred\n  Value: 6\n", selectedNoise);
+        expect("A saved FFT-v3 selection can still be waiting for the recording to end",
+               selectedNoise.hasNoiseDeferral && selectedNoise.noiseRoute == NoiseRoute::Deferred);
+        parseSettingsList(list + "\n- Id: frame-mic.noise-mode\n  Value: 4\n"
+                               "\n- Id: frame-mic.noise-deferred\n  Value: 6\n", selectedNoise);
+        expect("An uncommitted FFT-v3 trial does not change the state of the saved FFT-v2 mode",
+               selectedNoise.hasNoiseDeferral && selectedNoise.noiseMode() == NoiseMode::FftV2 &&
+                   selectedNoise.noiseRoute != NoiseRoute::Deferred);
         const std::string steadyLine = "\n- Id: frame-mic.steady-noise\n  Default: false\n  Value: true\t[Saved: true]\n";
         const std::string gainOnLine = "\n- Id: frame-mic.auto-gain\n  Default: true\n  Value: true\t[Saved: true]\n";
         MicState withSteady;
@@ -1606,6 +1616,15 @@ int runSelfTest() {
                    parseNoiseRoute(NoiseMode::FftV2, fftV3Route) == NoiseRoute::Unfiltered &&
                    parseNoiseRoute(NoiseMode::FftV3, stackedFft) == NoiseRoute::Unfiltered &&
                    parseRecordingNoiseMode(fftV3Route, 4) == NoiseMode::FftV3);
+        const std::string pendingFftV3 = R"json(,{"id":20,"type":"PipeWire:Interface:Metadata",
+            "props":{"metadata.name":"sm-settings"},
+            "metadata":[{"subject":0,"key":"frame-mic.noise-deferred","value":6}]})json";
+        const std::string pendingFftV3Route = filteredFrame + fftV3Filter + pendingFftV3 + "]";
+        expect("A deferred FFT-v3 switch preserves the recording's actual FFT-v2 route",
+               parseNoiseRoute(NoiseMode::FftV3, pendingFftV3Route) == NoiseRoute::Deferred &&
+                   parseNoiseRoute(NoiseMode::FftV2, pendingFftV3Route) == NoiseRoute::Active &&
+                   parseNoiseRoute(NoiseMode::FftV3, filteredFrame + pendingFftV3 + "]") == NoiseRoute::Unavailable &&
+                   parseRecordingNoiseMode(pendingFftV3Route, 4) == NoiseMode::FftV2);
         const std::string builtinRnn = R"json(,
             {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_capture"}}},
             {"id":14,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_source"}}})json";
@@ -2131,6 +2150,7 @@ int runSelfTest() {
         PanelModel model = loadedModel(false);
         model.state.steadyKnown = true;
         model.state.hasNoiseSelector = true;
+        model.state.hasNoiseDeferral = true;
         model.state.steadyParams.nodeKnown = model.state.steadyParams.dbKnown = true;
         model.state.steadyParams.nodeId = 88;
         model.state.steadyParams.db = kSteadyDbDefault;
@@ -2223,6 +2243,12 @@ int runSelfTest() {
                    !upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
                    writeNoiseMode(NoiseMode::FftV3, beforeRestart.state) == MicError::WriteNoiseNeedsRestart);
         beforeRestart.state.devices.noiseModeMax = noiseSchema(R"json("{\"type\":\"int\",\"max\":6}")json");
+        beforeRestart.state.hasNoiseDeferral = false;
+        upgrade.render(config, beforeRestart);
+        expect("A tracker that supports mode 6 still needs the new policy to switch without interrupting recordings",
+               !upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
+                   writeNoiseMode(NoiseMode::FftV3, beforeRestart.state) == MicError::WriteNoiseNeedsRestart);
+        beforeRestart.state.hasNoiseDeferral = true;
         upgrade.render(config, beforeRestart);
         expect("FFT-v3 becomes selectable once the running schema supports it",
                beforeRestart.state.devices.noiseModeMax == 6 &&

@@ -25,6 +25,7 @@ void require(bool pass, const char* message) {
 struct Result {
     Audio audio;
     int delay;
+    float activatedDelay;
 };
 
 Result process(const char* plugin, const Audio& input, int chunk, float strength = 20.0f,
@@ -48,6 +49,7 @@ Result process(const char* plugin, const Audio& input, int chunk, float strength
         filter.run(instance, previous.size());
         filter.activate(instance);
     }
+    const float activatedDelay = delay;
 
     Audio source = input;
     Audio output(inPlace ? 0 : input.size());
@@ -59,7 +61,7 @@ Result process(const char* plugin, const Audio& input, int chunk, float strength
     filter.cleanup(instance);
     dlclose(library);
     require(std::isfinite(delay) && delay >= 0, "invalid latency report");
-    return {inPlace ? std::move(source) : std::move(output), static_cast<int>(delay)};
+    return {inPlace ? std::move(source) : std::move(output), static_cast<int>(delay), activatedDelay};
 }
 
 double level(const Audio& input, const Result& output, double start, double end, bool projection = false) {
@@ -107,7 +109,7 @@ void setRms(Audio& audio, float rms) {
     for (float& sample : audio) sample *= scale;
 }
 
-void checkStreaming(const char* plugin, int rate, int expectedDelay, int tolerance = 0) {
+void checkStreaming(const char* plugin, int rate, int expectedDelay, int tolerance = 0, bool latencyOnActivation = false) {
     Audio input(rate / 4);
     const int peak = rate / 10;
     input[peak] = 0.5f;
@@ -118,6 +120,7 @@ void checkStreaming(const char* plugin, int rate, int expectedDelay, int toleran
     require(std::all_of(a.audio.begin(), a.audio.end(), [](float x) { return std::isfinite(x); }), "non-finite output");
     const auto max = std::max_element(a.audio.begin(), a.audio.end(),
                                       [](float x, float y) { return std::abs(x) < std::abs(y); });
+    if (latencyOnActivation) require(a.activatedDelay == expectedDelay, "incorrect latency before the first run");
     require(std::abs(a.delay - expectedDelay) <= tolerance &&
             std::abs(max - a.audio.begin() - peak - a.delay) <= tolerance, "incorrect impulse latency");
 }
@@ -962,11 +965,12 @@ int main(int argc, char** argv) {
         checkFftWhineBesideFricative(argv[2]);
         checkFftReconstruction(argv[2]);
         checkFftStrength(argv[2]);
-        checkStreaming(argv[2], kRate, 1024);
-        checkStreaming(argv[2], 8000, 128);
-        checkStreaming(argv[2], 16000, 256);
-        checkStreaming(argv[2], 44100, 1024);
-        checkStreaming(argv[2], 96000, 2048);
+        const bool fftV3 = argc == 3;
+        checkStreaming(argv[2], kRate, 1024, 0, fftV3);
+        checkStreaming(argv[2], 8000, 128, 0, fftV3);
+        checkStreaming(argv[2], 16000, 256, 0, fftV3);
+        checkStreaming(argv[2], 44100, 1024, 0, fftV3);
+        checkStreaming(argv[2], 96000, 2048, 0, fftV3);
         if (argc == 4) {
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);

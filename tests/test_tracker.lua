@@ -48,12 +48,13 @@ end
 local settings_changed
 local function set (key, value)
   settings[key] = value
-  settings_changed ()
+  settings_changed (nil, key)
 end
 Settings = {
   get_int = function (key) return settings[key] or 0 end,
   get_boolean = function (key) return settings[key] or false end,
   subscribe = function (_, callback) settings_changed = callback; return 1 end,
+  set = set,
   reset = function (key) set (key, 0) end,
 }
 Core = {
@@ -62,6 +63,7 @@ Core = {
   timeout_add = function (period, cb) timers[cb] = { next = now + period, period = period } end,
 }
 Json = {
+  Int = function (value) return value end,
   Raw = function (value)
     return {
       is_array = function () return value:match ("^%[.*%]$") ~= nil end,
@@ -203,16 +205,52 @@ add_node ("frame_mic_fft_v2_capture", "Audio/Sink", "fft")
 add_node ("frame_mic_fft_v3_source", "Audio/Source", "fft", true)
 add_node ("frame_mic_fft_v3_capture", "Audio/Sink", "fft")
 assert (enabled ("frame_mic_fft_v2_source") and not enabled ("frame_mic_fft_v3_source"))
+link (raw, "frame_mic_fft_v2_capture")
+link ("frame_mic_fft_v2_source", loopback)
 set ("frame-mic.noise-trial", 6)
-assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source") and
+assert (enabled ("frame_mic_fft_v2_source") and not enabled ("frame_mic_fft_v3_source") and
     not enabled ("frame_mic_xiphrnn_source") and not enabled ("ns_source"))
-assert (settings["frame-mic.noise-mode"] == 4)
+assert (settings["frame-mic.noise-mode"] == 4 and settings["frame-mic.noise-deferred"] == 6)
+advance (1500)
+assert (settings["frame-mic.noise-trial"] == 0 and settings["frame-mic.noise-deferred"] == 0)
+assert (enabled ("frame_mic_fft_v2_source"))
+links:remove ("recorder")
+audio:remove (ids.recorder)
+streams:remove (ids.recorder)
+set ("frame-mic.noise-trial", 6)
+add_node ("recorder", "Stream/Input/Audio", nil, false, mic)
+link (mic, "recorder")
+advance (250)
+assert (enabled ("frame_mic_fft_v2_source") and settings["frame-mic.noise-deferred"] == 6)
 set ("frame-mic.noise-mode", 6)
 set ("frame-mic.noise-trial", 0)
+assert (enabled ("frame_mic_fft_v2_source") and settings["frame-mic.noise-deferred"] == 6)
+links:remove ("recorder")
+audio:remove (ids.recorder)
+streams:remove (ids.recorder)
+assert (settings["frame-mic.noise-deferred"] == 0 and not enabled ("frame_mic_fft_v3_source"))
+add_node ("recorder", "Stream/Input/Audio", nil, false, mic)
+link (mic, "recorder")
+link (raw, "frame_mic_fft_v3_capture")
+link ("frame_mic_fft_v3_source", loopback)
+advance (250)
 assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source"))
+set ("frame-mic.noise-mode", 1)
+assert (enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-deferred"] == 1)
+set ("frame-mic.noise-mode", 6)
+assert (enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-deferred"] == 0)
 audio:remove (ids.frame_mic_fft_v3_capture)
 assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-mode"] == 6)
 set ("frame-mic.noise-mode", 4)
+assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v2_source") and settings["frame-mic.noise-deferred"] == 4)
+links:remove ("recorder")
+audio:remove (ids.recorder)
+streams:remove (ids.recorder)
+assert (settings["frame-mic.noise-deferred"] == 0)
+add_node ("recorder", "Stream/Input/Audio", nil, false, mic)
+link (mic, "recorder")
+link (raw, loopback)
+advance (250)
 assert (enabled ("frame_mic_fft_v2_source") and not enabled ("ns_source"))
 
 links:remove (loopback)

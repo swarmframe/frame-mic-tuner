@@ -41,6 +41,8 @@ void connectPort(LADSPA_Handle handle, unsigned long port, LADSPA_Data* location
 void activate(LADSPA_Handle handle) {
     auto* self = static_cast<Instance*>(handle);
     self->denoiser.reset();
+    // PipeWire reads the latency control as soon as activation returns.
+    if (self->ports[kLatency] != nullptr) *self->ports[kLatency] = static_cast<float>(self->denoiser.latency());
 }
 
 void run(LADSPA_Handle handle, unsigned long sampleCount) {

@@ -35,6 +35,7 @@ constexpr const char* kFftV3Capture = "frame_mic_fft_v3_capture";
 constexpr const char* kFftV3Source = "frame_mic_fft_v3_source";
 constexpr char kMaxNoiseSelection = '0' + static_cast<int>(NoiseMode::FftV3);
 constexpr const char* kNoiseTrialKey = "frame-mic.noise-trial";
+constexpr const char* kNoiseDeferredKey = "frame-mic.noise-deferred";
 constexpr const char* kSerialIdentityPrefix = "serial:";
 /** 通り道の終点（ここから既定のマイク alsa_loopback_device... になってアプリに届く）。 */
 constexpr const char* kLoopbackStreamPrefix = "alsa_loopback_stream.alsa_input.";
@@ -429,11 +430,30 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     if (!parseJson(dump, root, error) || root.type != JsonValue::Type::Array) return {};
 
     NoiseRouteNodes nodes;
+    bool deferred = false;
     for (const JsonValue& object : root.items) {
         const JsonValue* id = object.get("id");
         const JsonValue* type = object.get("type");
+        if (!id || !id->isNumber() || !type) continue;
+        if (recorderId.empty() && type->text == "PipeWire:Interface:Metadata") {
+            const JsonValue* props = object.get("props");
+            const JsonValue* name = props ? props->get("metadata.name") : nullptr;
+            const JsonValue* entries = object.get("metadata");
+            if (!name || name->text != "sm-settings" || !entries) continue;
+            const std::string selection = std::to_string(static_cast<int>(mode));
+            for (const JsonValue& entry : entries->items) {
+                const JsonValue* subject = entry.get("subject");
+                const JsonValue* key = entry.get("key");
+                const JsonValue* value = entry.get("value");
+                if (subject && subject->isNumber() && subject->number == 0 && key && key->text == kNoiseDeferredKey &&
+                    value && (value->isNumber() || value->isString()) && value->text == selection) {
+                    deferred = true;
+                    break;
+                }
+            }
+        }
         const JsonValue* info = object.get("info");
-        if (!id || !id->isNumber() || !type || type->text != "PipeWire:Interface:Node" || !info) continue;
+        if (type->text != "PipeWire:Interface:Node" || !info) continue;
         const JsonValue* props = info->get("props");
         const JsonValue* name = props ? props->get("node.name") : nullptr;
         if (!name || !name->isString()) continue;
@@ -464,7 +484,9 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         if (!state || !input || !output) continue;
         links.push_back({output->text, input->text, state->text == "active", state->text == "paused"});
     }
-    return classifyNoiseGraph(nodes, links, mode, recorderId);
+    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId);
+    if (deferred && graph.route != NoiseRoute::Unavailable) graph.route = NoiseRoute::Deferred;
+    return graph;
 }
 
 NoiseGraph readNoiseGraph(NoiseMode mode) {
@@ -547,6 +569,9 @@ void parseSettingsList(const std::string& text, MicState& state) {
         state.steady = false;
     }
     state.steadyMissing = state.echoKnown && state.nsKnown && !state.steadyKnown;
+    int deferred = 0;
+    state.hasNoiseDeferral = parseNoiseSelection(settingEntry(text, kNoiseDeferredKey), deferred);
+    state.noiseRoute = deferred == static_cast<int>(state.noiseMode()) ? NoiseRoute::Deferred : NoiseRoute::Unknown;
     if (!state.echoKnown || !state.nsKnown) {
         // 一覧に無い = WirePlumber に frame-mic-tracker と 90-frame-mic.conf が入っていない
         state.readError = MicError::NotInstalled;
@@ -649,7 +674,7 @@ MicState readMicState(bool withAutostart) {
     state.muteKnown = readMute(state.muted);
 
     state.nsParams = readNsParams();
-    if (checksNoiseRoute(state.noiseMode())) {
+    if (checksNoiseRoute(state.noiseMode()) && state.noiseRoute != NoiseRoute::Deferred) {
         state.noiseRoute = readNoiseGraph(state.noiseMode()).route;
     }
     if (state.noiseMode() != NoiseMode::XiphRnn) {
@@ -697,7 +722,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
                           a.ownEchoKnown == b.ownEchoKnown;
     return a.loaded == b.loaded && a.echoKnown == b.echoKnown && a.echo == b.echo && a.nsKnown == b.nsKnown &&
            a.ns == b.ns && a.hasNoiseSelector == b.hasNoiseSelector && a.hasNoiseTrial == b.hasNoiseTrial &&
-           a.noiseSelection == b.noiseSelection &&
+           a.noiseSelection == b.noiseSelection && a.hasNoiseDeferral == b.hasNoiseDeferral &&
            a.noiseRoute == b.noiseRoute && a.pendingNoiseOutput == b.pendingNoiseOutput &&
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
@@ -1044,7 +1069,7 @@ NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before) {
     do {
         const NoiseGraph now = readNoiseGraph(mode);
         route = now.route;
-        if (route == NoiseRoute::Active || route == NoiseRoute::Unavailable) return route;
+        if (route == NoiseRoute::Active || route == NoiseRoute::Unavailable || route == NoiseRoute::Deferred) return route;
         if (route == NoiseRoute::Idle) {
             // A route can look idle while the previous Frame recorders are
             // still alive and waiting for their links to return.
@@ -1075,7 +1100,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     MicError routeError = MicError::WriteNs;
     if (set.ok()) {
         const NoiseRoute route = waitForNoiseRoute(mode, before);
-        if (route == NoiseRoute::Active || route == NoiseRoute::Idle) routeError = MicError::None;
+        if (route == NoiseRoute::Active || route == NoiseRoute::Idle || route == NoiseRoute::Deferred) routeError = MicError::None;
         else if (route == NoiseRoute::Unavailable || route == NoiseRoute::Unknown) routeError = unavailable;
         else routeError = xiph ? MicError::WriteXiphRnn : MicError::WriteSteady;
     }
@@ -1123,9 +1148,20 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
 }
 }  // namespace
 
-MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip) {
+MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::optional<double> strengthDb) {
     if (checksNoiseRoute(mode) && before.noiseModeRequiresNewSchema(mode)) return MicError::WriteNoiseNeedsRestart;
     if (before.hasNoiseSelector) {
+        const bool changing = before.noiseMode() != mode;
+        const bool v3Switch = changing && (before.noiseMode() == NoiseMode::FftV3 || mode == NoiseMode::FftV3);
+        if (v3Switch && !before.hasNoiseDeferral) return MicError::WriteNoiseNeedsRestart;
+        if (v3Switch && isFft(mode) && strengthDb) {
+            const SteadyParams target = readSteadyParams(mode);
+            if (!target.nodeKnown) return MicError::WriteFftUnavailable;
+            if (needSteadyWrite(target, *strengthDb, true, {})) {
+                if (!writeSteadyParams(target.nodeId, *strengthDb)) return MicError::WriteSteadyDb;
+                if (!sameSteadyNode(target, readSteadyParams(mode))) return MicError::WriteFftUnavailable;
+            }
+        }
         if (checksNoiseRoute(mode)) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial);
         const int selection = static_cast<int>(mode);
         if (skip && before.noiseMode() == mode) return MicError::None;

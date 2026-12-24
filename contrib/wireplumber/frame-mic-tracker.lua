@@ -45,6 +45,8 @@ end
 
 local NOISE_KEY = "frame-mic.noise-mode"
 local TRIAL_KEY = "frame-mic.noise-trial"
+local DEFERRED_KEY = "frame-mic.noise-deferred"
+local FFT_V3 = 6
 local function noise_mode ()
   local mode = Settings.get_int (NOISE_KEY)
   if mode > 0 then return mode end
@@ -84,7 +86,7 @@ local noise_pair = nil
 local noise_fallback = false
 local noise_retry_used = false
 local noise_ready_checks = 0
-local trial_mode, trial_base, trial_generation = 0, 0, 0
+local trial_mode, trial_base, trial_generation, applied_trial = 0, 0, 0, 0
 local frame_recorders = {}
 local selected_ec, selected_ns
 local requested_noise, policy_noise, requested_echo
@@ -473,7 +475,27 @@ apply_all = function (recording)
   state.frame_capture = recording
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
-  local mode = trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base and trial_mode or noise_mode ()
+  local configured = noise_mode ()
+  local trial = trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
+  local mode = trial and trial_mode or configured
+  local previous = requested_noise or configured
+  local changes_fft_v3 = mode ~= previous and (mode == FFT_V3 or previous == FFT_V3)
+  local deferred = recording and changes_fft_v3 and mode or 0
+  -- Relinking a smart filter drops audio from the existing Frame recorders.
+  if deferred ~= 0 then
+    mode = previous
+  elseif trial and changes_fft_v3 then
+    -- A recorder can start before an idle trial is committed.
+    mode = configured
+  elseif trial and applied_trial ~= trial_generation then
+    applied_trial = trial_generation
+    if mode ~= previous or mode == configured then
+      noise_pair, noise_fallback, bypass_filters = nil, false, false
+    end
+  end
+  if Settings.get_int (DEFERRED_KEY) ~= deferred then
+    Settings.set (DEFERRED_KEY, Json.Int (deferred))
+  end
   local filter = NS_FILTERS[mode]
   local echo = Settings.get_boolean (ECHO_KEY)
   local ec = recording and echo and Settings.get_boolean (GAIN_KEY) == false
@@ -578,13 +600,13 @@ metadata_om:connect ("object-added", function ()
   apply_all ()
 end)
 
-local subscription = Settings.subscribe ("frame-mic.*", function ()
+local subscription = Settings.subscribe ("frame-mic.*", function (_, key)
+  if key == DEFERRED_KEY then return end
   local requested = Settings.get_int (TRIAL_KEY)
   if requested ~= trial_mode then
     trial_mode, trial_base = requested, Settings.get_int (NOISE_KEY)
     trial_generation = trial_generation + 1
     if requested ~= 0 then
-      noise_pair, noise_fallback, bypass_filters = nil, false, false
       local generation = trial_generation
       -- The panel may exit after requesting a trial. Its saved mode stays authoritative.
       Core.timeout_add (1500, function ()

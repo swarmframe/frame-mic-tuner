@@ -55,6 +55,7 @@ constexpr Rect kNoiseSelect {kInnerX, 356, kInnerW, 56};
 constexpr Rect kPipelineRect {kInnerX, 564, kInnerW, 82};
 constexpr double kFineToggleX = 200;   ///< 細かく調整: エコー除去のオン / オフの切り替えの左端（左は見出し、右は自動音量調整）
 constexpr double kFineToggleW = 170;   ///< オン / オフの切り替えの幅（エコー除去・自動音量調整とも。「✓ Oui」が縮まない幅）
+constexpr double kFineLabelSize = 17;
 constexpr double kSliderLabelW = 170;  ///< 細かく調整: バーの見出しと説明の幅
 constexpr Rect kVoiceCard {kRightX, 92, kRightW, 568};
 constexpr double kClipWaveW = 80;
@@ -1719,16 +1720,10 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     // エコー除去のオン / オフと、その右に自動音量調整のオン / オフ。下に、自動音量調整がエコー除去の中にある説明
     {
         const double top = 252;
-        const std::string title = t.rowEcho;
-        // 17px の 1 行に入らない見出し（フランス語・スペイン語・イタリア語）は、長さをそろえた 17px の 2 行にする
         const double titleRoom = kFineToggleX - kInnerX - 8;
-        const double size = ui.fit(title, frame_ui::kLabelSize, 17, titleRoom, true);
-        if (ui.measure(title, size, true) <= titleRoom) {
-            ui.text(kInnerX, frame_ui::centerBaseline(top, 56, size), title, size, rgb(kText), true);
-        } else {
-            const std::vector<std::string> lines = wrapBalanced(ui, title, 17, true, titleRoom);
-            drawLines(ui, kInnerX, frame_ui::centerBaseline(top, 56, 17) - 10, 20, lines, 17, kText, true);
-        }
+        const auto titleLines = wrapBalanced(ui, t.rowEcho, kFineLabelSize, true, titleRoom);
+        const double titleBaseline = frame_ui::centerBaseline(top, 56, kFineLabelSize) - (titleLines.size() > 1 ? 10 : 0);
+        drawLines(ui, kInnerX, titleBaseline, 20, titleLines, kFineLabelSize, kText, true);
         const std::vector<Rect> hits =
             frame_ui::drawSegmented(ui, {kFineToggleX, top, kFineToggleW, 56}, {t.on, t.off}, known ? (echo ? 0 : 1) : -1);
         addButton({PanelAction::EchoOn}, hits[0]);
@@ -1739,7 +1734,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         const double gainX = kFineToggleX + kFineToggleW + 14;
         const double gainRoom = gainRect.x - 10 - gainX;
         const Color gainColor = gainEnabled ? kText : kTextMuted;
-        const double gainSize = ui.fit(t.rowGain, 17, 14, gainRoom, true);
+        const double gainSize = ui.fit(t.rowGain, kFineLabelSize, 14, gainRoom, true);
         if (ui.measure(t.rowGain, gainSize, true) <= gainRoom) {
             ui.text(gainX, frame_ui::centerBaseline(top, 56, gainSize), t.rowGain, gainSize, rgb(gainColor), true);
         } else {
@@ -1775,7 +1770,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     {
         const double headTop = 330;
         const double headH = 24;
-        const double titleSize = ui.fit(t.rowNs, 19, 15, kInnerW * 0.45, true);
+        const double titleSize = ui.fit(t.rowNs, kFineLabelSize, 15, kInnerW * 0.45, true);
         const double titleW =
             ui.text(kInnerX, frame_ui::centerBaseline(headTop, headH, titleSize), t.rowNs, titleSize, rgb(kText), true);
         std::string note;

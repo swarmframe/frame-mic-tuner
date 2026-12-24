@@ -2,7 +2,7 @@
 
 ## 0.5.0 (2026-12-23)
 
-- **Two new noise filters.** In **Fine-tune**, choose **FFT-v2** to quiet changing background sounds, like a fan speeding up, while helping breaths and whispers come through. You can also try **XiphRNN**, an experimental filter for voice chat.
+- **Two new noise filters.** In **Fine-tune**, choose **FFT-v2** to quiet changing background sounds, like a fan speeding up, while helping breaths and whispers come through. You can also try **XiphRNN** for voice chat.
 - **Save your Voice check recordings.** Choose **Export WAV** on any clip to save it on your Steam Frame, so you can listen back later or share how your mic sounds.
 - **Find Dragon Mic in SteamVR.** Look for the new name and dragon icon in the dashboard.
 - **Dragon Mic updates.** Open **Updates** to check for and install the latest releases from the Dragon Mic project. [Browse releases](https://github.com/swarmframe/frame-mic-tuner/releases)

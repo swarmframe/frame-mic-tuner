@@ -105,6 +105,7 @@ bool OutputSync::noticeApplied(const MicState& state) const {
     return notice_.shown && state.writesDone >= waitTicket_ && state.lastSkippedWrite < waitTicket_ &&
            (profileTicket_ == 0 || state.lastSkippedProfile != profileTicket_) &&
            state.writeError == MicError::None && state.pendingNoiseOutput != notice_.key &&
+           state.noiseRoute != NoiseRoute::Deferred &&
            (!checksNoiseRoute(state.noiseMode()) || state.noiseRoute == NoiseRoute::Active ||
             state.noiseRoute == NoiseRoute::Idle);
 }

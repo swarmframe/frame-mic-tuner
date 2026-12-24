@@ -62,6 +62,7 @@ void logNoiseSelection(const char* source, NoiseMode requested, const MicState& 
     const char* route = "unknown";
     switch (readback.noiseRoute) {
         case NoiseRoute::Active: route = "active"; break;
+        case NoiseRoute::Deferred: route = "deferred"; break;
         case NoiseRoute::Idle: route = "idle"; break;
         case NoiseRoute::Unavailable: route = "unavailable"; break;
         case NoiseRoute::Unfiltered: route = "unfiltered"; break;
@@ -667,6 +668,10 @@ void MicWorker::run() {
         SteadyParams& params = fresh.steadyParams;
         if (!hasDesiredSteady_ || !isSteadyOutput(fresh.devices) || fresh.noiseMode() == NoiseMode::XiphRnn ||
             !params.nodeKnown || sameSteadyNode(params, appliedSteady_)) return;
+        if (!needSteadyWrite(params, desiredSteadyDb_, true, hiddenSteady_)) {
+            appliedSteady_ = params;
+            return;
+        }
         const int nodeId = params.nodeId;
         appliedSteady_ = {};
         hiddenSteady_ = {};
@@ -788,7 +793,7 @@ void MicWorker::run() {
             const SteadyHiddenWrite hiddenSteady = hiddenSteady_;
             lock.unlock();
             if (command.kind == MicCommand::Kind::SetNoiseMode) {
-                const MicError error = writeNoiseMode(command.mode, before);
+                const MicError error = writeNoiseMode(command.mode, before, false, command.steadyDb);
                 MicState fresh = readMicState(true);
                 logNoiseSelection("panel", command.mode, fresh, error);
                 fresh.devices = before.devices;
@@ -825,7 +830,8 @@ void MicWorker::run() {
                 if (!skip || !before.echoKnown || before.echo != command.value) {
                     echoOk = writeSetting(kEchoCancelKey, command.value);
                 }
-                const MicError noiseError = writeNoiseMode(command.mode, before, skip);
+                const auto strength = command.withNsParams ? std::optional<double>{command.steadyDb} : std::nullopt;
+                const MicError noiseError = writeNoiseMode(command.mode, before, skip, strength);
                 if (command.withNsParams) {
                     const NsParams now = readNsParams();
                     if (now.nodeKnown) {
@@ -1067,11 +1073,13 @@ void MicWorker::run() {
         if (retryNoise && now >= nextNoiseTry) {
             const MicState before = state_;
             MicState fresh = before;
+            const auto strength = isSteadyOutput(before.devices) && hasDesiredSteady_
+                ? std::optional<double>{desiredSteadyDb_} : std::nullopt;
             lock.unlock();
             const bool sameOutput = isLiveOutput(pendingNoiseOutput, before.devices);
             if (sameOutput) {
                 if (!before.hasNoiseSelector) fresh = readMicState(false);
-                const MicError error = writeNoiseMode(pendingNoiseMode, fresh, true);
+                const MicError error = writeNoiseMode(pendingNoiseMode, fresh, true, strength);
                 if (error != pendingNoiseError) {
                     fresh = readMicState(false);
                     logNoiseSelection("retry", pendingNoiseMode, fresh, error);
