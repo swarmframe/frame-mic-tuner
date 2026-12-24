@@ -104,6 +104,8 @@ private:
     };
 
     void processFrame() noexcept;
+    [[gnu::cold, gnu::noinline]] void rememberMuteProfile() noexcept;
+    [[gnu::cold, gnu::noinline]] void applyResumeGain() noexcept;
     void reduceCoherentNoise(bool transient) noexcept;
     void removeWhine() noexcept;
     void applyTransientGains() noexcept;
@@ -267,4 +269,7 @@ private:
     bool fastBroadbandRise_ = false;
     float frameEnergy_ = 0.0f;
     bool levelDropChecked_ = false;
+    int muteResumeHops_ = 0;
+    Bins muteGain_;
+    Bands muteNoise_;
 };

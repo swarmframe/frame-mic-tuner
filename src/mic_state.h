@@ -187,7 +187,11 @@ struct MicState {
     bool liveNoiseProtected = false;
     bool liveNoiseSwitching = false;
     std::optional<NoiseMode> activeLiveNoise;
-    bool readyForVoiceCheck() const { return loaded && (!captureWarmRequired || captureWarmReady); }
+    bool readyForVoiceCheck() const {
+        const auto& input = devices.defaultInputKey.empty() ? devices.defaultSourceName : devices.defaultInputKey;
+        const bool external = !input.empty() && !isBuiltinMic(input);
+        return loaded && (external || !captureWarmRequired || captureWarmReady);
+    }
     std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.
     std::optional<SavedNoiseFallback> savedNoiseFallback;  ///< Denoiser saved after a failed panel selection.
     NoiseMode noiseMode() const {

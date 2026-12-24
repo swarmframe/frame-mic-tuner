@@ -1398,9 +1398,6 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
     const int selection = static_cast<int>(mode);
     const auto error = mode == NoiseMode::XiphRnn ? MicError::WriteXiphRnnUnavailable
         : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
-    const bool unavailable = initial.liveNoise.available(static_cast<int>(NoiseMode::Off)) &&
-                             !initial.liveNoise.available(selection);
-    if (unavailable) return error;
     const auto previous = readNoiseSelection();
     if (!previous) return MicError::WriteNs;
     if (onlyIfChanged && previous->current == selection && previous->saved == selection &&
@@ -1415,7 +1412,6 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
     };
     if (cancelled && cancelled()) return MicError::None;
     const bool submitted = setNoiseSelection(selection).ok();
-    bool failedSelection = false;
     if (submitted) {
         if (!initial.warmRequired && initial.frameRecorders.empty()) {
             // An on-demand or external input has no live Frame audio to switch.
@@ -1435,10 +1431,7 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
                         (previous->current == selection || graph.liveRequest.value != initial.liveRequest.value);
                     const bool legacy = !initial.captureProtected && !graph.captureProtected &&
                         !graph.liveRequest.value && !initial.liveRequest.value;
-                    if ((sameRequest || legacy) && graph.liveNoise.failed() == selection) {
-                        failedSelection = true;
-                        break;
-                    }
+                    if ((sameRequest || legacy) && graph.liveNoise.failed() == selection) break;
                     if ((sameRequest || legacy) && graph.liveNoise.active() == selection && graph.livePath) {
                         // The shared source is already on the selected DSP. A
                         // reconnecting recorder or a save error cannot undo it.
@@ -1454,9 +1447,9 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
         }
     }
 
-    // Missing readback or topology verification is not a DSP failure. Let the
-    // submitted request finish while the public source continues running.
-    if (initial.captureProtected && submitted && !failedSelection) return error;
+    // The live DSP retries a failed request on the same public source, keeping
+    // the previous denoiser or working dry capture until it can take over.
+    if (initial.captureProtected && submitted) return error;
     const auto actual = readNoiseSelection();
     if (cancelled && cancelled()) return MicError::None;
     const int restore = initial.captureProtected && initial.livePath && initial.liveNoise.active()

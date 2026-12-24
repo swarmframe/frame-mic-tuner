@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 namespace {
 
@@ -55,6 +56,12 @@ std::string keepAwakeTarget(const AudioDevices& devices, const std::map<std::str
     const std::string& key = devices.defaultOutputKey;
     // フィルターや仮想の出口、Frame のスピーカー（アダプターが無い）には流さない
     if (key.empty() || !isDeviceOutputKey(key) || isBuiltinSpeaker(key)) return "";
+    constexpr std::string_view bluetoothOutput = "bluez_output.";
+    constexpr std::string_view bluetoothInput = "bluez_input.";
+    const std::string_view input = devices.defaultInputKey;
+    if (key.compare(0, bluetoothOutput.size(), bluetoothOutput) == 0 &&
+        input.substr(0, bluetoothInput.size()) == bluetoothInput &&
+        std::string_view(key).substr(bluetoothOutput.size()) == input.substr(bluetoothInput.size())) return "";
     const auto it = outputs.find(key);
     const bool on = it != outputs.end() ? it->second.keepAwake : keepAwakeDefault(key);
     return on ? devices.defaultSinkName : "";

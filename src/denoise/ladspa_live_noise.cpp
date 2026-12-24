@@ -131,7 +131,9 @@ struct Algorithm {
             });
             descriptor->run(instance, count);
         } else if (passthrough) {
-            std::copy_n(samples, count, output.data());
+            std::transform(samples, samples + count, output.begin(), [](float sample) {
+                return std::isfinite(sample) ? sample : 0.0f;
+            });
         } else {
             return false;
         }
@@ -172,7 +174,10 @@ struct Switcher {
     std::atomic<uint64_t> processedFrames {0};
     std::atomic<uint64_t> prepareRequest {0};
     std::atomic<uint64_t> prepareFailure {0};
-    unsigned available = 1U << kOff;
+    std::atomic<unsigned> available {1U << kOff};
+    std::array<std::string, std::size(filters)> paths;
+    uint64_t checkedRequest = 0;
+    unsigned availabilityChecks = 0;
     int current = 0, candidate = 0, failed = 0;
     int standby = 0;
     LiveNoiseRequest selection;
@@ -183,11 +188,8 @@ struct Switcher {
 
     explicit Switcher(unsigned long sampleRate)
         : off(sampleRate), rate(static_cast<unsigned>(sampleRate)), fadeLength(std::max(1U, rate / 100)) {
-        for (int mode = kValve; mode <= kExperimental; ++mode) {
-            const auto path = libraryPath(filters[mode - kValve].name);
-            // When given a bare library name, let the loader resolve its own search path.
-            if (path.find('/') == std::string::npos || access(path.c_str(), R_OK) == 0) available |= 1U << mode;
-        }
+        for (size_t i = 0; i < paths.size(); ++i) paths[i] = libraryPath(filters[i].name);
+        refreshAvailability();
         publish();
         const std::lock_guard lock(instancesMutex);
         instances.push_back(this);
@@ -198,7 +200,20 @@ struct Switcher {
         instances.remove(this);
     }
 
-    bool has(int mode) const { return mode >= kOff && mode <= kExperimental && (available & (1U << mode)); }
+    void refreshAvailability() {
+        unsigned mask = 1U << kOff;
+        for (size_t i = 0; i < paths.size(); ++i) {
+            const auto& path = paths[i];
+            // Bare names are resolved by the runtime loader.
+            if (path.find('/') == std::string::npos || access(path.c_str(), R_OK) == 0) mask |= 1U << (i + kValve);
+        }
+        available.store(mask, std::memory_order_release);
+    }
+
+    bool has(int mode) const {
+        return mode >= kOff && mode <= kExperimental &&
+               (available.load(std::memory_order_acquire) & (1U << mode));
+    }
 
     int backupMode() const {
         for (const int mode : {kFftV2, kLegacy, kXiph, kValve, kExperimental}) {
@@ -210,6 +225,12 @@ struct Switcher {
     // Only the filter host's control thread allocates, prefaults and destroys
     // plugin instances. A slot is pinned from the audio thread's claim to release.
     void prepare() {
+        const auto requested = request.load(std::memory_order_acquire);
+        if (requested != checkedRequest || ++availabilityChecks >= 10) {
+            checkedRequest = requested;
+            availabilityChecks = 0;
+            refreshAvailability();
+        }
         const auto loading = prepareRequest.load(std::memory_order_acquire);
         const int mode = loading & 7;
         PluginSlot* spare = nullptr;
@@ -281,7 +302,8 @@ struct Switcher {
     void publish() {
         const bool settling = current && current == selection.mode() && latency != algorithm(current)->actualLatency;
         const uint64_t generation = settling ? 0 : selection.generation();
-        const uint64_t state = available | (current << 8) | (failed << 12) | (generation << 16);
+        const uint64_t state = available.load(std::memory_order_acquire) |
+            (current << 8) | (failed << 12) | (generation << 16);
         if (status.load(std::memory_order_relaxed) != state) status.store(state, std::memory_order_release);
     }
 
@@ -310,26 +332,24 @@ struct Switcher {
             standby = 0;
         } else {
             candidateFrames = 0;
-            if (auto* prepared = algorithm(mode)) prepared->historyFrames = 0;
+            if (auto* prepared = algorithm(mode); prepared && mode != kOff) prepared->historyFrames = 0;
         }
     }
 
     void startFallback() {
+        // Preserve capture after a real DSP failure while a backup is prepared.
+        if (!current) current = kOff;
         if (const int backup = backupMode()) {
             startCandidate(backup);
         } else {
-            if (current == kOff) current = 0;
-            if (failedBackups) {
-                failedBackups = 0;
-                retryFrames = rate * 2;
-            }
+            retryFrames = rate * 2;
         }
     }
 
     void retryAfterFailure(int mode, unsigned delay) {
         failed = selection.mode();
         failedBackups |= 1U << mode;
-        if (has(failed)) retryFrames = delay;
+        retryFrames = delay;
         if (failed != kOff && current <= kOff) startFallback();
     }
 
@@ -349,7 +369,9 @@ struct Switcher {
         }
         if (!has(mode)) {
             failed = mode;
+            retryFrames = rate * 2;
             if (current <= kOff) {
+                if (!current) current = kOff;
                 if (standby) startCandidate(standby);
                 else startFallback();
             }
@@ -399,7 +421,8 @@ struct Switcher {
                 if (!retryFrames) {
                     failedBackups = 0;
                     if (has(selection.mode())) startCandidate(selection.mode());
-                    else startFallback();
+                    else if (current <= kOff) startFallback();
+                    else retryFrames = rate * 2;
                 }
             }
             releaseUnused();
@@ -420,8 +443,9 @@ struct Switcher {
             if (outgoing && !process(current, *outgoing, input, count)) {
                 const int previous = current;
                 failedBackups |= 1U << previous;
-                current = 0;
-                outgoing = nullptr;
+                current = kOff;
+                outgoing = &off;
+                process(kOff, off, input, count);
                 if (!candidate) retryAfterFailure(previous, rate / 4);
             }
             if (incoming && !process(candidate, *incoming, input, count)) {
@@ -430,7 +454,11 @@ struct Switcher {
                 incoming = nullptr;
                 retryAfterFailure(rejected, rate * 2);
             }
-            render(outgoing, incoming, ports[Output] + offset, count);
+            if (!outgoing && current == kOff) {
+                outgoing = &off;
+                process(kOff, off, input, count);
+            }
+            render(outgoing, incoming, input, ports[Output] + offset, count);
             releaseUnused();
             publish();
             offset += count;
@@ -439,28 +467,35 @@ struct Switcher {
         processedFrames.fetch_add(frames, std::memory_order_relaxed);
     }
 
-    void render(Algorithm* outgoing, Algorithm* incoming, float* output, unsigned count) {
+    void render(Algorithm* outgoing, Algorithm* incoming, const float* input, float* output, unsigned count) {
         constexpr float slew = 1.0f / 32.0f;  // Transition at most one sample per 32 frames.
         const float native = outgoing ? outgoing->actualLatency : 0.0f;
-        const float target = incoming ? std::max(native, incoming->actualLatency) : native;
+        const float aligned = incoming ? std::max(native, incoming->actualLatency) : native;
         if (!incoming && latency == native && outgoing) {
-            for (unsigned i = 0; i < count; ++i) outgoing->remember(outgoing->output[i]);
+            for (unsigned i = 0; i < count; ++i) {
+                outgoing->remember(outgoing->output[i]);
+                if (outgoing != &off) off.remember(std::isfinite(input[i]) ? input[i] : 0.0f);
+            }
             std::copy_n(outgoing->output.data(), count, output);
             return;
         }
         const unsigned warmFrames = warmupFrames(candidate);
-        const auto readyAt = warmFrames + static_cast<unsigned>(std::ceil(target));
-        if (!outgoing) latency = target;
+        const auto readyAt = warmFrames + static_cast<unsigned>(std::ceil(aligned));
+        const auto alignmentFrames = static_cast<unsigned>(std::ceil((aligned - native) / slew));
+        const auto alignAt = warmFrames - std::min(warmFrames, alignmentFrames);
+        if (!outgoing) latency = aligned;
         for (unsigned i = 0; i < count; ++i) {
             // Align only during a handoff. Moving the read position gradually
             // keeps the old stream continuous when the algorithms differ in latency.
+            const float target = outgoing && candidateFrames < alignAt ? native : aligned;
             latency += std::clamp(target - latency, -slew, slew);
             if (outgoing) outgoing->remember(outgoing->output[i]);
+            if (outgoing != &off && incoming != &off) off.remember(std::isfinite(input[i]) ? input[i] : 0.0f);
             output[i] = outgoing ? outgoing->delayed(latency - native) : 0.0f;
             if (!incoming) continue;
             incoming->remember(incoming->output[i]);
             if (candidateFrames <= warmFrames + rate / 4) ++candidateFrames;
-            if (candidateFrames <= readyAt || latency != target) continue;
+            if (candidateFrames <= readyAt || latency != aligned) continue;
             if (outgoing) {
                 const float amount = static_cast<float>(std::min(++fadePosition, fadeLength)) / fadeLength;
                 const float next = incoming->delayed(target - incoming->actualLatency);

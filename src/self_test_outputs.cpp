@@ -713,6 +713,9 @@ void outputSelfTests(const Expect& expect) {
         btOutputs["bluez_output.AA_BB_CC_DD_EE_FF"].keepAwake = true;
         expect("流す先: Bluetooth は既定で流さず、オンにすれば既定の出力のノードへ",
                btOff && keepAwakeTarget(bt, btOutputs) == "bluez_output.AA_BB_CC_DD_EE_FF.1");
+        bt.defaultInputKey = "bluez_input.AA_BB_CC_DD_EE_FF";
+        expect("A Bluetooth headset selected for capture must be free to change its playback profile",
+               keepAwakeTarget(bt, btOutputs).empty());
     }
     {
         // マイクの設定の取り込み（外からの変化・出口の切り替え）では、頭切れ防止は変えない

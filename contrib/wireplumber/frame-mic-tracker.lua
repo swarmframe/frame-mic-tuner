@@ -2,7 +2,7 @@
 -- Steam Frame のマイクのフィルターを、設定に合わせてオン・オフする WirePlumber スクリプト。
 -- Valve の /etc/wireplumber/scripts/microphone-tracker.lua の代わりに動く（元のファイルは書き換えない）。
 --
--- Keep one live capture through the default Frame mic's selected processing chain.
+-- Keep one live capture through the Frame mic's selected processing chain.
 -- The filter host discards this stream and apps continue to use the same public microphone.
 -- 元と違うところ:
 -- - エコー除去とノイズ除去を、それぞれ WirePlumber の設定で切れる（ノイズ除去は出力によらず設定どおり。
@@ -11,7 +11,7 @@
 --     wpctl settings --save frame-mic.noise-suppression true  # ノイズ除去を入れる
 --     wpctl settings --save frame-mic.auto-gain false         # エコー除去の自動音量調整を切る
 --   The live filter switches algorithms without moving the recording streams.
--- - エコー除去は、出力によらず本体（echo_cancel_*）だけを使い、予備（echo_cancel_fallback_*、SteamOS 20261015 から）は
+-- - 内蔵スピーカー出力では本体（echo_cancel_*）を使い、予備（echo_cancel_fallback_*、SteamOS 20261015 から）は
 --   使わない。Valve は Frame のスピーカー以外の出力で予備を使い、その消す音の側を今の出力の手前に入れるが、
 --   USB-C のドングルではそこから出力へのつながりが動き出せず、音が全部出なくなった（0.3.4）。予備のマイクの側だけを
 --   使うと、消す音の側が動かないのでマイクが無音になる。本体の消す音の側は Frame のスピーカーの手前に入る
@@ -93,8 +93,20 @@ SimpleEventHook {
     local _, om, _, props, flags, target = linking:unwrap_select_target_event (event)
     local name = props ["node.name"]
     local target_name = target and target.properties ["node.name"]
-    if name ~= BUILTIN_CAPTURE_LOOPBACK and (target_name ~= BUILTIN_SOURCE or
-        props ["media.class"] ~= "Stream/Input/Audio" or props ["node.virtual"] == "true" or flags.has_defined_target) then
+    if name ~= BUILTIN_CAPTURE_LOOPBACK then
+      if target_name ~= BUILTIN_SOURCE or watched_nodes[name] or props ["steamos.mic_filter"] == "true"
+          or props ["media.class"] ~= "Stream/Input/Audio" or props ["node.virtual"] == "true" then return end
+      if noise_mode () == 1 then return end
+      local public_mic = om:lookup {
+        type = "SiLinkable", Constraint { "node.name", "=", BUILTIN_SOURCE_LOOPBACK },
+      }
+      if public_mic then
+        flags.can_passthrough = false
+        event:set_data ("target", public_mic)
+        return
+      end
+      if bypass_filters or policy_noise == 1 then return end
+    elseif noise_mode () == 1 or bypass_filters or policy_noise == 1 then
       return
     end
     if target_name == LIVE_SOURCE then
@@ -105,7 +117,6 @@ SimpleEventHook {
         ((ns_modes[target_name] and target_name == selected_ns) or (policy_noise == 2 and valve_noise[target_name])) then
       return
     end
-    if noise_mode () == 1 then return end
     -- Drive the existing loopback with silence when the DSP is missing.
     -- A missing silence node must leave the input unlinked, never on raw PCM.
     local silence = silence_source and om:lookup {
@@ -137,6 +148,7 @@ local state = {
   frame_capture = false,
   keep_warm = false,
   source = "",  -- 既定のマイク（default.audio.source の名前）
+  sink = "",
 }
 local tracker_ready = false
 local ready_metadata
@@ -329,6 +341,7 @@ end
 local function read_defaults ()
   local defaults = find_metadata ("default")
   state.source = defaults and default_name (defaults, "default.audio.source") or ""
+  state.sink = defaults and default_name (defaults, "default.audio.sink") or ""
   return defaults
 end
 
@@ -524,7 +537,7 @@ local apply_all
 local valve_echo = { echo_cancel_source = true, dsp_source = true }
 
 local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
-  if not state.keep_warm then return end
+  if not state.keep_warm or not microphone_generation then return end
   local signature, linked = nil, {}
   local metadata = find_metadata ("filters")
   local live_state = live_metadata_int (metadata, LIVE_STATE)
@@ -571,13 +584,11 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   warm_signature = signature
   warm_links = signature and linked or {}
   set_warm_epoch (metadata, warm_epoch or "pending")
-  if live_failed and active <= 1 then
-    set_capture_status (metadata, "failed")
-  elseif using_live and not live_failed and not (live_ack and active == requested_noise) then
+  if using_live and not live_failed and not (live_ack and active == requested_noise) then
     set_capture_status (metadata, active == 0 and "pending" or "switching")
   elseif warm_epoch and probe.status == "flowing" and probe.epoch == warm_epoch then
     local degraded = live_failed or noise_fallback or ec_fallback or stock_noise_failed or bypass_filters or bypass_echo
-    if mode == 1 and requested_noise ~= 1 then
+    if (mode == 1 or (live_failed and active == 1)) and requested_noise ~= 1 then
       set_capture_status (metadata, "bypass")
     else
       set_capture_status (metadata, degraded and "fallback" or "ready")
@@ -715,11 +726,12 @@ local function watch_recording_route ()
   end
   stalled_checks = 0
   local preferred_noise_available = live_pair or not NS_FILTERS[requested_noise] or noise_pair
+  local retry_capture = route_ready and bypass_filters and live_pair and flow == "flowing"
   local retry_noise = not live_pair and not bypass_filters and requested_noise > 1 and preferred_noise_available and
       (noise_fallback or stock_noise_failed)
   local retry_idle = route_ready and not recording and not pending and state.keep_warm and flow == "flowing" and
       preferred_noise_available and (not requested_echo or ec_pair) and (bypass_filters or bypass_echo or ec_fallback)
-  if retry_noise or retry_idle then
+  if retry_noise or retry_idle or retry_capture then
     fallback_retry_checks = fallback_retry_checks + 1
     if fallback_retry_checks >= fallback_retry_delay then
       fallback_retry_delay = math.min (fallback_retry_delay * 2, 120)
@@ -728,7 +740,8 @@ local function watch_recording_route ()
       else
         reset_fallbacks ()
       end
-      Log.notice ("frame-mic-diag event=route.retry reason=" .. (retry_noise and "noise_recovery" or "warm_capture_idle"))
+      Log.notice ("frame-mic-diag event=route.retry reason=" ..
+          (retry_capture and "shared_capture_recovery" or retry_noise and "noise_recovery" or "warm_capture_idle"))
       apply_all (recording)
       return true
     end
@@ -798,10 +811,11 @@ local function watch_recording_route ()
     route_failures = route_failures + 1
     if route_failures >= (state.keep_warm and ROUTE_STARTUP_CHECKS or ROUTE_CONFIRM_CHECKS) then
       if selected_ns == LIVE_SOURCE and requested_noise ~= 1 and ec_ok then
-        -- Rescan a broken route with backoff. Disabling the live filter here
-        -- used to hand the public input to the raw mic while a game was open.
-        route_failures = 0
-        if warm_retry_checks == 0 then restart_warm_probe () end
+        -- A broken shared link is independent of an algorithm handoff. Keep the
+        -- existing public node usable and retry its upstream route with backoff.
+        bypass_filters = true
+        Log.warning ("frame-mic-diag event=route.bypassed reason=live_capture_path_unlinked")
+        apply_all (recording)
         return true
       end
       if not ec_ok or not ns_ok then
@@ -845,9 +859,7 @@ apply_all = function (recording)
     return
   end
   local defaults = read_defaults ()
-  local warm_enabled = Settings.get_boolean ("frame-mic.keep-warm")
-  local keep_warm = state.source == BUILTIN_SOURCE_LOOPBACK and warm_enabled
-  local waiting_for_default = warm_enabled and state.source == ""
+  local keep_warm = Settings.get_boolean ("frame-mic.keep-warm")
   local was_recording = state.frame_capture
   local warmth_changed = state.keep_warm ~= keep_warm
   local pending = false
@@ -895,9 +907,12 @@ apply_all = function (recording)
     Settings.set (DEFERRED_KEY, Json.Int (0))
   end
   local filter = not live_pair and NS_FILTERS[mode] or nil
-  local echo = Settings.get_boolean (ECHO_KEY)
+  -- The AEC reference is wired to the built-in speaker. A Bluetooth or USB
+  -- playback route must not depend on that device running.
+  local speaker_output = state.sink == "" or state.sink:match ("HiFi__Speaker__sink$") ~= nil
+  local echo = speaker_output and Settings.get_boolean (ECHO_KEY)
   local ec = echo and Settings.get_boolean (GAIN_KEY) == false
-  echo_deferred = keep_warm and (recording or pending) and echo_enabled ~= nil and
+  echo_deferred = speaker_output and keep_warm and (recording or pending) and echo_enabled ~= nil and
       (echo ~= echo_enabled or ec ~= requested_echo)
   if echo_deferred then echo, ec = echo_enabled, requested_echo end
   local selection_changed = live_changed or (not live_pair and mode ~= requested_noise)
@@ -988,15 +1003,15 @@ apply_all = function (recording)
   local plan = table.concat ({ tostring(microphone), tostring(selected_ec and ec_pair or false),
     tostring(selected_ns and (live_pair or applied_pair) or false), tostring(live_pair and "live" or mode), tostring(bypass_filters),
     tostring(echo and not bypass_echo), tostring(ec_fallback), tostring(noise_fallback),
-    tostring(not not can_warm), tostring(waiting_for_default) }, "/")
+    tostring(not not can_warm) }, "/")
   if plan ~= route_plan or (capture_ended and not keep_warm) or warmth_changed or metadata:find (0, EPOCH_KEY) == nil then
     route_plan, route_failures = plan, 0
     stalled_checks = 0
     bypass_checks = 0
     fallback_retry_checks = 0
     warm_signature, warm_epoch, warm_links = nil, nil, {}
-    set_warm_epoch (metadata, (keep_warm or waiting_for_default) and "pending" or "disabled")
-    set_capture_status (metadata, (not keep_warm and not waiting_for_default) and "disabled" or "pending")
+    set_warm_epoch (metadata, can_warm and "pending" or "disabled")
+    set_capture_status (metadata, can_warm and "pending" or "disabled")
   end
   if (state.stream_count > 0 or keep_warm) and not route_timer then
     route_timer = true
@@ -1148,7 +1163,7 @@ SimpleEventHook {
     EventInterest {
       Constraint { "event.type", "=", "metadata-changed" },
       Constraint { "metadata.name", "=", "default" },
-      Constraint { "event.subject.key", "c", "default.audio.source", "target.object", "target.node" },
+    Constraint { "event.subject.key", "c", "default.audio.source", "default.audio.sink", "target.object", "target.node" },
     }
   },
   execute = function (event)

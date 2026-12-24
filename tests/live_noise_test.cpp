@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -77,7 +78,8 @@ int main(int argc, char** argv) {
                         "The failover test requires two backups and a missing requested filter");
         input.fill(-0.1f);  // The FFT-v2 test filter rejects negative input.
         run(1);
-        ok &= check(silent() && apply(missing).active() == 0, "A failed backup emitted audio");
+        ok &= check(output.back() == -0.1f && apply(missing).active() == 1,
+                    "A missing filter blocked emergency capture");
         run(30);
         ok &= check(apply(missing).active() == 3 && apply(missing).failed() == 5 && output.back() == -0.025f,
                     "A failed warmup did not hand capture to the next backup");
@@ -88,7 +90,7 @@ int main(int argc, char** argv) {
         ok &= check(apply(missing).active() == 4, "The preferred backup did not take over");
         input.fill(-0.1f);
         run(1);
-        ok &= check(silent(), "An active backup emitted invalid audio");
+        ok &= check(output.back() == -0.1f, "An active backup failure interrupted emergency capture");
         run(30);
         ok &= check(apply(missing).active() == 3 && apply(missing).failed() == 5 && output.back() == -0.025f,
                     "An active backup failure did not hand capture to the next backup");
@@ -120,7 +122,8 @@ int main(int argc, char** argv) {
             run(4);
             input.fill(0.1f);
             run(50);
-            ok &= check(silent(), "Exhausted backups did not back off before retrying");
+            ok &= check(output.back() == 0.1f && apply(missing).active() == 1,
+                        "All filters failed without keeping capture audible");
             run(250);
             ok &= check(apply(missing).active() == 4 && apply(missing).failed() == 5,
                         "Backups did not recover after a transient failure of all available filters");
@@ -156,6 +159,28 @@ int main(int argc, char** argv) {
         descriptor.cleanup(instance);
         const auto remaining = instances(&peak);
         ok &= check(remaining == 0 && peak == 2, "The switcher retained plugins after teardown or exceeded its pool");
+        if (!state.available(2)) {
+            char temporary[] = "/tmp/frame-mic-live-noise-XXXXXX";
+            if (!mkdtemp(temporary)) return 1;
+            setenv("LADSPA_PATH", temporary, 1);
+            instance = descriptor.instantiate(&descriptor, 48000);
+            for (size_t i = 0; i < controls.size(); ++i) descriptor.connect_port(instance, 2 + i, &controls[i]);
+            descriptor.connect_port(instance, 0, input.data());
+            descriptor.connect_port(instance, 1, output.data());
+            descriptor.activate(instance);
+            input.fill(0.1f);
+            const auto recoveryRequest = LiveNoiseRequest::make(4, 8);
+            apply(recoveryRequest);
+            run(300);
+            ok &= check(output.back() == 0.1f && apply(recoveryRequest).failed() == 4,
+                        "No denoiser was installed, but capture did not recover to dry audio");
+            std::filesystem::create_symlink(mockPath, std::string(temporary) + "/frame-mic-fft-v2.so");
+            run(350);
+            ok &= check(output.back() == 0.025f && apply(recoveryRequest).applied(recoveryRequest),
+                        "Restoring a missing algorithm did not recover the existing capture stream");
+            descriptor.cleanup(instance);
+            std::filesystem::remove_all(temporary);
+        }
         dlclose(mockLibrary);
         dlclose(library);
         return ok ? 0 : 1;
@@ -231,7 +256,8 @@ int main(int argc, char** argv) {
                     "An unavailable mode replaced the working denoiser");
         descriptor.activate(instance);
         run(10);
-        ok &= check(silent() && apply(missing).active() == 0, "An unavailable cold-start mode leaked audio");
+        ok &= check(output.back() == 0.1f && apply(missing).active() == 1,
+                    "An unavailable cold-start mode blocked emergency capture");
         run(70);
         ok &= check(apply(missing).active() == 4 && apply(missing).failed() == 2 && !apply(missing).applied(missing),
                     "An unavailable saved mode prevented a working denoiser from restoring capture");
@@ -242,7 +268,7 @@ int main(int argc, char** argv) {
     run(15);
     input.fill(std::numeric_limits<float>::quiet_NaN());
     run(1);
-    ok &= check(silent() && apply(off).failed() == 1, "The current algorithm emitted non-finite PCM");
+    ok &= check(silent() && apply(off).applied(off), "Off did not sanitize non-finite PCM");
     descriptor.cleanup(instance);
     ok &= check(apply(off).value == 0, "The retired instance still published status");
     for (int i = 0; i < 50; ++i) {

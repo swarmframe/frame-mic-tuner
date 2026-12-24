@@ -22,6 +22,7 @@ constexpr char kHealthKey[] = "frame-mic.capture-health";
 constexpr char kWarmKey[] = "frame-mic.capture-warm";
 constexpr char kProbeRetryKey[] = "frame-mic.capture-probe-retry";
 constexpr char kEpochKey[] = "frame-mic.capture-epoch";
+constexpr char kCaptureStatusKey[] = "frame-mic.capture-status";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
 constexpr unsigned kStallChecks = 4;
@@ -150,6 +151,7 @@ struct CaptureProbe {
     uint64_t lastDspFrames = 0;
     unsigned dspStallChecks = 0;
     bool dspStalled = false;
+    bool captureBypass = false;
 
     explicit CaptureProbe(pw_core* connection)
         : core(connection), registry(pw_core_get_registry(core, PW_VERSION_REGISTRY, 0)) {
@@ -208,6 +210,8 @@ struct CaptureProbe {
                         epoch.copy(probe.requestedEpoch.data(), epoch.size());
                     }
                 }
+                if (!key || std::string_view(key) == kCaptureStatusKey)
+                    probe.captureBypass = key && value && std::string_view(value) == "bypass";
                 if (!key || std::string_view(key) == kLiveNoiseRequest) {
                     probe.liveRequest = key && value ? LiveNoiseRequest::parse(value) : LiveNoiseRequest{};
                     // During an update the previously installed tracker can
@@ -233,6 +237,7 @@ struct CaptureProbe {
         requestedWarm = false;
         requestedProbeRetry = 0;
         requestedEpoch = {};
+        captureBypass = false;
         liveRequest = {};
         livePublished = 0;
         if (switchNoise) switchNoise(0, nullptr);
@@ -242,10 +247,12 @@ struct CaptureProbe {
         if (switchNoise) {
             uint64_t frames = 0;
             uint64_t current = switchNoise(liveRequest.value, &frames);
-            // Only diagnose a stopped DSP when the warm probe has proven
-            // the same topology is still linked and delivering PCM.
-            if (liveRequest.value && requestedWarm && requestedEpoch[0] && requestedEpoch == health.publishedEpoch &&
-                health.health == "flowing" && frames == lastDspFrames) {
+            // A stalled shared graph can stop both the warm probe and the DSP.
+            // Once the DSP has run, probe replacement must not restart its timer.
+            const bool established = lastDspFrames != 0 ||
+                (requestedEpoch[0] && requestedEpoch == health.publishedEpoch);
+            if (liveRequest.value && requestedWarm && !captureBypass && established &&
+                LiveNoiseState{current}.available(1) && frames == lastDspFrames) {
                 ++dspStallChecks;
             } else {
                 dspStallChecks = 0;

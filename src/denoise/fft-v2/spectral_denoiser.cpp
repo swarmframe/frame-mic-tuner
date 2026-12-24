@@ -231,6 +231,7 @@ void SpectralDenoiserV2::reset() noexcept {
     popCenter_ = 0;
     popVoice_ = popPresence_ = 0;
     silent_ = 0;
+    muteResumeHops_ = 0;
     position_ = 0;
     pitchSignal_.fill(0.0f);
     bassPitchSignal_.fill(0.0f);
@@ -1316,6 +1317,7 @@ void SpectralDenoiserV2::processFrame() noexcept {
             band.noise.tick();
         }
         if (silent_ == 0) {
+            muteResumeHops_ = 0;
             for (auto& band : unvoicedBands_) {
                 band.hold = band.age = 0;
                 band.clearEpisode();
@@ -1326,7 +1328,10 @@ void SpectralDenoiserV2::processFrame() noexcept {
             rumbleTone_ = {};
             std::fill_n(shortPower_.begin(), bins_, kPowerFloor);
         }
-        if (silent_ < silenceHops_ && ++silent_ == silenceHops_) resetNoiseEstimator();
+        if (silent_ < silenceHops_ && ++silent_ == silenceHops_) {
+            if (age_ >= startupHops_) rememberMuteProfile();
+            resetNoiseEstimator();
+        }
     } else {
         silent_ = 0;
     }
@@ -1345,7 +1350,10 @@ void SpectralDenoiserV2::processFrame() noexcept {
     else if (transient) whine_.previous = {};
     else if (age_ > kSeedHops) removeWhine();
     if (transient && floorGain_ < 1.0f) applyTransientGains();
-    if (energy > 0 && !transient && floorGain_ < 1.0f) {
+    if (muteResumeHops_ && silent_ == 0) {
+        if (!transient && floorGain_ < 1.0f) applyResumeGain();
+        --muteResumeHops_;
+    } else if (energy > 0 && !transient && floorGain_ < 1.0f) {
         for (int k = 0; k < bins_; ++k) spectrum_[k] *= std::max(gain_[k], floorGain_);
     }
     if (energy > 0) {
@@ -1362,6 +1370,39 @@ void SpectralDenoiserV2::processFrame() noexcept {
     removeRumbleTone();
     removeMainsHum();
     std::copy_n(input_.begin() + hop_, hop_, input_.begin());
+}
+
+void SpectralDenoiserV2::rememberMuteProfile() noexcept {
+    muteNoise_.fill(0.0f);
+    for (int k = 0; k < bins_; ++k) {
+        muteGain_[k] = gain_[k];
+        muteNoise_[bandIndex_[k]] += ambient_[k];
+    }
+    muteResumeHops_ = startupHops_;
+}
+
+void SpectralDenoiserV2::applyResumeGain() noexcept {
+    Bands observed {};
+    for (int k = 0; k < bins_; ++k) observed[bandIndex_[k]] += std::norm(spectrum_[k]);
+    float total = 0.0f, reference = 0.0f;
+    for (size_t band = 0; band < observed.size(); ++band) {
+        total += observed[band];
+        reference += muteNoise_[band];
+    }
+    // Recall gains only for a comparable noise bed. Keep the fresh estimator
+    // and its foreground protection independent of the recalled spectrum.
+    const float level = total / std::max(reference, kPowerFloor);
+    const float amount = confidence(level, 0.4f, 0.7f) * (1.0f - confidence(level, 1.4f, 2.0f)) *
+        confidence(static_cast<float>(muteResumeHops_), 0.0f, 0.3f * startupHops_);
+    Bands recall {};
+    for (size_t band = 0; band < recall.size(); ++band) {
+        const float ratio = observed[band] / std::max(muteNoise_[band], kPowerFloor);
+        recall[band] = amount * (1.0f - confidence(ratio, 1.45f, 2.1f));
+    }
+    for (int k = 0; k < bins_; ++k) {
+        const float recalled = 1.0f + recall[bandIndex_[k]] * (muteGain_[k] - 1.0f);
+        spectrum_[k] *= std::max(std::min(gain_[k], recalled), floorGain_);
+    }
 }
 
 void SpectralDenoiserV2::adaptNoiseDrop(const Bins& power) noexcept {

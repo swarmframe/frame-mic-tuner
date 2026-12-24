@@ -148,9 +148,9 @@ public:
 
     void resetHistory() noexcept { history_ = {}; }
 
-    bool matches(const MicState& settings) noexcept {
+    bool matches(NoiseMode mode) noexcept {
         const auto& route = currentRoute();
-        return route && route->matchesRequestedNoise(settings.noiseMode(), liveRequest_, liveState_);
+        return route && route->matchesRequestedNoise(mode, liveRequest_, liveState_);
     }
 
     const char* firstRouteLabel() const { return label(history_.first()); }
@@ -467,6 +467,10 @@ const pw_stream_events& VoiceCheck::recordEvents() {
             if (buffer->buffer != nullptr && buffer->buffer->n_datas > 0 && buffer->buffer->datas != nullptr) {
                 const spa_data& d = buffer->buffer->datas[0];
                 if (d.data != nullptr && d.chunk != nullptr && d.maxsize > 0) {
+                    if (d.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) {
+                        pw_stream_queue_buffer(stream, buffer);
+                        return;
+                    }
                     if (d.chunk->size >= sizeof(int16_t)) self->captureBuffers_.fetch_add(1, std::memory_order_relaxed);
                     if (!recording) {
                         pw_stream_queue_buffer(stream, buffer);
@@ -634,7 +638,7 @@ pw_stream* VoiceCheck::connectRecording(bool standby) {
     return stream;
 }
 
-bool VoiceCheck::prepareRecording(const MicState& settings) {
+bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseMode> requested) {
     if (!settings.loaded) return false;
     if (recording()) return true;
     const double now = nowSeconds();
@@ -675,7 +679,7 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
         auto* stream = connectRecording(true);
         if (stream && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
     }
-    const bool ready = captureReady(settings, now);
+    const bool ready = captureReady(requested.value_or(settings.noiseMode()), now);
     if (ready) nextRecordPrepare_ = now + 1.0;
     if (auto* stream = captureStream_.load(std::memory_order_relaxed)) {
         const auto state = pw_stream_get_state(stream, nullptr);
@@ -689,7 +693,7 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
     return ready && settings.readyForVoiceCheck();
 }
 
-bool VoiceCheck::captureReady(const MicState& settings, double now) {
+bool VoiceCheck::captureReady(NoiseMode mode, double now) {
     auto* stream = captureStream_.load(std::memory_order_relaxed);
     if (!stream || recordWriterActive_.load()) return false;
     const auto state = pw_stream_get_state(stream, nullptr);
@@ -699,7 +703,7 @@ bool VoiceCheck::captureReady(const MicState& settings, double now) {
         captureProgressAt_ = now;
     }
     return state == PW_STREAM_STATE_STREAMING && captureProgressAt_ > 0 &&
-           now - captureProgressAt_ < kNoProgressSec && recordRoute_ && recordRoute_->matches(settings);
+           now - captureProgressAt_ < kNoProgressSec && recordRoute_ && recordRoute_->matches(mode);
 }
 
 void VoiceCheck::destroyStandbyRecording() {
@@ -717,7 +721,8 @@ void VoiceCheck::cancelPreparation() {
     nextRecordPrepare_ = 0.0;
 }
 
-bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const std::function<bool()>& canRecord) {
+bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const std::function<bool()>& canRecord,
+                                std::optional<NoiseMode> requested) {
     exportedDirectory_.clear();
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden() || !settings.readyForVoiceCheck()) return false;
@@ -728,11 +733,12 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     VoiceClip pending;
     pending.recordedAt = std::time(nullptr);
     pending.quickMode = quickMode;
-    pending.noiseMode = settings.noiseMode();
-    pending.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
+    pending.noiseMode = requested.value_or(settings.noiseMode());
+    const bool parametersCurrent = pending.noiseMode == settings.noiseMode();
+    pending.nsParamsKnown = parametersCurrent && settings.nsParams.vadKnown && settings.nsParams.graceKnown;
     pending.nsVad = settings.nsParams.vad;
     pending.nsGrace = settings.nsParams.grace;
-    pending.steadyDbKnown = settings.steadyParams.dbKnown;
+    pending.steadyDbKnown = parametersCurrent && settings.steadyParams.dbKnown;
     pending.steadyDb = settings.steadyParams.db;
     // 音の出口とマイク（履歴に「AB13X・エコー除去オフ」「AB13X のマイク（処理なし）」などと出す）
     const AudioDevices& devices = settings.devices;
@@ -743,7 +749,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     pending.inputKnown = !devices.defaultInputKey.empty();
     pending.externalMic = pending.inputKnown && !isBuiltinMic(devices.defaultInputKey);
     if (pending.inputKnown && !pending.externalMic && (settings.noiseSelection > 0 || settings.nsKnown))
-        pending.selectedNoiseMode = settings.noiseMode();
+        pending.selectedNoiseMode = pending.noiseMode;
     std::string sourceName;
     try {
         pending.outputName = output != nullptr ? output->name : devices.defaultOutputKey;
@@ -769,7 +775,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     auto* stream = captureStream_.load(std::memory_order_relaxed);
     if (!cancelled && captureOnDemand_) stream = connectRecording(false);
     const bool ready = captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load()
-                                       : captureReady(settings, recordProgressAt_);
+                                       : captureReady(pending_.noiseMode, recordProgressAt_);
     if (!cancelled && ready && !captureOnDemand_) {
         const spa_dict_item props[] = {{"frame-mic.voice-standby", "false"}};
         const spa_dict dict = SPA_DICT_INIT_ARRAY(props);

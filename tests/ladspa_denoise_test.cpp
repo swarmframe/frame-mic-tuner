@@ -186,6 +186,16 @@ void checkFft(const char* legacy, const char* v2) {
     }
 }
 
+void checkFftV2MuteProfile(const char* v2, bool report) {
+    auto input = whiteNoise(11 * kRate, 0.002f, 350);
+    std::fill(input.begin() + 5 * kRate, input.begin() + 9 * kRate, 0.0f);
+    const auto afterMute = process(v2, input, 137);
+    const double resumed = level(input, afterMute, 9.03, 9.25);
+    const double steady = level(input, afterMute, 4.5, 4.9);
+    if (report) std::printf("digital_mute,350,%f,%f,%f\n", resumed, resumed, steady);
+    else require(resumed < -15, "a long digital mute erased learned noise suppression");
+}
+
 void checkFftResume(const char* v2) {
     const auto noise = whiteNoise(6 * kRate, 0.002f, 225);
     // Resume at opposite ends of the first active hop and in between.
@@ -1390,6 +1400,7 @@ int main(int argc, char** argv) {
             if (report) std::puts("scene,seed,cold_db,trained_db,steady_background_db");
             checkFftForegroundAdaptation(argv[2], report);
             checkFftRecurringNoise(argv[2], report);
+            checkFftV2MuteProfile(argv[2], report);
             return 0;
         }
         checkFft(argv[1], argv[2]);

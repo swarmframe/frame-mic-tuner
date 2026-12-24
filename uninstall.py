@@ -197,7 +197,7 @@ def capture_startup_settled(objects):
         return epoch is None and shared.tracker_ready(objects)
     if status == "disabled":
         return True
-    if status not in ("ready", "fallback") or not isinstance(epoch, str):
+    if status not in ("ready", "fallback", "bypass") or not isinstance(epoch, str):
         return False
     _, separation, serials = epoch.rpartition("/")
     if not separation or not serials:

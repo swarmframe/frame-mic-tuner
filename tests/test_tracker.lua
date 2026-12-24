@@ -548,7 +548,13 @@ local function select_source (source)
   hooks["frame-mic-defaults-changed"] ()
 end
 select_source ("external-mic")
-assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and not enabled ("echo_cancel_sink"))
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("echo_cancel_sink"),
+    "a temporary external input must not cool the built-in chain")
+stores.default[0]["default.audio.sink"] = "bluez_output.example.1"
+hooks["frame-mic-defaults-changed"] ()
+assert (not enabled ("echo_cancel_sink") and enabled ("frame_mic_fft_v3_source"),
+    "Bluetooth playback must work without the internal speaker reference")
+stores.default[0]["default.audio.sink"] = nil
 select_source (mic)
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("echo_cancel_sink"))
 local function status () return stores.filters[0]["frame-mic.capture-status"] end
@@ -772,6 +778,9 @@ link (live_source, loopback)
 advance (250)
 local live_epoch = epoch ()
 assert (live_epoch:match ("^1/"))
+select_source ("external-mic")
+assert (epoch () == live_epoch and enabled (live_source), "external selection must preserve the warm live epoch")
+select_source (mic)
 probe_properties["frame-mic.capture-epoch"] = live_epoch
 advance (250)
 assert (status () == "ready")
@@ -807,10 +816,11 @@ local function target (name, protocol)
   end }
 end
 local silence = target ("frame_mic_protected_silence")
+local public = target (mic)
 local function protected_target (name, initial, explicit)
   local event = {
     props = { ["node.name"] = name, ["media.class"] = "Stream/Input/Audio" },
-    om = { lookup = function () return silence end },
+    om = { lookup = function (_, interest) return interest[1][3] == mic and public or silence end },
     flags = { has_defined_target = explicit },
     target = initial,
     set_data = function (self, _, chosen) self.target = chosen end,
@@ -823,8 +833,21 @@ local live = target (live_source, "2")
 assert (protected_target (capture, live) == live, "the hot path must keep the standard link")
 assert (protected_target (capture, bare) == silence, "a missing DSP must mute the public input")
 assert (protected_target (capture, target (live_source)) == silence, "an older DSP can fail open")
-assert (protected_target ("startup-game", bare) == silence, "automatic startup must not select the raw Frame input")
-assert (protected_target ("other-device", bare, true) == bare, "preserve an explicit hardware target")
+assert (protected_target ("startup-game", bare) == public, "automatic capture must use the public Frame input")
+assert (protected_target ("explicit-game", bare, true) == public, "an explicit built-in target must use the same pipeline")
+local external = target ("external-mic")
+assert (protected_target ("external-game", external, true) == external, "preserve an explicit external target")
+audio.objects[ids["live-switch-game"]].state = "running"
+link (mic, "live-switch-game")
+links:remove (live_capture)
+advance (5500)
+assert (not enabled (live_source) and protected_target (capture, bare) == bare,
+    "a failed live link must restore capture even while the game stays open")
+link (raw, loopback)
+advance (2500)
+assert (enabled (live_source), "a live graph must retry while the game is using emergency capture")
+link (raw, live_capture)
+link (live_source, loopback)
 audio:remove (ids[live_capture])
 local compatible = target ("frame_mic_fft_v3_source")
 assert (enabled ("frame_mic_fft_v3_source") and protected_target (capture, compatible) == compatible,

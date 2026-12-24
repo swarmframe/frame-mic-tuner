@@ -89,8 +89,9 @@ public:
     VoiceCheck& operator=(const VoiceCheck&) = delete;
 
     /** Prepare the stream and its recording buffer before enabling Record. */
-    bool prepareRecording(const MicState& settings);
+    bool prepareRecording(const MicState& settings, std::optional<NoiseMode> requested = {});
     void cancelPreparation();
+    void reportRecordUnavailable() { error_ = VoiceError::Record; }
 
     /**
      * 録音を始める（再生中なら止める）。既定の入力につなぐ。node.virtual は付けない
@@ -100,7 +101,7 @@ public:
      * @return 始められたら true
      */
     bool startRecording(const MicState& settings, bool quickMode = false,
-                        const std::function<bool()>& canRecord = {});
+                        const std::function<bool()>& canRecord = {}, std::optional<NoiseMode> requested = {});
 
     /**
      * 録音を止めて、録った音を履歴のいちばん上に入れる（6 件目ならいちばん古いものを消す）。
@@ -203,7 +204,7 @@ private:
     bool ensureLoop();
     pw_stream* connectRecording(bool standby);  // Called with the control loop locked.
     void destroyStandbyRecording();  // Called with the control loop locked.
-    bool captureReady(const MicState& settings, double now);  // Control loop locked.
+    bool captureReady(NoiseMode mode, double now);  // Control loop locked.
 
     void finishRecording(const char* reason, bool failed);
     void finishPlayback(const char* reason, bool failed);

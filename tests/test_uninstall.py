@@ -1816,7 +1816,7 @@ with open(sys.argv[1], "r+b") as source:
         links = [{"type": "PipeWire:Interface:Link", "info": {"state": "active", "props": {"object.serial": serial}}}
                  for serial in (61, 62)]
         self.assertFalse(removal.capture_startup_settled([metadata, probe, *links]))
-        for result in ("ready", "fallback"):
+        for result in ("ready", "fallback", "bypass"):
             with self.subTest(result=result):
                 status["value"] = result
                 props["frame-mic.capture-epoch"] = "4/1/52,53"
@@ -1825,8 +1825,6 @@ with open(sys.argv[1], "r+b") as source:
                 props["frame-mic.capture-epoch"] = epoch["value"]
                 self.assertFalse(removal.capture_startup_settled([metadata, probe, links[0]]))
                 self.assertTrue(removal.capture_startup_settled([metadata, probe, *links]))
-        status["value"] = "bypass"
-        self.assertFalse(removal.capture_startup_settled([metadata, probe, *links]))
         status["value"] = "disabled"
         self.assertTrue(removal.capture_startup_settled([metadata]))
         metadata["metadata"].clear()
