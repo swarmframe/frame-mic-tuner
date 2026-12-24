@@ -8,3 +8,4 @@ LEGAL-RISK-REPORT_*.md
 /prompts/
 /temp/
 __pycache__
+/experiments/
