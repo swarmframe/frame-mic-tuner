@@ -165,7 +165,7 @@ private:
     // stream and retain them until PipeWire has destroyed the stream.
     std::atomic<pw_stream*> recordStream_ {nullptr};
     std::vector<int16_t> recordBuffer_;
-    std::atomic<size_t> recordFrames_ {0};  // Includes the warmup frames.
+    std::atomic<size_t> recordFrames_ {0};
     size_t lastRecordFrames_ = 0;
     StreamFailure recordFailure_;
     double recordProgressAt_ = 0.0;

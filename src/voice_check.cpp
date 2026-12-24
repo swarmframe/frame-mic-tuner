@@ -25,9 +25,6 @@
 
 namespace {
 
-/** つないだ直後に捨てる長さ（秒）。tracker がフィルターを入れて、つなぎ方が落ち着くまで。 */
-constexpr double kWarmupSec = 0.3;
-constexpr size_t kWarmupFrames = static_cast<size_t>(kWarmupSec * kVoiceRate);
 constexpr size_t kRecordFrames = static_cast<size_t>(kVoiceMaxSec * kVoiceRate);
 constexpr size_t kMinClipFrames = static_cast<size_t>(0.2 * kVoiceRate);
 static_assert(std::atomic<pw_stream*>::is_always_lock_free &&
@@ -173,7 +170,7 @@ private:
     }
 
     void observeChange() noexcept {
-        if (valid_ && history_.consistent() && frames_.load(std::memory_order_acquire) > kWarmupFrames) {
+        if (valid_ && history_.consistent() && frames_.load(std::memory_order_acquire) > 0) {
             history_.observe(currentRoute());
         }
     }
@@ -390,7 +387,7 @@ const pw_stream_events& VoiceCheck::recordEvents() {
                     const size_t offset = d.chunk->offset % d.maxsize;
                     size_t frames = self->recordFrames_.load(std::memory_order_relaxed);
                     const size_t count = std::min<size_t>(std::min(d.chunk->size, d.maxsize) / sampleBytes,
-                                                         kWarmupFrames + kRecordFrames - frames);
+                                                         kRecordFrames - frames);
                     int peak = 0;
                     const auto consume = [&](const uint8_t* samples, size_t length) {
                         for (size_t i = 0; i < length; ++i) {
@@ -398,12 +395,7 @@ const pw_stream_events& VoiceCheck::recordEvents() {
                             std::memcpy(&sample, samples + i * sampleBytes, sampleBytes);
                             peak = std::max(peak, std::abs(static_cast<int>(sample)));
                         }
-                        const size_t skip = std::min(kWarmupFrames - std::min(kWarmupFrames, frames), length);
-                        if (length > skip) {
-                            const size_t position = frames + skip - kWarmupFrames;
-                            std::memcpy(self->recordBuffer_.data() + position, samples + skip * sampleBytes,
-                                        (length - skip) * sampleBytes);
-                        }
+                        std::memcpy(self->recordBuffer_.data() + frames, samples, length * sampleBytes);
                         frames += length;
                     };
                     if (count > 0) {
@@ -572,7 +564,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     lastRecordFrames_ = 0;
     recordFailure_ = {};
     recordProgressAt_ = nowSeconds();
-    recordDeadline_ = recordProgressAt_ + kWarmupSec + kVoiceMaxSec + kNoProgressSec;
+    recordDeadline_ = recordProgressAt_ + kVoiceMaxSec + kNoProgressSec;
     levelPeak_ = 0;
 
     // Connect inactive. Recheck visibility around activation with the loop locked
@@ -584,16 +576,15 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
         recordStream_ = connectStream("frame-mic-tuner-record", true);
         cancelled = hidden();
         if (recordStream_ != nullptr && !cancelled) {
+            recordRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_));
+            if (recordRoute_) recordRoute_->attach(recordStream_);
             activationResult = pw_stream_set_active(recordStream_, true);
             cancelled = hidden();
         }
         if (recordStream_ != nullptr && (cancelled || activationResult < 0)) {
+            recordRoute_.reset();
             pw_stream_destroy(recordStream_.exchange(nullptr));
         }
-    }
-    if (recordStream_ != nullptr) {
-        recordRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_));
-        if (recordRoute_) recordRoute_->attach(recordStream_);
     }
     pw_thread_loop_unlock(loop_);
     if (activationResult < 0) {
@@ -624,7 +615,7 @@ void VoiceCheck::stopRecording() {
 void VoiceCheck::finishRecording(const char* reason, bool failed) {
     if (recordStream_ == nullptr) return;
     pw_thread_loop_lock(loop_);
-    const bool hasClip = recordFrames_.load(std::memory_order_acquire) >= kWarmupFrames + kMinClipFrames;
+    const bool hasClip = recordFrames_.load(std::memory_order_acquire) >= kMinClipFrames;
     const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
     const StreamFailure failure = recordFailure_;
     const char* startMode = "unverified";
@@ -643,8 +634,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     auto samples = std::exchange(recordBuffer_, {});
     auto pending = std::exchange(pending_, {});
     const auto sourceName = std::exchange(recordSourceName_, {});
-    const size_t frames = recordFrames_.load(std::memory_order_acquire);
-    const size_t count = frames - std::min(kWarmupFrames, frames);
+    const size_t count = recordFrames_.load(std::memory_order_acquire);
     if (verifiedRoute && verifiedRoute->noiseMode) {
         const bool expectedBuiltin = pending.inputKnown && !pending.externalMic;
         pending.inputKnown = true;
@@ -786,7 +776,7 @@ bool VoiceCheck::update() {
             lastRecordFrames_ = frames;
             recordProgressAt_ = now;
         }
-        full = frames == kWarmupFrames + kRecordFrames;
+        full = frames == kRecordFrames;
         if (!full) {
             recordFailure = recordFailure_.reason;
             if (!recordFailure && now - recordProgressAt_ >= kNoProgressSec)
@@ -859,7 +849,7 @@ VoiceView VoiceCheck::view() {
     view.recording = recordStream_ != nullptr;
     if (view.recording) {
         const size_t frames = recordFrames_.load(std::memory_order_relaxed);
-        view.recordSec = static_cast<double>(frames - std::min(kWarmupFrames, frames)) / kVoiceRate;
+        view.recordSec = static_cast<double>(frames) / kVoiceRate;
         view.levelDb = peakToDb(levelPeak_.exchange(0, std::memory_order_relaxed) / 32768.0f);
     }
     view.playing = playStream_ != nullptr;

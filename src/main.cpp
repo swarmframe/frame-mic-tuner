@@ -1506,14 +1506,17 @@ int runSelfTest() {
     expect("systemctl: not-found → ユニットファイルなし", parseAutostart("not-found\n") == Autostart::Missing);
     expect("systemctl: enabled → 有効", parseAutostart("enabled\n") == Autostart::Enabled);
 
-    // pw-link -l の出力（イヤホン: EQ → 出力。フィルターが入っているのでマイク使用中）
+    // pw-link -l の出力（イヤホン: EQ → 出力 → 録音アプリ）
+    const std::string frameRecorderLink =
+        "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source:capture_MONO\n"
+        "  |-> pw-record:input_MONO\n";
     const std::string links =
         "alsa_input.platform-sound.HiFi__Mic__source:capture_FL\n"
         "  |-> eq_capture:input_FL\n"
         "eq_source:capture_MONO\n"
         "  |-> alsa_loopback_stream.alsa_input.platform-sound.HiFi__Mic__source:input_MONO\n";
     MicState state;
-    parseLinks(links, state);
+    parseLinks(links + frameRecorderLink, state);
     expect("pw-link: マイク → EQ → 出力、使用中",
            state.linksKnown && state.inUse && state.chain.size() == 1 &&
                state.chain[0].kind == ChainStage::Kind::Eq);
@@ -1541,6 +1544,9 @@ int runSelfTest() {
         "  |-> alsa_loopback_stream.alsa_input.platform-sound.HiFi__Mic__source:input_MONO\n";
     MicState steadyChain;
     parseLinks(steadyLinks, steadyChain);
+    expect("pw-link: a prepared passive filter chain is idle without a recorder",
+           steadyChain.linksKnown && !steadyChain.inUse && steadyChain.users.empty());
+    parseLinks(steadyLinks + frameRecorderLink, steadyChain);
     expect("pw-link: マイク → EQ → 一定の雑音を消す → 出力（新しい段の種類）",
            steadyChain.linksKnown && steadyChain.inUse && steadyChain.chain.size() == 2 &&
                steadyChain.chain[0].kind == ChainStage::Kind::Eq &&
@@ -1557,7 +1563,7 @@ int runSelfTest() {
         "frame_mic_ec_source:capture_MONO\n"
         "  |-> alsa_loopback_stream.alsa_input.platform-sound.HiFi__Mic__source:input_MONO\n";
     MicState ownEcho;
-    parseLinks(ownEchoLinks, ownEcho);
+    parseLinks(ownEchoLinks + frameRecorderLink, ownEcho);
     expect("pw-link: マイク → EQ → 自動音量調整オフのエコー除去 → 出力（エコー除去の段として数える）",
            ownEcho.inUse && ownEcho.chain.size() == 2 && ownEcho.chain[1].kind == ChainStage::Kind::EchoCancel &&
                ownEcho.chain[1].name == kOwnEchoStagePrefix);

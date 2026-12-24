@@ -100,6 +100,17 @@ ChainStage stageOf(const std::string& prefix) {
     return stage;
 }
 
+std::string captureForSource(const std::string& name) {
+    if (name == kBuiltinLoopbackDevice) return kBuiltinLoopbackStream;
+    if (!endsWith(name, "_source")) return {};
+    const std::string stage = name.substr(0, name.size() - 7);
+    return stageOf(stage).kind == ChainStage::Kind::Other ? "" : stage + "_capture";
+}
+
+bool frameRouteSource(const std::string& name) {
+    return name == kMicSource || !captureForSource(name).empty();
+}
+
 /**
  * 前後の空白と改行を取る。
  * @param text 文字列
@@ -248,20 +259,16 @@ void parseLinks(const std::string& text, MicState& state) {
     }
     if (!state.linksKnown) state.chain.clear();
 
-    // 音を取っているノード（録音しているアプリ）: 既定のマイク（内蔵・外付けとも alsa_loopback_device...）から
-    // 取っているものと、マイクのノードから直接取っているもの（フィルターと出力以外）
+    // A passive filter chain may be connected before any app is recording.
     for (const auto& edge : edges) {
         const bool fromDevice = startsWith(edge.first, kLoopbackDevicePrefix);
-        const bool fromMic = edge.first == kMicSource;
-        if (!fromDevice && !fromMic) continue;
+        if (!fromDevice && !frameRouteSource(edge.first)) continue;
         for (const auto& to : edge.second) {
-            if (fromMic && (endsWith(to, "_capture") || startsWith(to, kLoopbackStreamPrefix))) continue;
+            if (!fromDevice && (endsWith(to, "_capture") || startsWith(to, kLoopbackStreamPrefix))) continue;
             state.users.push_back(to);
         }
     }
-    // マイクを使うアプリがいる間だけ、tracker がフィルター（内蔵マイクなら少なくとも EQ）を入れる。
-    // 既定のマイクが外付けのときはフィルターが入らないので、録っているアプリがいるかで見る
-    state.inUse = state.linksKnown && (!state.chain.empty() || !state.users.empty());
+    state.inUse = state.linksKnown && !state.users.empty();
 }
 
 namespace {
@@ -271,17 +278,6 @@ struct NoiseGraph {
     std::set<std::string> frameRecorders;
     std::optional<RecordingRoute> recordingRoute;
 };
-
-std::string captureForSource(const std::string& name) {
-    if (name == kBuiltinLoopbackDevice) return kBuiltinLoopbackStream;
-    if (!endsWith(name, "_source")) return {};
-    const std::string stage = name.substr(0, name.size() - 7);
-    return stageOf(stage).kind == ChainStage::Kind::Other ? "" : stage + "_capture";
-}
-
-bool frameRouteSource(const std::string& name) {
-    return name == kMicSource || !captureForSource(name).empty();
-}
 
 NoiseMode filterMode(const std::string& name) {
     if (name == kFftV2Source) return NoiseMode::FftV2;
@@ -1260,8 +1256,8 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     }
     const auto previous = readNoiseSelection();
     if (!previous) return MicError::WriteNs;
-    if (onlyIfChanged && previous->current == selection && previous->saved == selection &&
-        before.route != NoiseRoute::Unfiltered) return MicError::None;
+    // A background profile refresh must not restart a capture using the tracker's fallback.
+    if (onlyIfChanged && previous->current == selection && previous->saved == selection) return MicError::None;
 
     const CommandResult set = withTrial ? runCommand({"wpctl", "settings", kNoiseTrialKey, std::to_string(selection)})
                                        : setNoiseSelection(selection);

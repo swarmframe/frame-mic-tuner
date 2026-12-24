@@ -1766,8 +1766,8 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     const bool advancedDisabled = !state.hasNoiseSelector;
     const NoiseSchema fftV3Schema = state.noiseSchemaFor(NoiseMode::FftV3);
     const bool pluginStopped = viewingActive_ && state.loaded &&
-        ((isFft(mode) && !state.steadyParams.nodeKnown) ||
-         (checksNoiseRoute(mode) && state.noiseRoute == NoiseRoute::Unavailable));
+        (checksNoiseRoute(mode) ? state.noiseRoute == NoiseRoute::Unavailable
+                                : isFft(mode) && !state.steadyParams.nodeKnown);
     {
         const double headTop = 330;
         const double headH = 24;
@@ -1785,13 +1785,8 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         } else if (pluginStopped) {
             note = t.steadyStopped;
             noteColor = kDangerText;
-        } else if (viewingActive_ && mode == NoiseMode::XiphRnn &&
-                   (state.noiseRoute == NoiseRoute::Unfiltered || state.noiseRoute == NoiseRoute::Unknown)) {
-            note = t.xiphRouteFailed;
-            noteColor = kDangerText;
-        } else if (viewingActive_ && isFft(mode) && checksNoiseRoute(mode) &&
-                   (state.noiseRoute == NoiseRoute::Unfiltered || state.noiseRoute == NoiseRoute::Unknown)) {
-            note = t.steadyStopped;
+        } else if (viewingActive_ && checksNoiseRoute(mode) && state.noiseRoute == NoiseRoute::Unfiltered) {
+            note = mode == NoiseMode::XiphRnn ? t.xiphRouteFailed : t.steadyStopped;
             noteColor = kDangerText;
         } else if (noiseMenuOpen_ && fftV3Schema != NoiseSchema::Supported) {
             note = fftV3Schema == NoiseSchema::Outdated ? t.steadyNeedsReboot : t.loading;
