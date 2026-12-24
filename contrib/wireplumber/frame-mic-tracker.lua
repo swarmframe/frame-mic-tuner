@@ -78,7 +78,13 @@ local route_timer = false
 local route_plan = nil
 local route_failures = 0
 local ROUTE_CONFIRM_CHECKS = 4
+local paused_checks = 0
+local stalled_checks = 0
+local muted_checks = 0
+local muted_retry = false
+local muted_loopback
 local bypass_filters = false
+local bypass_echo = false
 local ec_pair = nil
 local ec_fallback = false
 local noise_pair = nil
@@ -149,8 +155,8 @@ local function node_enabled (name, mode, fallback, passive_capture)
   if ns_modes[name] then return mode == ns_modes[name] end
   if name == "eq_source" then return true end
   if name == "ns_source" then return mode == 2 end
-  if name == "dsp_source" or name == "dsp_sink" then return not fallback and mode == 2 end
-  if not Settings.get_boolean (ECHO_KEY) then return false end
+  if name == "dsp_source" or name == "dsp_sink" then return not bypass_echo and not fallback and mode == 2 end
+  if bypass_echo or not Settings.get_boolean (ECHO_KEY) then return false end
   if name == OWN_EC_SOURCE or name == OWN_EC_SINK then return selected_ec end
   return not selected_ec and (name == "echo_cancel_source" or name == "echo_cancel_sink")
 end
@@ -247,6 +253,7 @@ end
 
 local function recording_routes (defaults)
   local nodes, by_name, by_serial, by_path, inputs = {}, {}, {}, {}, {}
+  local health_probe
   for node in audio_nodes:iterate () do
     local props = node_properties (node)
     local id, name = props and props ["object.id"], props and props ["node.name"]
@@ -260,6 +267,9 @@ local function recording_routes (defaults)
             (props ["steamos.mic_filter"] == "true" and capture_for_source (name)),
         dont_move = props ["node.dont-move"] == "true", running = recorder and node:get_state () == "running" }
       nodes[id] = entry
+      if name == "frame-mic-tuner-capture-health" and props ["node.virtual"] == "true" then
+        health_probe = { id = id, status = props ["frame-mic.capture-health"] }
+      end
       by_name[name] = entry
       by_serial[entry.serial] = entry
       if props["object.path"] then by_path[props["object.path"]] = entry end
@@ -280,7 +290,7 @@ local function recording_routes (defaults)
     end
   end
 
-  local monitored, current = {}, {}
+  local monitored, current, monitors_loopback, monitors_other_frame = {}, {}, false, false
   for id, node in pairs (nodes) do
     if node.recorder then
       local incoming = inputs[id]
@@ -290,6 +300,10 @@ local function recording_routes (defaults)
           if link.source.frame_source then
             frame_inputs[#frame_inputs + 1] = link
             active_frame = active_frame or link.active
+            if link.active then
+              if link.source.name == BUILTIN_SOURCE_LOOPBACK then monitors_loopback = true
+              else monitors_other_frame = true end
+            end
           else
             other_source = true
             active_other = active_other or link.active
@@ -350,11 +364,25 @@ local function recording_routes (defaults)
     end
     return require_all or #monitored == 0
   end
-  return connected_recordings, ec_playback_linked or #monitored == 0, #monitored, next (current) ~= nil
+  local health
+  if monitors_loopback and not monitors_other_frame and health_probe then
+    for _, link in ipairs (inputs[health_probe.id] or {}) do
+      if link.active and link.source and link.source.name == BUILTIN_SOURCE_LOOPBACK then
+        health = health_probe.status
+      end
+    end
+  end
+  local loopback = by_name[BUILTIN_SOURCE_LOOPBACK]
+  local muted = monitors_loopback and not monitors_other_frame and loopback and loopback.serial == muted_loopback
+  return connected_recordings, ec_playback_linked or #monitored == 0, #monitored, next (current) ~= nil, health, muted
 end
 
 -- すべてのフィルターを今の状態に合わせる
 local apply_all
+local function reset_fallbacks ()
+  noise_fallback, ec_fallback, bypass_filters, bypass_echo = false, false, false, false
+end
+
 local function refresh_frame_capture ()
   if not managers_ready or state.stream_count == 0 then return end
   local _, _, _, recording = recording_routes (read_defaults ())
@@ -366,25 +394,68 @@ local function watch_recording_route ()
     route_timer = false
     return false
   end
-  local routes, ec_playback_linked, monitored, recording = recording_routes (read_defaults ())
+  local routes, ec_playback_linked, monitored, recording, health, muted = recording_routes (read_defaults ())
+  if not muted then muted_checks, muted_retry = 0, false end
   if recording ~= state.frame_capture then
     apply_all (recording)
     return true
   end
   if not recording then return true end
+  if monitored == 0 then
+    -- Keep ownership through short relinks, then prepare during a real pause
+    -- even if the app keeps its recorder node for the next push-to-talk.
+    paused_checks = paused_checks + 1
+    if paused_checks == 2 then apply_all (false) end
+    return true
+  end
+  paused_checks = 0
   local ec_ok = not selected_ec or (ec_playback_linked and routes (OWN_EC_SOURCE))
   local ns_ok = not selected_ns or routes (selected_ns)
   route_ready = ec_ok and ns_ok and routes ()
+  if route_ready and health == "stalled" then
+    stalled_checks = stalled_checks + 1
+    if stalled_checks == 2 then
+      -- On a stalled graph, drop the duplex echo stage first to keep noise
+      -- suppression. If PCM still does not move, leave only the hardware path.
+      if echo_enabled and not bypass_echo and not bypass_filters then
+        bypass_echo = true
+        Log.warning ("frame-mic-diag event=route.pcm_stalled action=bypass_echo")
+        apply_all ()
+      elseif not bypass_filters then
+        bypass_filters = true
+        Log.warning ("frame-mic-diag event=route.pcm_stalled action=bypass_filters")
+        apply_all ()
+      else
+        Log.warning ("frame-mic-diag event=route.unverified reason=no_pcm_on_bypass")
+      end
+    end
+    return true
+  end
+  stalled_checks = 0
   if route_ready then
     route_failures = 0
     bypass_checks = 0
+    -- A PipeWire microphone mute is observable even when the game's stream keeps running.
+    local recoverable = bypass_filters or bypass_echo or (noise_fallback and noise_pair) or (ec_fallback and ec_pair)
+    if muted and not muted_retry and recoverable then
+      muted_checks = muted_checks + 1
+      if muted_checks == 2 then
+        muted_retry = true
+        reset_fallbacks ()
+        Log.notice ("frame-mic-diag event=route.retry reason=microphone_muted")
+        apply_all ()
+        return true
+      end
+    else
+      muted_checks = 0
+    end
     -- Only publish observations after inspecting at least one recording path.
     if monitored > 0 then
       -- Observe the stock stages without making them conditions for recovery.
       local valve_noise = { ns_source = true, dsp_source = true }
       local valve_echo = { echo_cancel_source = true, dsp_source = true }
       local noise_stage = selected_ns or (policy_noise == 2 and valve_noise)
-      local echo_stage = selected_ec and OWN_EC_SOURCE or (echo_enabled and valve_echo)
+      local echo_stage = selected_ec and OWN_EC_SOURCE or (echo_enabled and not bypass_echo and valve_echo)
       local function stage_status (stage)
         if not stage then return "off" end
         if routes (stage, true) then return "linked" end
@@ -449,7 +520,7 @@ apply_all = function (recording)
   local metadata = find_metadata ("filters")
   if tracker_ready and ready_metadata ~= metadata then
     tracker_ready, ready_metadata = false, nil
-    Core.update_properties { ["frame-mic.tracker-ready"] = "false" }
+    Core.update_properties { ["frame-mic.tracker-ready"] = "false", ["frame-mic.capture-preflight"] = "false" }
   end
   if not metadata then
     order_overrides = {}
@@ -479,7 +550,7 @@ apply_all = function (recording)
   elseif trial and applied_trial ~= trial_generation then
     applied_trial = trial_generation
     if mode ~= previous or mode == configured then
-      noise_fallback, ec_fallback, bypass_filters = false, false, false
+      reset_fallbacks ()
     end
   end
   if Settings.get_int (DEFERRED_KEY) ~= deferred then
@@ -489,7 +560,7 @@ apply_all = function (recording)
   local echo = Settings.get_boolean (ECHO_KEY)
   local ec = echo and Settings.get_boolean (GAIN_KEY) == false
   if not recording or mode ~= requested_noise or echo ~= echo_enabled or ec ~= requested_echo then
-    noise_fallback, ec_fallback, bypass_filters = false, false, false
+    reset_fallbacks ()
   end
   requested_noise, requested_echo, echo_enabled = mode, ec, echo
   missing_ec_node, missing_noise_node = nil, nil
@@ -513,13 +584,14 @@ apply_all = function (recording)
   if not recording then
     route_ready, frame_recorders = false, {}
     diagnosed_route, bypass_checks = nil, 0
+    paused_checks = 0
   else
     ec_fallback = ec_fallback or (ec and not ec_pair)
     noise_fallback = noise_fallback or (filter ~= nil and not noise_pair)
   end
   if filter and (not noise_pair or noise_fallback) then mode = 2 end
   policy_noise = mode
-  selected_ec = not bypass_filters and ec_pair and not ec_fallback
+  selected_ec = not bypass_filters and not bypass_echo and ec_pair and not ec_fallback
   selected_ns = not bypass_filters and NS_FILTERS[mode] and NS_FILTERS[mode].source or nil
   local passive_capture = {}
   if filter then
@@ -532,16 +604,17 @@ apply_all = function (recording)
     prepare ("eq_source", "eq_capture")
     if selected_ns then prepare (selected_ns, filter.capture) end
     if mode == 2 then prepare ("ns_source", "ns_capture") end
-    if echo then
+    if echo and not bypass_echo then
       if selected_ec then prepare (OWN_EC_SOURCE, "frame_mic_ec_capture")
       else prepare ("echo_cancel_source", "echo_cancel_capture") end
     end
   end
   local plan = table.concat ({ tostring(selected_ec and ec_pair or false),
     tostring(selected_ns and noise_pair or false), tostring(mode), tostring(bypass_filters),
-    tostring(echo) }, "/")
+    tostring(echo and not bypass_echo) }, "/")
   if plan ~= route_plan or not recording then
     route_plan, route_failures, route_ready = plan, 0, false
+    stalled_checks = 0
   end
   if state.stream_count > 0 and not route_timer then
     route_timer = true
@@ -592,7 +665,7 @@ apply_all = function (recording)
       for node_id, disabled in pairs (expected) do
         if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
       end
-      Core.update_properties { ["frame-mic.tracker-ready"] = "true" }
+      Core.update_properties { ["frame-mic.tracker-ready"] = "true", ["frame-mic.capture-preflight"] = "true" }
       tracker_ready, ready_metadata = true, metadata
       Log.notice ("frame-mic-diag level=notice event=tracker.ready stage=metadata_readback")
     end)
@@ -648,6 +721,32 @@ local subscription = Settings.subscribe ("frame-mic.*", function (_, key)
   apply_all ()
 end)
 assert (subscription and subscription ~= 0, "Frame Mic Tuner settings are unavailable")
+
+SimpleEventHook {
+  name = "frame-mic-loopback-mute",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-params-changed" },
+      Constraint { "event.subject.param-id", "=", "Props" },
+      Constraint { "node.name", "=", BUILTIN_SOURCE_LOOPBACK },
+    },
+  },
+  execute = function (event)
+    local node = event:get_subject ()
+    local props = node_properties (node)
+    muted_loopback = nil
+    if not props then return end
+    for param in node:iterate_params ("Props") do
+      local pod = param:parse ()
+      local values = type (pod) == "table" and (pod.properties or pod)
+      if values and values.mute == true then
+        muted_loopback = props ["object.serial"] or props ["object.id"]
+        break
+      end
+    end
+    if not muted_loopback then muted_checks, muted_retry = 0, false end
+  end
+}:register ()
 
 SimpleEventHook {
   name = "frame-mic-defaults-changed",

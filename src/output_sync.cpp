@@ -107,7 +107,7 @@ bool OutputSync::noticeApplied(const MicState& state) const {
            state.writeError == MicError::None && state.pendingNoiseOutput != notice_.key &&
            state.noiseRoute != NoiseRoute::Deferred &&
            (!checksNoiseRoute(state.noiseMode()) || state.noiseRoute == NoiseRoute::Active ||
-            state.noiseRoute == NoiseRoute::Idle);
+            state.noiseRoute == NoiseRoute::Idle || state.noiseRoute == NoiseRoute::Prepared);
 }
 
 bool OutputSync::apply(const std::string& key, const OutputProfile& profile, bool onlyIfChanged) {

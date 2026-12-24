@@ -123,7 +123,7 @@ enum class MicError {
     WriteInput,      ///< 使うマイクを切り替えられない（wpctl set-default）
 };
 
-enum class NoiseRoute { Unknown, Unavailable, Idle, Active, Unfiltered, Deferred };
+enum class NoiseRoute { Unknown, Unavailable, Idle, Prepared, Active, Unfiltered, Deferred };
 enum class NoiseSchema { Supported, Outdated, Unknown };
 NoiseRoute parseNoiseRoute(NoiseMode mode, const std::string& dump);
 std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32_t recorderId);

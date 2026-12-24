@@ -1577,6 +1577,9 @@ int runSelfTest() {
     MicState idle;
     parseLinks(idleLinks, idle);
     expect("pw-link: 誰も録っていない → 未使用", idle.linksKnown && !idle.inUse && idle.users.empty());
+    parseLinks(idleLinks + "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source:capture_MONO\n"
+                          "  |-> frame-mic-tuner-capture-health:input_MONO\n", idle);
+    expect("pw-link: the passive health probe is not a recorder", idle.linksKnown && !idle.inUse && idle.users.empty());
 
     {
         const std::string nodes = R"json(
@@ -1598,8 +1601,14 @@ int runSelfTest() {
             {"id":9,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_input.usb-mic","object.serial":901}}})json";
         expect("XiphRNN: a saved selection requires both filter nodes",
                parseNoiseRoute(NoiseMode::XiphRnn, "[" + nodes + link(1, 2) + link(3, 4) + "]") == NoiseRoute::Unavailable);
-        expect("XiphRNN: an idle loopback can arm the filter without a recorder",
+        expect("XiphRNN: available filter nodes alone leave the route idle",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 2) + "]") == NoiseRoute::Idle);
+        expect("XiphRNN: the complete passive path is prepared before a recorder opens",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 2, "paused") + "]") ==
+                   NoiseRoute::Prepared);
+        expect("XiphRNN: a broken link never confirms an idle mode switch",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 2, "error") + "]") ==
+                   NoiseRoute::Idle);
         expect("XiphRNN: the active SteamOS loopback recording passes through the filter",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5) + link(6, 2) + link(3, 4) + "]") == NoiseRoute::Active);
         expect("XiphRNN: direct recording works when both filter links are active",
@@ -2576,6 +2585,8 @@ int runOverlay(const Options& options) {
     diagnosticLog(LOG_NOTICE, "event=overlay.connect outcome=connected");
     MicState state;
     uint64_t drawnVersion = worker.snapshot(state);
+    uint64_t captureSettingsTicket = 0;
+    const auto recordWaiting = [&] { return state.writesDone < captureSettingsTicket; };
     if (outputSync.update(state, config, todayText())) saveNow();  // ワーカーが SteamVR を待つ間に読み終えていたとき
     /**
      * 今の状態からパネルに渡すものを作る。
@@ -2585,6 +2596,7 @@ int runOverlay(const Options& options) {
         PanelModel model;
         model.state = state;
         model.voice = voice.view();
+        model.recordWaiting = recordWaiting();
         model.update = updater.status();
         model.updateNeedsRestart = updateNeedsRestart;
         model.activeOutputKey = outputSync.activeKey();
@@ -2647,7 +2659,12 @@ int runOverlay(const Options& options) {
     };
     const auto writeViewed = [&](MicCommand command) {
         command.outputKey = panel.viewedOutputKey();
+        const auto kind = command.kind;
         const uint64_t ticket = worker.request(std::move(command));
+        if (ticket != 0 && (kind == MicCommand::Kind::SetNoiseMode || kind == MicCommand::Kind::ApplySettings ||
+                            kind == MicCommand::Kind::SetEcho || kind == MicCommand::Kind::SetGain)) {
+            captureSettingsTicket = ticket;
+        }
         outputSync.noteWrite(ticket);
         return ticket;
     };
@@ -2906,7 +2923,7 @@ int runOverlay(const Options& options) {
                 if (hit.key == "stop" && voice.recording()) {
                     std::fprintf(stderr, "[操作] 録音を止める\n");
                     voice.stopRecording();
-                } else if (hit.key == "start" && !voice.recording() && vr.panelVisible()) {
+                } else if (hit.key == "start" && !voice.recording() && !recordWaiting() && vr.panelVisible()) {
                     std::fprintf(stderr, "[操作] 録音\n");
                     voice.startRecording(state, config.tab == PanelTab::Quick, panelIsVisible);
                 }
@@ -3185,6 +3202,8 @@ int runOverlay(const Options& options) {
 
 }  // namespace
 
+int runFilterHost(const char* configPath);
+
 /**
  * エントリーポイント。
  * @param argc 引数の数
@@ -3194,6 +3213,7 @@ int runOverlay(const Options& options) {
 int main(int argc, char** argv) {
     // journald でも行ごとにすぐ出るようにする
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
+    if (argc == 3 && std::string_view(argv[1]) == "--run-filter-host") return runFilterHost(argv[2]);
     installSignalHandlers();
 
     Options options;

@@ -108,6 +108,7 @@ enum class PanelOverlay {
 struct PanelModel {
     MicState state;                          ///< ワーカーの状態の写し
     VoiceView voice;                         ///< 声のチェック
+    bool recordWaiting = false;
     frame_updater::UpdateStatus update {};   ///< 新しい版の確認・更新
     std::string activeOutputKey;             ///< 今の出口（設定をかけている出口。空なら一覧の既定）
     bool switchNotice = false;               ///< 自動で切り替えた知らせを出すか
@@ -495,7 +496,7 @@ private:
     void drawExternal(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model, bool echo, bool gain,
                       NoiseMode mode, const std::string& outputName);
     void drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const MicState& state, bool external);
-    void drawVoice(const frame_ui::Canvas& ui, const UiText& t, const VoiceView& voice);
+    void drawVoice(const frame_ui::Canvas& ui, const UiText& t, const VoiceView& voice, bool recordWaiting);
     void drawUpdates(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawUpdateBox(const frame_ui::Canvas& ui, const UiText& t, frame_ui::Lang lang, const Config& config,
                        const frame_updater::UpdateStatus& update, frame_ui::Rect box);

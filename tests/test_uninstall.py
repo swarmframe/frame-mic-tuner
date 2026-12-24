@@ -1786,6 +1786,26 @@ with open(sys.argv[1], "r+b") as source:
                 patch.object(shared, "wait_for_graph", side_effect=shared.OperationError("timeout")):
             self.assertEqual(removal.main(), 255)
 
+    def test_filter_host_matches_the_running_tracker_capability(self):
+        settings = {"props": {"metadata.name": "sm-settings"},
+                    "metadata": [{"subject": 0, "key": shared.NOISE_MODE_KEY, "value": 4}]}
+        client = {"type": "PipeWire:Interface:Client", "info": {"props": {}}}
+        argv = [str(self.script), "--run-filters", str(self.denoise)]
+        with patch.object(sys, "argv", argv), \
+                patch.object(shared, "user_paths", return_value=(self.home, self.paths, self.state_path)), \
+                patch.object(shared, "graph", return_value=[settings, client]), \
+                patch.dict(os.environ), \
+                patch.object(os, "execv", side_effect=SystemExit) as execv:
+            with self.assertRaises(SystemExit):
+                removal.main()
+            execv.assert_called_once_with("/usr/bin/pipewire", ["pipewire", "-c", str(self.denoise)])
+
+            execv.reset_mock()
+            client["info"]["props"]["frame-mic.capture-preflight"] = "true"
+            with self.assertRaises(SystemExit):
+                removal.main()
+            execv.assert_called_once_with(self.binary, [str(self.binary), "--run-filter-host", str(self.denoise)])
+
     def test_uninstall_removes_plugins_and_unit_without_persistent_settings_metadata(self):
         objects = [obj for obj in self.native_audio_graph()
                    if obj.get("props", {}).get("metadata.name") != "persistent-sm-settings"]

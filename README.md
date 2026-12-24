@@ -139,7 +139,7 @@ A change made this way (or by an aux button) is noticed while the panel is open,
 - **The panel says "Mic switch is not installed"**: the WirePlumber script isn't loaded yet. Run `./install.sh`, then restart the headset.
 - **Autostart buttons are grey**: the systemd unit isn't installed. Run `./install.sh`.
 - **New noise modes are greyed out**. Restart the headset to load the installed WirePlumber configuration.
-- **"Noise filter unavailable"**. Check `systemctl --user status frame-mic-tuner-denoise.service`. During recording, an unavailable custom filter falls back to SteamOS's built-in RNN. WirePlumber can bypass the filters if the fallback path fails. It keeps a working fallback for the active recording and prepares the selected filter after the Frame microphone is idle again.
+- **"Noise filter unavailable"**. Check `systemctl --user status frame-mic-tuner-denoise.service`. An unavailable custom filter can fall back to SteamOS's built-in RNN. If the connected mic stops delivering audio, the tracker can bypass echo cancellation first, then the remaining filters. The tracker prepares the selected filters again when all Frame recorders pause or close, or retries once while the Frame microphone is muted at the system level.
 - **Auto gain is greyed out ("Restart the Frame to switch Auto gain")**: restart the headset once after installing.
 - **"Echo cancel without auto gain isn't running"**. The custom echo canceller or its audio links are unavailable. WirePlumber tries the SteamOS echo canceller with auto gain, which can change the mic level during the call.
 - **Recordings are silent, or others can't hear you at all**: check the microphone volume in the headset's mixer (read only; this is safe):

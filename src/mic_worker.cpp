@@ -65,6 +65,7 @@ void logNoiseSelection(const char* source, NoiseMode requested, const MicState& 
         case NoiseRoute::Active: route = "active"; break;
         case NoiseRoute::Deferred: route = "deferred"; break;
         case NoiseRoute::Idle: route = "idle"; break;
+        case NoiseRoute::Prepared: route = "prepared"; break;
         case NoiseRoute::Unavailable: route = "unavailable"; break;
         case NoiseRoute::Unfiltered: route = "unfiltered"; break;
         case NoiseRoute::Unknown: break;

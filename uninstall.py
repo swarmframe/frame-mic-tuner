@@ -1196,12 +1196,17 @@ def main():
         return 1
 
     if args.run_filters:
-        settings = shared.metadata(shared.graph(), "sm-settings") or {}
+        objects = shared.graph()
+        settings = shared.metadata(objects, "sm-settings") or {}
         has_selector = shared.NOISE_MODE_KEY in settings
         config = args.run_filters if has_selector else args.run_filters.with_name(shared.FILTER_COMPAT_CONFIG)
         plugins = home / ".local/lib" / shared.APP
         os.environ["LADSPA_PATH"] = str(plugins)
         shared.log(f"frame-mic-diag level=notice event=filters.exec config={'current' if has_selector else 'compat'}")
+        if any(shared.node_props(obj).get("frame-mic.capture-preflight") in ("true", True)
+               for obj in objects if obj.get("type") == "PipeWire:Interface:Client"):
+            binary = home / ".local/bin" / shared.APP
+            os.execv(binary, [str(binary), "--run-filter-host", str(config)])
         os.execv("/usr/bin/pipewire", ["pipewire", "-c", str(config)])
 
     if args.set_mute is not None:

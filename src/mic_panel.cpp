@@ -1580,7 +1580,7 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
         drawFine(ui, t, model, echo, gain, gainEnabled, mode, known, nsParamsKnown, steadyParamsKnown);
     }
     drawPipeline(ui, t, state, external);
-    drawVoice(ui, t, model.voice);
+    drawVoice(ui, t, model.voice, model.recordWaiting);
     if (noiseMenuOpen_) drawNoiseModeMenu(ui, t, state, mode, known);
 }
 
@@ -2013,7 +2013,7 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
     }
 }
 
-void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const VoiceView& voice) {
+void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const VoiceView& voice, bool recordWaiting) {
     cairo_t* cr = ui.cr;
     const Rect card = kVoiceCard;
     frame_ui::drawCard(ui, card);
@@ -2028,9 +2028,11 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
     ui.text(x, 142 + 15, ui.ellipsize(t.voiceHint, hintSize, record.x - x - 12), hintSize, rgb(kTextMuted));
 
     // 録音のボタン: 待機中は赤い枠に「● 録音」、録音中は赤い塗りに「■ 停止」
-    const Rect recordHit = frame_ui::drawButton(ui, record, "",
-                                                voice.recording ? frame_ui::ButtonKind::DangerArmed : frame_ui::ButtonKind::Danger);
-    {
+    if (recordWaiting && !voice.recording) {
+        frame_ui::drawButton(ui, record, t.loading, frame_ui::ButtonKind::Danger, false);
+    } else {
+        const Rect recordHit = frame_ui::drawButton(ui, record, "", voice.recording ? frame_ui::ButtonKind::DangerArmed
+                                                                                 : frame_ui::ButtonKind::Danger);
         const std::string label = voice.recording ? t.stop : t.record;
         const double size = ui.fit(label, 21, 14, record.w - 60, true);
         const double w = 16 + 8 + ui.measure(label, size, true);
@@ -2043,8 +2045,8 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
         }
         ui.text(bx + 24, frame_ui::centerBaseline(record.y, record.h, size), label, size,
                 rgb(voice.recording ? kOnAccent : kText), true);
+        addButton({PanelAction::Record, 0, voice.recording ? "stop" : "start"}, recordHit);
     }
-    addButton({PanelAction::Record, 0, voice.recording ? "stop" : "start"}, recordHit);
 
     // 録音のボタンの下の行: 録音中は「● 録音中」・経過と残り・ピークのメーター、失敗は赤、ほかは説明
     const bool hasNotice = voice.error != VoiceError::None || !voice.exportedDirectory.empty();

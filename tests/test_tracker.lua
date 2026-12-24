@@ -7,7 +7,8 @@ local settings = {
 }
 function Interest (value) return value end
 Constraint, EventInterest = Interest, Interest
-function SimpleEventHook () return { register = function () end } end
+local hooks = {}
+function SimpleEventHook (hook) return { register = function () hooks[hook.name] = hook.execute end } end
 Feature = { Proxy = { BOUND = 1 }, Metadata = { DATA = 1 << 16 } }
 Features = { PipewireObject = { MINIMAL = 1 | (1 << 4) } }
 local messages = {}
@@ -466,3 +467,65 @@ set ("frame-mic.auto-gain", false)
 assert (enabled ("frame_mic_fft_v3_source") and enabled ("frame_mic_ec_source") and not enabled ("frame_mic_ec_sink"))
 set ("frame-mic.noise-mode", 1)
 assert (not enabled ("frame_mic_fft_v3_source") and not enabled ("eq_source"))
+
+-- A passive probe reports flow independently of the link state, including for silent input.
+set ("frame-mic.auto-gain", true)
+set ("frame-mic.noise-mode", 6)
+local probe = "frame-mic-tuner-capture-health"
+add_node (probe, "Stream/Input/Audio", nil, false, mic)
+local probe_properties = audio.objects[ids[probe]].properties
+probe_properties["node.virtual"] = "true"
+probe_properties["frame-mic.capture-health"] = "stalled"
+link (mic, probe)
+link (raw, "frame_mic_fft_v3_capture")
+link ("frame_mic_fft_v3_source", loopback)
+advance (1000)
+logged ("event=route.pcm_stalled", 0)
+
+add_node ("long-lived-recorder", "Stream/Input/Audio", nil, false, mic)
+link (mic, "long-lived-recorder")
+advance (500)
+logged ("event=route.pcm_stalled action=bypass_echo", 1)
+assert (enabled ("frame_mic_fft_v3_source") and not enabled ("echo_cancel_source"),
+    "a graph with links but no PCM should drop echo before dropping noise suppression")
+probe_properties["frame-mic.capture-health"] = "checking"
+advance (1500)
+assert (not enabled ("echo_cancel_source"), "continuous capture should keep the working route")
+
+local function set_mute (muted)
+  local node = audio.objects[ids[mic]]
+  node.iterate_params = function ()
+    return coroutine.wrap (function ()
+      coroutine.yield ({ parse = function () return { properties = { mute = muted } } end })
+    end)
+  end
+  hooks["frame-mic-loopback-mute"] ({ get_subject = function () return node end })
+end
+set_mute (true)
+advance (500)
+assert (enabled ("echo_cancel_sink"), "an observable microphone mute can recover a running capture")
+logged ("event=route.retry reason=microphone_muted", 1)
+probe_properties["frame-mic.capture-health"] = "stalled"
+advance (500)
+probe_properties["frame-mic.capture-health"] = "checking"
+advance (1000)
+assert (not enabled ("echo_cancel_source"), "a failed retry must not repeat while the same mute is held")
+set_mute (false)
+
+audio.objects[ids["long-lived-recorder"]].state = "suspended"
+link (mic, "long-lived-recorder", "paused")
+advance (250)
+assert (not enabled ("echo_cancel_source"), "one paused check can be a transient relink")
+advance (250)
+assert (enabled ("echo_cancel_source") and not enabled ("echo_cancel_sink"),
+    "a stable pause should restore the prepared echo path without destroying the recorder")
+audio.objects[ids["long-lived-recorder"]].state = "running"
+link (mic, "long-lived-recorder")
+assert (enabled ("echo_cancel_sink") and enabled ("frame_mic_fft_v3_source"))
+
+probe_properties["frame-mic.capture-health"] = "stalled"
+advance (1000)
+logged ("event=route.pcm_stalled action=bypass_filters", 1)
+assert (not enabled ("frame_mic_fft_v3_source"), "if echo bypass still stalls, fall back to raw input")
+advance (2000)
+logged ("event=route.unverified reason=no_pcm_on_bypass", 1)

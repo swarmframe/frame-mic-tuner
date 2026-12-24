@@ -43,6 +43,7 @@ add_executable(frame-mic-tuner
   src/mic_panel.cpp
   src/theme.cpp
   src/voice_check.cpp
+  src/filter_host.cpp
   src/voice_export.cpp
   src/keep_awake.cpp
   src/vr_overlay.cpp
