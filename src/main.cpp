@@ -798,7 +798,7 @@ int runPrint(const Options& options) {
     }
     if (options.setNsVad || options.setNsGrace) {
         // 指定しなかったほうは今の値のまま。その場でかけるだけで、設定ファイルには保存しない
-        const NsParams now = readNsParams();
+        const NsParams now = readMicState(false).nsParams;
         const double vad = options.setNsVad ? options.nsVad : (now.vadKnown ? now.vad : kNsVadDefault);
         const double grace = options.setNsGrace ? options.nsGrace : (now.graceKnown ? now.grace : kNsGraceDefault);
         if (!now.nodeKnown || !writeNsParams(now.nodeId, vad, grace)) writeError = MicError::WriteNsParams;
@@ -820,9 +820,10 @@ int runPrint(const Options& options) {
     }
     if (options.setSteadyDb) {
         // その場でかけるだけで、設定ファイルには保存しない
-        const NoiseMode mode = readMicState(false).noiseMode();
-        const SteadyParams now = readSteadyParams(isFft(mode) ? mode : NoiseMode::FftLegacy);
-        if (!now.nodeKnown || !writeSteadyParams(now.nodeId, options.steadyDb)) {
+        const MicState state = readMicState(false);
+        const NoiseMode mode = state.noiseMode();
+        const SteadyParams now = readSteadyParams(isFft(mode) ? mode : NoiseMode::FftLegacy, state.liveNoise);
+        if (!now.nodeKnown || !writeSteadyParams(now.nodeId, options.steadyDb, now.control)) {
             writeError = MicError::WriteSteadyDb;
             if (!now.nodeKnown) {
                 std::fprintf(stderr, "[一定の雑音] %s が見つかりません（%s が動いていない）\n", kSteadyNodeName,
@@ -2569,6 +2570,7 @@ int runOverlay(const Options& options) {
     if (config.hasNsParams) worker.setDesiredNsParams(config.nsVad, config.nsGrace);
     // 音の出口ごとの設定: 起動したとき・出口が変わったときに、その出口の覚えた設定をかける（パネルを閉じていても）
     uint64_t captureSettingsTicket = 0;
+    uint64_t noiseSwitchTicket = 0;
     OutputSync outputSync([&](const MicCommand& command) {
         const uint64_t ticket = worker.request(command);
         captureSettingsTicket = std::max(captureSettingsTicket, ticket);
@@ -2651,6 +2653,7 @@ int runOverlay(const Options& options) {
         model.state = state;
         model.voice = voice.view();
         model.recordWaiting = recordWaiting();
+        model.noiseSwitching = state.liveNoise && state.writesDone < noiseSwitchTicket;
         model.update = updater.status();
         model.updateNeedsRestart = updateNeedsRestart;
         model.activeOutputKey = outputSync.activeKey();
@@ -2715,7 +2718,8 @@ int runOverlay(const Options& options) {
         command.outputKey = panel.viewedOutputKey();
         const auto kind = command.kind;
         const uint64_t ticket = worker.request(std::move(command));
-        if (ticket != 0 && (kind == MicCommand::Kind::SetNoiseMode || kind == MicCommand::Kind::ApplySettings ||
+        if (ticket != 0 && kind == MicCommand::Kind::SetNoiseMode) noiseSwitchTicket = ticket;
+        if (ticket != 0 && ((kind == MicCommand::Kind::SetNoiseMode && !state.liveNoise) || kind == MicCommand::Kind::ApplySettings ||
                             kind == MicCommand::Kind::SetEcho || kind == MicCommand::Kind::SetGain)) {
             captureSettingsTicket = ticket;
         }
@@ -2773,7 +2777,7 @@ int runOverlay(const Options& options) {
     const auto selectNoiseMode = [&](NoiseMode mode) {
         std::fprintf(stderr, "[操作] ノイズ除去: %s（%s）\n", noiseModeName(mode),
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
-        if (checksNoiseRoute(mode) && viewingLive()) {
+        if ((checksNoiseRoute(mode) || state.liveNoise) && viewingLive()) {
             outputSync.dismissNotice();
             const auto profile = config.outputs.find(panel.viewedOutputKey());
             const double strength = profile == config.outputs.end() ? kSteadyDbDefault : profile->second.steadyDb;

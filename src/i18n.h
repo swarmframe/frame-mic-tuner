@@ -95,6 +95,7 @@ struct UiText {
     const char* steadyNeedsReboot; ///< 設定がまだ無い（入れたあと Frame を再起動していない）ときの説明
     const char* steadyStopped;     ///< ノードが無い（frame-mic-tuner-denoise.service が動いていない）ときの説明
     const char* noiseDeferred;     ///< The requested noise mode will apply when the microphone is idle.
+    const char* noiseSwitching;    ///< The new algorithm is preparing while the current one remains active.
     const char* stageSteady;       ///< つながりの段（一定の雑音を消す）
     const char* sumSteadyOn;       ///< 設定のまとめの後ろに足す「・一定の雑音を消す」
     const char* errWriteSteady;    ///< 一定の雑音を消すの切り替えに失敗（wpctl）

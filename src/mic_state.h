@@ -149,6 +149,7 @@ struct SteadyParams {
     std::string nodeSerial;  ///< 同じ id が使い回されてもノードを区別する
     bool dbKnown = false;
     double db = 0.0;         ///< 消す強さ（dB）
+    const char* control = kSteadyDbParam;
 };
 
 /** 現在の PipeWire 接続で同じノードを読んだか。 */
@@ -175,6 +176,8 @@ struct MicState {
     NoiseRoute noiseRoute = NoiseRoute::Unknown;
     bool captureWarmRequired = false;
     bool captureWarmReady = false;
+    bool liveNoise = false;
+    std::optional<NoiseMode> activeLiveNoise;
     bool readyForVoiceCheck() const { return loaded && (!captureWarmRequired || captureWarmReady); }
     std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.
     NoiseMode noiseMode() const {
@@ -273,7 +276,7 @@ NsParams parseNsDump(const std::string& text);
  * ノイズ除去の段の今の値を読む（pw-dump ns_capture）。
  * @return 読めた値
  */
-NsParams readNsParams();
+NsParams readNsParams(bool live = false);
 
 /**
  * ノイズ除去の段に、判定の厳しさと余韻を書く（pw-cli set-param <id> Props '{ params = [ ... ] }'）。
@@ -348,7 +351,7 @@ bool parseNodePresent(const std::string& text, const char* nodeName);
  */
 const char* noisePluginNode(NoiseMode mode);
 NoiseMode customNoiseStageMode(const std::string& stage);
-SteadyParams readSteadyParams(NoiseMode mode = NoiseMode::FftLegacy);
+SteadyParams readSteadyParams(NoiseMode mode = NoiseMode::FftLegacy, bool live = false);
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool onlyIfChanged = false,
                         std::optional<double> strengthDb = std::nullopt);
 
@@ -359,7 +362,7 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool onlyIfChang
  * @param db 消す強さ（dB）
  * @return 書けたら true
  */
-bool writeSteadyParams(int nodeId, double db);
+bool writeSteadyParams(int nodeId, double db, const char* control = kSteadyDbParam);
 
 /**
  * 書いた値が読み返しにまだ出ていない「一定の雑音を消す」の段（NsHiddenWrite と同じ、PipeWire 1.6 の動き。

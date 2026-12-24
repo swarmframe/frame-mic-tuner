@@ -84,6 +84,7 @@ const UiText kEnglish = {
     "Restart Frame to load noise filters",
     "Noise filter unavailable",
     "Switches after recording ends",
+    "Switching noise filter…",
     "FFT-Legacy", ", FFT-Legacy", "Noise filter switch failed (wpctl)",
     "Can't change the steady noise filter (pw-cli)",
     // Fine-tune: echo cancel auto gain
@@ -174,6 +175,7 @@ const UiText kSimplifiedChinese = {
     "重启 Frame 后可用更多降噪模式",
     "降噪暂不可用",
     "录音结束后切换",
+    "正在切换降噪…",
     "FFT-Legacy", "・FFT-Legacy", "无法切换降噪模式",
     "无法调整降噪强度",
     // 精细调整：回声消除的自动增益

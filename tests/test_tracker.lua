@@ -757,3 +757,38 @@ for _ = 1, 20 do
   advance (250)
   assert (status () == "fallback" and epoch () == backup_epoch)
 end
+
+-- The stable filter owns noise-mode changes even when the game holds a
+-- running or paused recorder. Its downstream links and warm epoch survive.
+local live_capture, live_source = "frame_mic_live_noise_capture", "frame_mic_live_noise_source"
+set ("frame-mic.noise-mode", 4)
+add_node (live_capture, "Audio/Sink", "live-filter")
+add_node (live_source, "Audio/Source", "live-filter", true)
+local function live_active (mode)
+  stores.filters[0]["frame-mic.live-noise-state"] = tostring (122 | (mode << 8))
+end
+live_active (4)
+link (raw, live_capture)
+link (live_source, loopback)
+advance (250)
+local live_epoch = epoch ()
+assert (live_epoch:match ("^4/"))
+probe_properties["frame-mic.capture-epoch"] = live_epoch
+advance (250)
+assert (status () == "ready")
+add_node ("live-switch-game", "Stream/Input/Audio", nil, false, mic)
+link (mic, "live-switch-game")
+set ("frame-mic.noise-mode", 6)
+assert (settings["frame-mic.noise-deferred"] == 0 and enabled (live_source))
+assert (stores.filters[0]["frame-mic.live-noise-request"] == "6" and epoch () == live_epoch)
+live_active (6)
+advance (250)
+assert (status () == "ready" and epoch () == live_epoch)
+audio.objects[ids["live-switch-game"]].state = "suspended"
+link (mic, "live-switch-game", "paused")
+set ("frame-mic.noise-mode", 5)
+assert (settings["frame-mic.noise-deferred"] == 0 and enabled (live_source))
+assert (stores.filters[0]["frame-mic.live-noise-request"] == "5")
+live_active (5)
+advance (750)
+assert (status () == "ready" and epoch () == live_epoch)

@@ -109,6 +109,7 @@ struct PanelModel {
     MicState state;                          ///< ワーカーの状態の写し
     VoiceView voice;                         ///< 声のチェック
     bool recordWaiting = false;
+    bool noiseSwitching = false;
     frame_updater::UpdateStatus update {};   ///< 新しい版の確認・更新
     std::string activeOutputKey;             ///< 今の出口（設定をかけている出口。空なら一覧の既定）
     bool switchNotice = false;               ///< 自動で切り替えた知らせを出すか

@@ -1666,7 +1666,8 @@ void MicPanel::drawQuick(const frame_ui::Canvas& ui, const UiText& t, const Conf
         drawLines(ui, textX, box.y + 28 - (static_cast<double>(lines.size()) - 1) * 9.5 + 5, 19, lines, 14, kText);
     } else {
         std::string note = (matches[0] || matches[1] || !known) ? format1(t.quickNoteFormat, outputName) : t.quickCustom;
-        if (viewingActive_ && model.state.noiseRoute == NoiseRoute::Deferred) note = t.noiseDeferred;
+        if (viewingActive_ && model.noiseSwitching) note = t.noiseSwitching;
+        else if (viewingActive_ && model.state.noiseRoute == NoiseRoute::Deferred) note = t.noiseDeferred;
         drawLines(ui, kInnerX, 510 + 15, 20, wrapText(ui, note, 14, false, kInnerW, 2), 14, kTextMuted);
     }
 }
@@ -1778,6 +1779,9 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         Color noteColor = kTextMuted;
         if (steadyDisabled || (state.loaded && advancedDisabled)) {
             note = t.steadyNeedsReboot;
+            noteColor = kTextSoft;
+        } else if (viewingActive_ && model.noiseSwitching) {
+            note = t.noiseSwitching;
             noteColor = kTextSoft;
         } else if (viewingActive_ && state.noiseRoute == NoiseRoute::Deferred) {
             note = t.noiseDeferred;
@@ -1922,6 +1926,12 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
             }
             if (stage.kind == ChainStage::Kind::NoiseSuppression) nsOn = true;
             if (stage.kind == ChainStage::Kind::SteadyNoise) {
+                if (stage.name == "frame_mic_live_noise") {
+                    chainNoiseMode = state.activeLiveNoise.value_or(NoiseMode::Off);
+                    nsOn = chainNoiseMode == NoiseMode::Valve;
+                    steadyOn = isFft(chainNoiseMode) || chainNoiseMode == NoiseMode::XiphRnn;
+                    continue;
+                }
                 chainNoiseMode = customNoiseStageMode(stage.name);
                 steadyOn = !checksNoiseRoute(chainNoiseMode) || state.noiseRoute == NoiseRoute::Deferred ||
                            (state.noiseMode() == chainNoiseMode && state.noiseRoute == NoiseRoute::Active);

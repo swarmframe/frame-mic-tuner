@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT
+#include "ladspa.h"
+#include "../live_noise.h"
+
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <new>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr int kOff = 1;
+constexpr int kValve = 2;
+constexpr int kLegacy = 3;
+constexpr int kExperimental = 6;
+constexpr unsigned kBlock = 1024;
+constexpr auto kNoPort = std::numeric_limits<unsigned long>::max();
+static_assert(std::atomic<unsigned>::is_always_lock_free);
+std::atomic<unsigned> request {0};
+std::atomic<unsigned> status {0};
+
+enum Port : unsigned long {
+    Input, Output, Vad, Grace, LegacyStrength, V2Strength, V3Strength, Latency, PortCount
+};
+
+struct Algorithm {
+    void* library = nullptr;
+    const LADSPA_Descriptor* descriptor = nullptr;
+    LADSPA_Handle instance = nullptr;
+    std::vector<float> controls;
+    std::array<float, kBlock> input {}, output {};
+    std::vector<float> delay;
+    size_t cursor = 0;
+    unsigned long strength = kNoPort, vad = kNoPort, grace = kNoPort, latency = kNoPort;
+    float actualLatency = 0;
+
+    ~Algorithm() {
+        if (instance) {
+            if (descriptor->deactivate) descriptor->deactivate(instance);
+            descriptor->cleanup(instance);
+        }
+        if (library) dlclose(library);
+    }
+
+    bool load(const char* name, const char* label, unsigned long rate) {
+        const char* directory = std::getenv("LADSPA_PATH");
+        const std::string path = name[0] == '/' || !directory || !*directory
+            ? name : std::string(directory) + "/" + name;
+        library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!library) return false;
+        using Descriptor = const LADSPA_Descriptor* (*)(unsigned long);
+        const auto describe = reinterpret_cast<Descriptor>(dlsym(library, "ladspa_descriptor"));
+        if (!describe) return false;
+        for (unsigned long index = 0; (descriptor = describe(index)); ++index) {
+            if (std::string_view(descriptor->Label) == label) break;
+        }
+        if (!descriptor || !descriptor->instantiate || !descriptor->connect_port ||
+            !descriptor->run || !descriptor->cleanup) return false;
+
+        unsigned long inputPort = kNoPort, outputPort = kNoPort;
+        controls.resize(descriptor->PortCount);
+        for (unsigned long index = 0; index < descriptor->PortCount; ++index) {
+            const auto type = descriptor->PortDescriptors[index];
+            const std::string_view port = descriptor->PortNames[index];
+            if (type & kPortAudio) {
+                auto& audio = type & kPortInput ? inputPort : outputPort;
+                if (audio != kNoPort) return false;
+                audio = index;
+            } else if (port == "Strength (dB)") {
+                strength = index;
+                controls[index] = 20;
+            } else if (port == "VAD Threshold (%)") {
+                vad = index;
+                controls[index] = 23;
+            } else if (port == "VAD Grace Period (ms)") {
+                grace = index;
+                controls[index] = 500;
+            } else if (port == "NS enable") {
+                controls[index] = 1;
+            } else if (port == "latency" && (type & kPortOutput)) {
+                latency = index;
+            }
+        }
+        if (inputPort == kNoPort || outputPort == kNoPort) return false;
+        instance = descriptor->instantiate(descriptor, rate);
+        if (!instance) return false;
+        for (unsigned long index = 0; index < descriptor->PortCount; ++index) {
+            float* buffer = index == inputPort ? input.data() : index == outputPort ? output.data() : &controls[index];
+            descriptor->connect_port(instance, index, buffer);
+        }
+        if (descriptor->activate) descriptor->activate(instance);
+        if (latency != kNoPort && controls[latency] == 0.0f) descriptor->run(instance, 0);
+        if (latency != kNoPort && std::isfinite(controls[latency]))
+            actualLatency = std::clamp(controls[latency], 0.0f, static_cast<float>(rate / 4));
+        return true;
+    }
+
+    void align(float latencyFrames) {
+        delay.resize(static_cast<size_t>(std::lround(latencyFrames - actualLatency)));
+    }
+
+    void resetDelay() {
+        std::fill(delay.begin(), delay.end(), 0.0f);
+        cursor = 0;
+    }
+
+    void process(const float* samples, unsigned count) {
+        if (instance) {
+            std::copy_n(samples, count, input.data());
+            descriptor->run(instance, count);
+        } else {
+            std::copy_n(samples, count, output.data());
+        }
+        if (delay.empty()) return;
+        for (unsigned index = 0; index < count; ++index) {
+            std::swap(output[index], delay[cursor]);
+            if (++cursor == delay.size()) cursor = 0;
+        }
+    }
+};
+
+struct Switcher {
+    std::array<Algorithm, kExperimental + 1> algorithms;
+    std::array<float*, PortCount> ports {};
+    unsigned available = 1U << kOff;
+    int current = 0, candidate = 0, failed = 0, lastRequest = 0;
+    unsigned rate, fadeLength, fadePosition = 0, remaining = 0;
+    float latency = 0;
+
+    explicit Switcher(unsigned long sampleRate)
+        : rate(static_cast<unsigned>(sampleRate)), fadeLength(std::max(1U, rate / 100)) {
+        struct Library { const char* name; const char* label; };
+        constexpr Library filters[] = {
+            {"/usr/lib/ladspa/audiofilter.so", "noise_suppressor_mono"},
+            {"frame-mic-denoise.so", "frame_mic_denoise"},
+            {"frame-mic-fft-v2.so", "frame_mic_fft_v2"},
+            {"frame-mic-xiphrnn.so", "frame_mic_xiphrnn"},
+            {"frame-mic-fft-v3.so", "frame_mic_fft_v3"},
+        };
+        for (int mode = kValve; mode <= kExperimental; ++mode) {
+            const auto& filter = filters[mode - kValve];
+            auto& algorithm = algorithms[mode];
+            if (algorithm.load(filter.name, filter.label, rate)) {
+                available |= 1U << mode;
+                latency = std::max(latency, algorithm.actualLatency);
+            }
+        }
+        for (int mode = kOff; mode <= kExperimental; ++mode)
+            if (has(mode)) algorithms[mode].align(latency);
+        publish();
+    }
+
+    bool has(int mode) const { return mode >= kOff && mode <= kExperimental && (available & (1U << mode)); }
+    void publish() const { status.store(available | (current << 8) | (failed << 12), std::memory_order_release); }
+
+    void reset() {
+        current = candidate = failed = lastRequest = 0;
+        remaining = fadePosition = 0;
+        for (auto& algorithm : algorithms) {
+            if (algorithm.instance && algorithm.descriptor->activate) algorithm.descriptor->activate(algorithm.instance);
+            algorithm.resetDelay();
+        }
+        if (ports[Latency]) *ports[Latency] = latency;
+        publish();
+    }
+
+    void select(int mode) {
+        if (!mode || mode == lastRequest || fadePosition) return;
+        lastRequest = mode;
+        candidate = failed = 0;
+        if (!has(mode)) {
+            failed = mode;
+            // A missing candidate leaves the current filter running. Only
+            // choose a backup here if this is the initial start.
+            if (!current) current = has(kValve) ? kValve : has(kLegacy) ? kLegacy : kOff;
+        } else if (!current) {
+            current = mode;
+        } else if (mode != current) {
+            candidate = mode;
+            algorithms[candidate].resetDelay();
+            remaining = mode == kExperimental ? rate * 5 / 4 : rate / 4;
+        }
+        publish();
+    }
+
+    void process(int mode, const float* input, unsigned count) {
+        auto& algo = algorithms[mode];
+        if (algo.strength != kNoPort) {
+            const Port port = mode == kLegacy ? LegacyStrength : mode == kExperimental ? V3Strength : V2Strength;
+            if (ports[port]) algo.controls[algo.strength] = *ports[port];
+        }
+        if (algo.vad != kNoPort && ports[Vad]) algo.controls[algo.vad] = *ports[Vad];
+        if (algo.grace != kNoPort && ports[Grace]) algo.controls[algo.grace] = *ports[Grace];
+        algo.process(input, count);
+    }
+
+    void run(unsigned long frames) {
+        if (!ports[Input] || !ports[Output]) return;
+        for (unsigned long offset = 0; offset < frames;) {
+            const auto count = static_cast<unsigned>(std::min<unsigned long>(kBlock, frames - offset));
+            select(static_cast<int>(request.load(std::memory_order_acquire)));
+            auto* output = ports[Output] + offset;
+            if (current) {
+                const auto* input = ports[Input] + offset;
+                process(current, input, count);
+                if (candidate) process(candidate, input, count);
+                std::copy_n(algorithms[current].output.data(), count, output);
+                if (candidate) blend(output, count);
+            } else {
+                std::fill_n(output, count, 0.0f);
+            }
+            offset += count;
+        }
+    }
+
+    void blend(float* output, unsigned count) {
+        const auto& next = algorithms[candidate].output;
+        if (!std::all_of(next.begin(), next.begin() + count, [](float sample) { return std::isfinite(sample); })) {
+            failed = candidate;
+            candidate = 0;
+            fadePosition = 0;
+            publish();
+            return;
+        }
+        const auto warm = std::min(remaining, count);
+        remaining -= warm;
+        for (unsigned index = warm; index < count; ++index) {
+            const float mix = static_cast<float>(std::min(++fadePosition, fadeLength)) / fadeLength;
+            output[index] += mix * (next[index] - output[index]);
+        }
+        if (fadePosition >= fadeLength) {
+            current = candidate;
+            candidate = 0;
+            fadePosition = 0;
+            publish();
+        }
+    }
+};
+
+constexpr int audioIn = kPortAudio | kPortInput, audioOut = kPortAudio | kPortOutput;
+constexpr int controlIn = kPortControl | kPortInput, controlOut = kPortControl | kPortOutput;
+const LADSPA_PortDescriptor kPorts[] = {audioIn, audioOut, controlIn, controlIn, controlIn, controlIn, controlIn, controlOut};
+const char* const kNames[] = {"Input", "Output", "VAD Threshold (%)", "VAD Grace Period (ms)",
+                             "Legacy Strength (dB)", "FFT-v2 Strength (dB)", "FFT-Experimental Strength (dB)", "latency"};
+const LADSPA_PortRangeHint kHints[] = {{}, {}, {kHintBounded, 0, 100}, {kHintBounded, 0, 2000},
+    {kHintBounded | kHintDefaultMiddle, 0, 40}, {kHintBounded | kHintDefaultMiddle, 0, 40},
+    {kHintBounded | kHintDefaultMiddle, 0, 40}, {}};
+const LADSPA_Descriptor kDescriptor = {
+    0x46ad05, "frame_mic_live_noise", kHardRtCapable, "Frame Mic Tuner live noise suppression",
+    "Swarmframe", "MIT", PortCount, kPorts, kNames, kHints, nullptr,
+    [](const LADSPA_Descriptor*, unsigned long rate) -> LADSPA_Handle {
+        try { return new Switcher(rate); } catch (const std::bad_alloc&) { return nullptr; }
+    },
+    [](LADSPA_Handle handle, unsigned long port, float* data) {
+        if (port < PortCount) static_cast<Switcher*>(handle)->ports[port] = data;
+    },
+    [](LADSPA_Handle handle) { static_cast<Switcher*>(handle)->reset(); },
+    [](LADSPA_Handle handle, unsigned long frames) { static_cast<Switcher*>(handle)->run(frames); },
+    nullptr, nullptr, nullptr,
+    [](LADSPA_Handle handle) {
+        delete static_cast<Switcher*>(handle);
+        status.store(0, std::memory_order_release);
+    },
+};
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) const LADSPA_Descriptor* ladspa_descriptor(unsigned long index) {
+    return index == 0 ? &kDescriptor : nullptr;
+}
+
+extern "C" __attribute__((visibility("default"))) unsigned frame_mic_live_noise(unsigned mode) {
+    request.store(mode, std::memory_order_release);
+    return status.load(std::memory_order_acquire);
+}

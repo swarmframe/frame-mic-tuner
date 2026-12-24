@@ -1,10 +1,12 @@
 // 声のチェックの実装。
 #include "voice_check.h"
 #include "diagnostics.h"
+#include "live_noise.h"
 #include "noise_route.h"
 #include "voice_export.h"
 
 #include <pipewire/pipewire.h>
+#include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/pod/builder.h>
 
@@ -91,6 +93,7 @@ public:
     ~RecordingNoiseRoute() {
         links_.clear();
         nodeProxies_.clear();
+        releaseMetadata();
         if (registry_ != nullptr) {
             spa_hook_remove(&registryListener_);
             pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_));
@@ -107,7 +110,7 @@ public:
             pw_registry_events e {};
             e.version = PW_VERSION_REGISTRY_EVENTS;
             e.global = [](void* data, uint32_t id, uint32_t, const char* type, uint32_t version,
-                          const spa_dict*) {
+                          const spa_dict* props) {
                 auto& self = *static_cast<RecordingNoiseRoute*>(data);
                 if (!self.valid_) return;
                 try {
@@ -115,13 +118,21 @@ public:
                         self.addNode(id, version);
                     } else if (std::strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
                         self.addLink(id, version);
+                    } else if (std::strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0 && props) {
+                        const char* name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+                        if (name && std::string_view(name) == "filters") self.bindMetadata(id, version);
                     }
                 } catch (const std::bad_alloc&) {
                     self.valid_ = false;
                 }
             };
             e.global_remove = [](void* data, uint32_t id) {
-                static_cast<RecordingNoiseRoute*>(data)->removeGlobal(id);
+                auto& self = *static_cast<RecordingNoiseRoute*>(data);
+                if (id == self.metadataId_) {
+                    self.releaseMetadata();
+                    self.setLiveMode(0);
+                }
+                self.removeGlobal(id);
             };
             return e;
         }();
@@ -140,6 +151,7 @@ public:
     bool matches(const MicState& settings) noexcept {
         const auto& route = currentRoute();
         if (!route) return false;
+        if (route->liveNoise) return route->noiseMode.has_value();
         if (!settings.captureWarmRequired) return route->externalSource == settings.devices.defaultSourceName;
         return route->noiseMode == settings.noiseMode();
     }
@@ -157,6 +169,39 @@ public:
     }
 
 private:
+    void bindMetadata(uint32_t id, uint32_t version) {
+        if (metadata_) return;
+        metadata_ = static_cast<pw_metadata*>(pw_registry_bind(registry_, id, PW_TYPE_INTERFACE_Metadata,
+            std::min(version, uint32_t{PW_VERSION_METADATA}), 0));
+        if (!metadata_) return;
+        metadataId_ = id;
+        static const pw_metadata_events events = {
+            PW_VERSION_METADATA_EVENTS,
+            [](void* data, uint32_t subject, const char* key, const char*, const char* value) -> int {
+                if (subject != PW_ID_CORE || (key && std::string_view(key) != kLiveNoiseState)) return 0;
+                auto& self = *static_cast<RecordingNoiseRoute*>(data);
+                self.setLiveMode(key && value ? LiveNoiseState::parse(value).active() : 0);
+                return 0;
+            },
+        };
+        pw_metadata_add_listener(metadata_, &metadataListener_, &events, this);
+    }
+
+    void releaseMetadata() {
+        if (!metadata_) return;
+        spa_hook_remove(&metadataListener_);
+        pw_proxy_destroy(reinterpret_cast<pw_proxy*>(metadata_));
+        metadata_ = nullptr;
+        metadataId_ = PW_ID_ANY;
+    }
+
+    void setLiveMode(int mode) noexcept {
+        if (liveMode_ == mode) return;
+        observeStart();
+        liveMode_ = mode;
+        observeChange();
+    }
+
     static const char* label(const std::optional<RecordingRoute>& route) {
         if (!route) return "unverified";
         return route->noiseMode ? noiseModeName(*route->noiseMode) : "bypass";
@@ -177,7 +222,7 @@ private:
                     links.push_back({std::to_string(link.output), std::to_string(link.input), link.active});
                 }
             }
-            cachedRoute_ = traceRecordingRoute(nodes_, links, std::to_string(recorderId));
+            cachedRoute_ = traceRecordingRoute(nodes_, links, std::to_string(recorderId), liveMode_);
         } catch (const std::bad_alloc&) {
             cachedRoute_.reset();
         }
@@ -343,6 +388,10 @@ private:
     pw_stream* stream_ = nullptr;
     pw_registry* registry_ = nullptr;
     spa_hook registryListener_ {};
+    pw_metadata* metadata_ = nullptr;
+    uint32_t metadataId_ = PW_ID_ANY;
+    spa_hook metadataListener_ {};
+    int liveMode_ = 0;
     NoiseRouteNodes nodes_;
     std::map<uint32_t, Node> nodeProxies_;
     std::map<uint32_t, Link> links_;

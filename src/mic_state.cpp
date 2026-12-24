@@ -1,6 +1,7 @@
 // マイクの状態の読み書きの実装。
 #include "mic_state.h"
 #include "noise_route.h"
+#include "live_noise.h"
 
 #include "command.h"
 #include "diagnostics.h"
@@ -90,7 +91,7 @@ ChainStage stageOf(const std::string& prefix) {
     stage.name = prefix;
     if (prefix == "eq") {
         stage.kind = ChainStage::Kind::Eq;
-    } else if (customNoiseStageMode(prefix) != NoiseMode::Off) {
+    } else if (prefix == "frame_mic_live_noise" || customNoiseStageMode(prefix) != NoiseMode::Off) {
         stage.kind = ChainStage::Kind::SteadyNoise;
     } else if (startsWith(prefix, "echo_cancel") || startsWith(prefix, kOwnEchoStagePrefix)) {
         // Valve のエコー除去と、自動音量調整なしの方（どちらか 1 つだけが入る）
@@ -281,6 +282,8 @@ struct NoiseGraph {
     bool warmRequired = false;
     bool warmReady = false;
     bool voiceStandby = false;
+    bool livePath = false;
+    LiveNoiseState liveNoise;
     std::set<std::string> recorders;
     std::set<std::string> frameRecorders;
     std::optional<RecordingRoute> recordingRoute;
@@ -296,7 +299,8 @@ NoiseMode filterMode(const std::string& name) {
 }
 
 NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<NoiseRouteLink>& links,
-                              NoiseMode mode, const std::string& recorderId, bool allowPausedPreparation = true) {
+                              NoiseMode mode, const std::string& recorderId, bool allowPausedPreparation = true,
+                              int activeLiveNoise = 0) {
     NoiseGraph graph;
     struct Link {
         const NoiseRouteNode* source;
@@ -310,8 +314,8 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         idsByName.emplace(node.name, id);
         if (node.recorder) graph.recorders.insert(node.identity);
         if (node.available) {
-            hasCapture |= node.name == noisePluginNode(mode);
-            hasSource |= filterMode(node.name) == mode && endsWith(node.name, "_source");
+            hasCapture |= node.name == noisePluginNode(mode) || node.name == kLiveNoiseCapture;
+            hasSource |= (filterMode(node.name) == mode && endsWith(node.name, "_source")) || node.name == kLiveNoiseSource;
         }
     }
     if (recorderId.empty() && mode != NoiseMode::Off && mode != NoiseMode::Valve && (!hasCapture || !hasSource)) {
@@ -329,6 +333,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     struct FilterPath {
         NoiseMode noise = NoiseMode::Off;
         std::optional<RecordingEchoMode> echo = RecordingEchoMode::Off;
+        bool liveNoise = false;
     };
     const auto traceInputs = [&](const auto& trace, const std::vector<Link>& incoming, FilterPath downstream,
                                  int depth, bool allowPaused = false) -> std::optional<FilterPath> {
@@ -340,7 +345,11 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             auto path = downstream;
             if (source->name != kMicSource) {
                 if (depth == 0) return std::nullopt;
-                const NoiseMode filter = filterMode(source->name);
+                const bool live = source->name == kLiveNoiseSource;
+                if (live && activeLiveNoise == 0) return std::nullopt;
+                if (live && (path.liveNoise || path.noise != NoiseMode::Off)) return std::nullopt;
+                path.liveNoise |= live;
+                const NoiseMode filter = live ? static_cast<NoiseMode>(activeLiveNoise) : filterMode(source->name);
                 if (filter != NoiseMode::Off) {
                     if (path.noise != NoiseMode::Off) return std::nullopt;
                     path.noise = filter;
@@ -375,7 +384,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             if (!commonPath) {
                 commonPath = path;
             } else {
-                if (commonPath->noise != path.noise) return std::nullopt;
+                if (commonPath->noise != path.noise || commonPath->liveNoise != path.liveNoise) return std::nullopt;
                 if (commonPath->echo != path.echo) commonPath->echo.reset();
             }
         }
@@ -387,7 +396,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         const auto input = inputs.find(recorderId);
         if (recorder == nodes.end() || !recorder->second.recorder || input == inputs.end()) return graph;
         if (const auto path = traceInputs(traceInputs, input->second, {}, kMaxStages)) {
-            graph.recordingRoute = RecordingRoute{path->noise, {}, path->echo};
+            graph.recordingRoute = RecordingRoute{path->noise, {}, path->echo, path->liveNoise};
             return graph;
         }
         // Accept bypass only when all active channels come directly from the same external source.
@@ -446,13 +455,12 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     // recorder may still be reconnecting or using a different path.
     graph.route = verified ? NoiseRoute::Active :
                   graph.frameRecorders.empty() ? NoiseRoute::Idle : NoiseRoute::Unfiltered;
-    if (graph.route == NoiseRoute::Idle) {
-        const auto [begin, end] = idsByName.equal_range(kBuiltinLoopbackDevice);
-        if (begin != end && std::next(begin) == end) {
-            const std::vector<Link> upstream {{&nodes.at(begin->second), true, false}};
-            const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation);
-            if (path && path->noise == mode) graph.route = NoiseRoute::Prepared;
-        }
+    const auto [begin, end] = idsByName.equal_range(kBuiltinLoopbackDevice);
+    if (begin != end && std::next(begin) == end) {
+        const std::vector<Link> upstream {{&nodes.at(begin->second), true, false}};
+        const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation);
+        graph.livePath = path && path->liveNoise;
+        if (graph.route == NoiseRoute::Idle && path && path->noise == mode) graph.route = NoiseRoute::Prepared;
     }
     return graph;
 }
@@ -473,11 +481,13 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     std::string flowingProbe;
     std::string probeEpoch;
     bool voiceStandby = false;
+    LiveNoiseState liveNoise;
+    bool liveNode = false;
     for (const JsonValue& object : root.items) {
         const JsonValue* id = object.get("id");
         const JsonValue* type = object.get("type");
         if (!id || !id->isNumber() || !type) continue;
-        if (recorderId.empty() && type->text == "PipeWire:Interface:Metadata") {
+        if (type->text == "PipeWire:Interface:Metadata") {
             const JsonValue* props = object.get("props");
             const JsonValue* name = props ? props->get("metadata.name") : nullptr;
             const JsonValue* entries = object.get("metadata");
@@ -505,6 +515,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
                 if (name->text == "filters" && key->text == "frame-mic.capture-status" && value->isString()) {
                     captureStatus = value->text;
                 }
+                if (name->text == "filters" && key->text == kLiveNoiseState) liveNoise = LiveNoiseState::parse(value->text);
             }
         }
         const JsonValue* info = object.get("info");
@@ -540,6 +551,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
                               !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
         const std::string identity = serial ? kSerialIdentityPrefix + serial->text : id->text;
         const bool available = !state || state->text != "error";
+        liveNode |= available && name->text == kLiveNoiseSource;
         nodes.emplace(id->text, NoiseRouteNode{name->text, group ? group->text : "", identity,
                                                target ? target->text : "", recorder,
                                                state && state->text == "running", available,
@@ -563,13 +575,15 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         if (links.back().active && serial) activeLinkSerials.insert(serial->text);
     }
     const bool warmRequired = epoch.empty() ? warmRequested || (keepWarm && internalDefault) : epoch != "disabled";
-    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId, !warmRequired);
+    if (!liveNode) liveNoise = {};
+    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId, !warmRequired, liveNoise.active());
+    graph.liveNoise = liveNoise;
     graph.readable = true;
     graph.preparesCapture = preparesCapture;
     graph.warmRequired = warmRequired;
     graph.voiceStandby = voiceStandby;
     if (warmRequired && warmRequested && !flowingProbe.empty() &&
-        (captureStatus.empty() || captureStatus == "ready")) {
+        (captureStatus.empty() || captureStatus == "ready" || (graph.livePath && captureStatus == "fallback"))) {
         const bool flow = std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
             const auto source = nodes.find(link.output);
             return link.active && link.input == flowingProbe && source != nodes.end() &&
@@ -581,7 +595,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         } else if (flow && epoch == probeEpoch) {
             // The tracker includes mode, generation and the active link serials.
             const std::string prefix = std::to_string(static_cast<int>(mode)) + "/";
-            if (startsWith(epoch, prefix)) {
+            if (graph.livePath || startsWith(epoch, prefix)) {
                 const size_t serialStart = epoch.find('/', prefix.size());
                 graph.warmReady = serialStart != std::string::npos && serialStart + 1 < epoch.size();
                 size_t start = serialStart + 1;
@@ -621,8 +635,8 @@ std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32
 
 std::optional<RecordingRoute> traceRecordingRoute(const NoiseRouteNodes& nodes,
                                                    const std::vector<NoiseRouteLink>& links,
-                                                   const std::string& recorderId) {
-    return classifyNoiseGraph(nodes, links, NoiseMode::Off, recorderId).recordingRoute;
+                                                   const std::string& recorderId, int activeLiveNoise) {
+    return classifyNoiseGraph(nodes, links, NoiseMode::Off, recorderId, false, activeLiveNoise).recordingRoute;
 }
 
 bool parseMute(const std::string& text, bool& muted) {
@@ -930,10 +944,11 @@ MicState readMicState(bool withAutostart) {
     // ミュート（Steam・wpctl・aux ボタンなど、どこから入っても気づけるよう、毎回読む）。読めなくても失敗の表示はしない
     state.muteKnown = readMute(state.muted);
 
-    state.nsParams = readNsParams();
     if (state.hasNoiseSelector) {
         const NoiseGraph graph = readNoiseGraph(state.noiseMode());
         if (checksNoiseRoute(state.noiseMode()) && state.noiseRoute != NoiseRoute::Deferred) state.noiseRoute = graph.route;
+        state.liveNoise = graph.liveNoise.available(static_cast<int>(NoiseMode::Off));
+        if (graph.liveNoise.active()) state.activeLiveNoise = static_cast<NoiseMode>(graph.liveNoise.active());
         state.captureWarmRequired = !graph.readable || graph.warmRequired;
         state.captureWarmReady = graph.warmReady;
         if (graph.voiceStandby) {
@@ -941,8 +956,9 @@ MicState readMicState(bool withAutostart) {
             state.inUse = state.linksKnown && !state.users.empty();
         }
     }
+    state.nsParams = readNsParams(state.liveNoise);
     if (state.noiseMode() != NoiseMode::XiphRnn) {
-        state.steadyParams = readSteadyParams(state.noiseMode());
+        state.steadyParams = readSteadyParams(state.noiseMode(), state.liveNoise);
     }
     // 自動音量調整なしのエコー除去は、使いたいとき（自動音量オフ・エコー除去オン）だけ確かめる
     if (state.gainKnown && !state.gain && state.echoKnown && state.echo) {
@@ -990,6 +1006,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
            a.noiseModeMax == b.noiseModeMax && a.noiseTrialMax == b.noiseTrialMax &&
            a.noiseRoute == b.noiseRoute && a.pendingNoiseOutput == b.pendingNoiseOutput &&
            a.captureWarmRequired == b.captureWarmRequired && a.captureWarmReady == b.captureWarmReady &&
+           a.liveNoise == b.liveNoise && a.activeLiveNoise == b.activeLiveNoise &&
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
            a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError &&
@@ -1058,7 +1075,8 @@ bool parseFilterDump(const std::string& text, const char* nodeName, int& nodeId,
 NsParams parseNsDump(const std::string& text) {
     NsParams params;
     std::map<std::string, double> controls;
-    if (!parseFilterDump(text, kNsNodeName, params.nodeId, controls)) return params;
+    if (!parseFilterDump(text, kLiveNoiseCapture, params.nodeId, controls) &&
+        !parseFilterDump(text, kNsNodeName, params.nodeId, controls)) return params;
     params.nodeKnown = true;
     const auto vad = controls.find(kNsVadParam);
     if (vad != controls.end()) {
@@ -1090,9 +1108,15 @@ NoiseMode customNoiseStageMode(const std::string& stage) {
 SteadyParams parseSteadyDump(const std::string& text, NoiseMode mode) {
     SteadyParams params;
     std::map<std::string, double> controls;
-    if (!parseFilterDump(text, noisePluginNode(mode), params.nodeId, controls, &params.nodeSerial)) return params;
+    if (parseFilterDump(text, kLiveNoiseCapture, params.nodeId, controls, &params.nodeSerial)) {
+        params.control = mode == NoiseMode::FftV2 ? "noise_suppressor_mono:FFT-v2 Strength (dB)"
+            : mode == NoiseMode::FftV3 ? "noise_suppressor_mono:FFT-Experimental Strength (dB)"
+            : "noise_suppressor_mono:Legacy Strength (dB)";
+    } else if (!parseFilterDump(text, noisePluginNode(mode), params.nodeId, controls, &params.nodeSerial)) {
+        return params;
+    }
     params.nodeKnown = true;
-    const auto db = controls.find(kSteadyDbParam);
+    const auto db = controls.find(params.control);
     if (db != controls.end()) {
         params.dbKnown = true;
         params.db = db->second;
@@ -1101,7 +1125,8 @@ SteadyParams parseSteadyDump(const std::string& text, NoiseMode mode) {
 }
 
 bool sameSteadyNode(const SteadyParams& a, const SteadyParams& b) {
-    return a.nodeKnown && b.nodeKnown && a.nodeId == b.nodeId && a.nodeSerial == b.nodeSerial;
+    return a.nodeKnown && b.nodeKnown && a.nodeId == b.nodeId && a.nodeSerial == b.nodeSerial &&
+           std::string_view(a.control) == b.control;
 }
 
 bool parseNodePresent(const std::string& text, const char* nodeName) {
@@ -1139,8 +1164,8 @@ bool readOwnEchoPresent() {
 
 }  // namespace
 
-SteadyParams readSteadyParams(NoiseMode mode) {
-    const std::vector<std::string> argv = {"pw-dump", noisePluginNode(mode)};
+SteadyParams readSteadyParams(NoiseMode mode, bool live) {
+    const std::vector<std::string> argv = {"pw-dump", live ? kLiveNoiseCapture : noisePluginNode(mode)};
     const CommandResult result = runCommand(argv);
     if (!result.ok()) {
         std::fprintf(stderr, "[一定の雑音] 値を読めません: %s\n", describeCommand(argv, result).c_str());
@@ -1150,11 +1175,11 @@ SteadyParams readSteadyParams(NoiseMode mode) {
     return parseSteadyDump(result.out, mode);
 }
 
-bool writeSteadyParams(int nodeId, double db) {
+bool writeSteadyParams(int nodeId, double db, const char* control) {
     if (nodeId < 0) return false;
     // 数値はアプリで範囲に丸めてから文字列にする（外から来た文字列は混ぜない）
     char pod[128];
-    std::snprintf(pod, sizeof(pod), "{ params = [ \"%s\" %.1f ] }", kSteadyDbParam, clampSteadyDb(db));
+    std::snprintf(pod, sizeof(pod), "{ params = [ \"%s\" %.1f ] }", control, clampSteadyDb(db));
     const std::vector<std::string> argv = {"pw-cli", "set-param", std::to_string(nodeId), "Props", pod};
     const CommandResult result = runCommand(argv);
     std::fprintf(stderr, "[一定の雑音] %s\n", describeCommand(argv, result).c_str());
@@ -1200,8 +1225,8 @@ bool needSteadyWrite(const SteadyParams& now, double db, bool onlyIfChanged, con
     return !sameSteadyValue(now, clampSteadyDb(db));
 }
 
-NsParams readNsParams() {
-    const std::vector<std::string> argv = {"pw-dump", kNsNodeName};
+NsParams readNsParams(bool live) {
+    const std::vector<std::string> argv = {"pw-dump", live ? kLiveNoiseCapture : kNsNodeName};
     const CommandResult result = runCommand(argv);
     if (!result.ok()) {
         std::fprintf(stderr, "[ノイズ除去] 値を読めません: %s\n", describeCommand(argv, result).c_str());
@@ -1328,6 +1353,57 @@ bool saveNoiseSelection(int selection) {
     return save.ok() && actual && actual->current == selection && actual->saved == selection;
 }
 
+LiveNoiseState readLiveNoiseState() {
+    const auto reply = runCommand({"pw-metadata", "-n", "filters", "0", kLiveNoiseState}, 300, 4096);
+    if (!reply.ok()) return {};
+    const std::string marker = std::string("key:'") + kLiveNoiseState + "' value:'";
+    const auto match = reply.out.find(marker);
+    if (match == std::string::npos) return {};
+    const auto start = match + marker.size();
+    return LiveNoiseState::parse(std::string_view(reply.out).substr(start, reply.out.find('\'', start) - start));
+}
+
+MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph& initial) {
+    const int selection = static_cast<int>(mode);
+    const auto error = mode == NoiseMode::XiphRnn ? MicError::WriteXiphRnnUnavailable
+        : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
+    if (!initial.liveNoise.available(selection)) return error;
+    const auto previous = readNoiseSelection();
+    if (!previous) return MicError::WriteNs;
+    if (onlyIfChanged && previous->current == selection && previous->saved == selection) return MicError::None;
+    using namespace std::chrono;
+    const auto saveIfCurrent = [&] {
+        const auto actual = readNoiseSelection();
+        return actual && actual->current == selection && saveNoiseSelection(selection);
+    };
+    if (setNoiseSelection(selection).ok()) {
+        if (!initial.warmRequired && initial.frameRecorders.empty()) {
+            // An on-demand or external input has no live Frame audio to switch.
+            if (saveIfCurrent()) return MicError::None;
+        } else {
+            const auto deadline = steady_clock::now() + seconds(4);
+            do {
+                const auto live = readLiveNoiseState();
+                if (live.failed() == selection) break;
+                if (live.active() == selection) {
+                    const auto graph = readNoiseGraph(mode);
+                    if (graph.livePath && graph.liveNoise.active() == selection && saveIfCurrent()) return MicError::None;
+                    break;
+                }
+                std::this_thread::sleep_for(milliseconds(100));
+            } while (steady_clock::now() < deadline);
+            if (!initial.warmRequired) {
+                const auto graph = readNoiseGraph(mode);
+                if (graph.readable && graph.frameRecorders.empty() && saveIfCurrent()) return MicError::None;
+            }
+        }
+    }
+
+    const auto actual = readNoiseSelection();
+    if (actual && actual->current == selection && previous->current != selection) setNoiseSelection(previous->current);
+    return error;
+}
+
 NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before, bool requirePrepared) {
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + milliseconds(requirePrepared ? 3500 : 750);
@@ -1432,15 +1508,16 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::
     if (before.hasNoiseSelector) {
         const bool changing = before.noiseMode() != mode;
         const bool v3Switch = changing && (before.noiseMode() == NoiseMode::FftV3 || mode == NoiseMode::FftV3);
-        if (v3Switch && !before.hasNoiseDeferral) return MicError::WriteNoiseNeedsRestart;
+        if (v3Switch && !before.liveNoise && !before.hasNoiseDeferral) return MicError::WriteNoiseNeedsRestart;
         if (changing && isFft(mode) && strengthDb) {
-            const SteadyParams target = readSteadyParams(mode);
+            const SteadyParams target = readSteadyParams(mode, before.liveNoise);
             if (!target.nodeKnown) return MicError::WriteFftUnavailable;
             if (needSteadyWrite(target, *strengthDb, true, {})) {
-                if (!writeSteadyParams(target.nodeId, *strengthDb)) return MicError::WriteSteadyDb;
-                if (!sameSteadyNode(target, readSteadyParams(mode))) return MicError::WriteFftUnavailable;
+                if (!writeSteadyParams(target.nodeId, *strengthDb, target.control)) return MicError::WriteSteadyDb;
+                if (!sameSteadyNode(target, readSteadyParams(mode, before.liveNoise))) return MicError::WriteFftUnavailable;
             }
         }
+        if (before.liveNoise) return writeLiveNoiseMode(mode, skip, readNoiseGraph(mode));
         if (checksNoiseRoute(mode)) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial);
         const int selection = static_cast<int>(mode);
         if (skip && before.noiseMode() == mode) return MicError::None;

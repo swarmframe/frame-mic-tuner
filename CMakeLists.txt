@@ -77,6 +77,7 @@ target_link_libraries(frame-mic-tuner PRIVATE
   PkgConfig::FONTCONFIG
   PkgConfig::VULKAN
   PkgConfig::PIPEWIRE
+  ${CMAKE_DL_LIBS}
   Threads::Threads
   "${OPENVR_LIB_DIR}/libopenvr_api.so"
 )
@@ -129,8 +130,18 @@ target_compile_definitions(frame-mic-xiphrnn PRIVATE RNNOISE_BUILD RNNOISE_EXPOR
 target_compile_options(frame-mic-xiphrnn PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>)
 target_link_libraries(frame-mic-xiphrnn PRIVATE m)
 
+add_library(frame-mic-live-noise MODULE src/denoise/ladspa_live_noise.cpp)
+set_target_properties(frame-mic-live-noise PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+target_compile_options(frame-mic-live-noise PRIVATE -Wall -Wextra)
+target_link_libraries(frame-mic-live-noise PRIVATE ${CMAKE_DL_LIBS})
+
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(live-noise-test tests/live_noise_test.cpp)
+  target_compile_options(live-noise-test PRIVATE -Wall -Wextra)
+  target_link_libraries(live-noise-test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME live-noise-switch COMMAND live-noise-test $<TARGET_FILE:frame-mic-live-noise>)
+  set_tests_properties(live-noise-switch PROPERTIES ENVIRONMENT "LADSPA_PATH=$<TARGET_FILE_DIR:frame-mic-live-noise>")
   add_test(NAME self-test COMMAND frame-mic-tuner --self-test)
   add_executable(command-test tests/command_test.cpp src/command.cpp)
   target_include_directories(command-test PRIVATE src)
@@ -155,6 +166,8 @@ if(BUILD_TESTING)
   target_link_libraries(ladspa-denoise-test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME ladspa-denoise COMMAND ladspa-denoise-test
     $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v2> $<TARGET_FILE:frame-mic-xiphrnn>)
+  add_test(NAME fft-v2-adaptation COMMAND ladspa-denoise-test
+    --fft-v2-adaptation $<TARGET_FILE:frame-mic-fft-v2>)
   add_test(NAME ladspa-denoise-fft-v3 COMMAND ladspa-denoise-test
     $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v3>)
   add_test(NAME fft-v3-cold-modulation COMMAND ladspa-denoise-test

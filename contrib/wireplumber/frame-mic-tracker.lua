@@ -39,6 +39,12 @@ local NS_FILTERS = {
 local ns_modes = {}
 local watched_nodes = { eq_capture = true, echo_cancel_capture = true, ns_capture = true }
 for _, name in ipairs (BUILTIN_INPUT_NODES) do watched_nodes[name] = true end
+local LIVE_SOURCE = "frame_mic_live_noise_source"
+local LIVE_CAPTURE = "frame_mic_live_noise_capture"
+local LIVE_FILTER = "frame-mic-tuner-live-noise"
+local LIVE_REQUEST = "frame-mic.live-noise-request"
+local LIVE_STATE = "frame-mic.live-noise-state"
+watched_nodes[LIVE_SOURCE], watched_nodes[LIVE_CAPTURE] = true, true
 for mode, filter in pairs (NS_FILTERS) do
   ns_modes[filter.source] = mode
   watched_nodes[filter.capture] = true
@@ -114,6 +120,7 @@ local noise_fallback = false
 local trial_mode, trial_base, trial_generation, applied_trial = 0, 0, 0, 0
 local frame_recorders = {}
 local selected_ec, selected_ns
+local live_pair
 local requested_noise, policy_noise, requested_echo
 local echo_enabled
 local echo_deferred = false
@@ -182,7 +189,8 @@ end
 watched_nodes[BUILTIN_CAPTURE_LOOPBACK] = true
 
 local function managed_filter (name)
-  return VALVE_CAPTURE_STAGES[name] or ns_modes[name] or name == OWN_EC_SOURCE or name == OWN_EC_SINK
+  return VALVE_CAPTURE_STAGES[name] or ns_modes[name] or name == LIVE_SOURCE
+      or name == OWN_EC_SOURCE or name == OWN_EC_SINK
       or name == "echo_cancel_sink" or name == "echo_cancel_fallback_sink" or name == "dsp_sink"
 end
 
@@ -191,10 +199,10 @@ local function node_enabled (name, mode, fallback, passive_capture, processing)
   if not processing then
     return passive_capture[name] == true
   end
-  if ns_modes[name] then return name == selected_ns end
+  if ns_modes[name] or name == LIVE_SOURCE then return name == selected_ns end
   if name == "eq_source" then return true end
-  if name == "ns_source" then return mode == 2 end
-  if name == "dsp_source" or name == "dsp_sink" then return not bypass_echo and not fallback and mode == 2 end
+  if name == "ns_source" then return not live_pair and mode == 2 end
+  if name == "dsp_source" or name == "dsp_sink" then return not live_pair and not bypass_echo and not fallback and mode == 2 end
   if bypass_echo or not echo_enabled then return false end
   if name == OWN_EC_SOURCE or name == OWN_EC_SINK then return selected_ec end
   if state.keep_warm and requested_echo and not selected_ec and not ec_fallback then return false end
@@ -275,6 +283,7 @@ end
 
 local function capture_for_source (name)
   if name == BUILTIN_SOURCE_LOOPBACK then return BUILTIN_CAPTURE_LOOPBACK end
+  if name == LIVE_SOURCE then return LIVE_CAPTURE end
   if name == OWN_EC_SOURCE then return "frame_mic_ec_capture" end
   local mode = ns_modes[name]
   return mode and NS_FILTERS[mode].capture or VALVE_CAPTURE_STAGES[name]
@@ -461,16 +470,20 @@ local valve_echo = { echo_cancel_source = true, dsp_source = true }
 local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   if not state.keep_warm then return end
   local signature, linked = nil, {}
-  local mode = bypass_filters and 1 or policy_noise
+  local metadata = find_metadata ("filters")
+  local live_state = metadata and tonumber ((metadata:find (0, LIVE_STATE))) or 0
+  local using_live = selected_ns == LIVE_SOURCE
+  local mode = bypass_filters and 1 or (using_live and ((live_state >> 8) & 7) or policy_noise)
   local echo_active = echo_enabled and not bypass_filters and not bypass_echo
-  if warm_input and microphone_generation
+  if warm_input and microphone_generation and mode ~= 0
       and (not echo_active or not requested_echo or selected_ec or ec_fallback)
       and (not NS_FILTERS[mode] or selected_ns) then
     local path = { warm_input }
     local noise = selected_ns or (mode == 2 and valve_noise)
     local excluded = {}
     for name in pairs (ns_modes) do excluded[name] = name ~= selected_ns end
-    if mode ~= 2 then
+    excluded[LIVE_SOURCE] = not using_live
+    if using_live or mode ~= 2 then
       for name in pairs (valve_noise) do excluded[name] = true end
     end
     excluded.eq_source = bypass_filters
@@ -487,7 +500,6 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
       signature = table.concat (serials, ",")
     end
   end
-  local metadata = find_metadata ("filters")
   if signature and signature ~= warm_signature then
     warm_generation = warm_generation + 1
     warm_epoch = ("%d/%d/%s"):format (mode, warm_generation, signature)
@@ -498,8 +510,9 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   warm_links = signature and linked or {}
   set_warm_epoch (metadata, warm_epoch or "pending")
   if warm_epoch and probe.status == "flowing" and probe.epoch == warm_epoch then
-    local degraded = noise_fallback or ec_fallback or stock_noise_failed or bypass_filters or bypass_echo
-    if mode == 1 and requested_noise ~= 1 then
+    local live_failed = using_live and mode ~= requested_noise and ((live_state >> 12) & 7) == requested_noise
+    local degraded = live_failed or noise_fallback or ec_fallback or stock_noise_failed or bypass_filters or bypass_echo
+    if mode == 1 and requested_noise ~= 1 and (not using_live or live_failed) then
       set_capture_status (metadata, "bypass")
     else
       set_capture_status (metadata, degraded and "fallback" or "ready")
@@ -520,7 +533,7 @@ end
 local function restart_warm_probe ()
   local metadata = find_metadata ("filters")
   if not metadata then return end
-  local generation = tonumber (metadata:find (0, PROBE_RETRY_KEY)) or 0
+  local generation = tonumber ((metadata:find (0, PROBE_RETRY_KEY))) or 0
   warm_retry_checks, warm_wait_checks = warm_retry_delay, 0
   warm_retry_delay = math.min (warm_retry_delay * 2, 120)
   metadata:set (0, PROBE_RETRY_KEY, "Spa:String", tostring (generation + 1))
@@ -562,7 +575,7 @@ local function watch_recording_route ()
   -- Count module startup independently of application capture lifetimes.
   -- A first recorder arriving during registration is not a filter failure.
   if state.keep_warm and microphone_generation and
-      ((NS_FILTERS[requested_noise] and not noise_pair and not noise_fallback) or
+      ((not live_pair and NS_FILTERS[requested_noise] and not noise_pair and not noise_fallback) or
        (requested_echo and not ec_pair and not ec_fallback)) then
     module_wait_checks = module_wait_checks + 1
     if module_wait_checks >= ROUTE_STARTUP_CHECKS then
@@ -635,7 +648,7 @@ local function watch_recording_route ()
     bypass_checks = 0
     local recoverable = bypass_filters or bypass_echo or stock_noise_failed or
         (noise_fallback and noise_pair) or (ec_fallback and ec_pair)
-    local preferred_available = (not NS_FILTERS[requested_noise] or noise_pair) and (not requested_echo or ec_pair)
+    local preferred_available = (live_pair or not NS_FILTERS[requested_noise] or noise_pair) and (not requested_echo or ec_pair)
     -- Retry the preferred route during idle periods, with backoff if it
     -- keeps failing. Brief closes between active recordings aren't recovery.
     if not recording and not pending and state.keep_warm and flow == "flowing" and recoverable and preferred_available then
@@ -713,7 +726,9 @@ local function watch_recording_route ()
         if not ec_ok then
           if selected_ec then ec_fallback = true else bypass_echo = true end
         end
-        if not ns_ok then
+        if not ns_ok and selected_ns == LIVE_SOURCE then
+          bypass_filters = true
+        elseif not ns_ok then
           if stock_noise_failed then backup_noise_failed = true
           elseif selected_ns then noise_fallback = true
           else stock_noise_failed = true end
@@ -766,11 +781,26 @@ apply_all = function (recording)
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
   local configured = noise_mode ()
-  local trial = trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
+  -- A live filter owns its DSP handoff. The old link-rewriting policy is
+  -- still used with a filter host from before live switching was supported.
+  local live_nodes = {}
+  for node in audio_nodes:iterate () do
+    local props = node_properties (node)
+    local name = props and props ["node.name"]
+    local generation = props and (props ["object.serial"] or props ["object.id"])
+    if watched_nodes[name] and generation then
+      live_nodes[name] = { generation = generation, state = node:get_state (),
+        passive = props ["node.passive"] == "true" }
+    end
+  end
+  local next_live_pair = node_generation (live_nodes, { LIVE_SOURCE, LIVE_CAPTURE })
+  local live_changed = next_live_pair ~= live_pair
+  live_pair = next_live_pair
+  local trial = not live_pair and trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
   local mode = trial and trial_mode or configured
   local previous = requested_noise or configured
   local changes_fft_v3 = mode ~= previous and (mode == FFT_V3 or previous == FFT_V3)
-  local changes_live_route = mode ~= previous and (changes_fft_v3 or keep_warm)
+  local changes_live_route = not live_pair and mode ~= previous and (changes_fft_v3 or keep_warm)
   local deferred = (recording or pending) and changes_live_route and mode or 0
   -- Relinking a smart filter drops audio from the existing Frame recorders.
   if deferred ~= 0 then
@@ -787,13 +817,14 @@ apply_all = function (recording)
   if Settings.get_int (DEFERRED_KEY) ~= deferred then
     Settings.set (DEFERRED_KEY, Json.Int (deferred))
   end
-  local filter = NS_FILTERS[mode]
+  local filter = not live_pair and NS_FILTERS[mode] or nil
   local echo = Settings.get_boolean (ECHO_KEY)
   local ec = echo and Settings.get_boolean (GAIN_KEY) == false
   echo_deferred = keep_warm and (recording or pending) and echo_enabled ~= nil and
       (echo ~= echo_enabled or ec ~= requested_echo)
   if echo_deferred then echo, ec = echo_enabled, requested_echo end
-  local selection_changed = mode ~= requested_noise or echo ~= echo_enabled or ec ~= requested_echo
+  local selection_changed = live_changed or (not live_pair and mode ~= requested_noise)
+      or echo ~= echo_enabled or ec ~= requested_echo
   if warmth_changed or selection_changed then
     warm_stall_retried = false
     warm_wait_checks, warm_retry_checks = 0, 0
@@ -806,18 +837,6 @@ apply_all = function (recording)
   end
   requested_noise, requested_echo, echo_enabled = mode, ec, echo
   missing_ec_node, missing_noise_node = nil, nil
-  local live_nodes = {}
-  if keep_warm or ec or filter then
-    for node in audio_nodes:iterate () do
-      local props = node_properties (node)
-      local name = props and props ["node.name"]
-      local generation = props and (props ["object.serial"] or props ["object.id"])
-      if watched_nodes[name] and generation then
-        live_nodes[name] = { generation = generation, state = node:get_state (),
-          passive = props ["node.passive"] == "true" }
-      end
-    end
-  end
   local previous_ec, previous_noise = ec_pair, noise_pair
   local microphone = node_generation (live_nodes, BUILTIN_INPUT_NODES)
   if microphone and microphone ~= microphone_generation then
@@ -861,13 +880,14 @@ apply_all = function (recording)
   local processing = recording or can_warm
   if filter and (noise_fallback or (not keep_warm and not noise_pair)) then mode = 2 end
   local applied_pair = noise_pair
-  if mode == 2 and stock_noise_failed then
+  if not live_pair and mode == 2 and stock_noise_failed then
     mode = backup_pair and not backup_noise_failed and FFT_LEGACY or 1
     applied_pair = backup_pair
   end
   policy_noise = mode
   selected_ec = not bypass_filters and not bypass_echo and ec_pair and not ec_fallback
-  selected_ns = not bypass_filters and applied_pair and NS_FILTERS[mode] and NS_FILTERS[mode].source or nil
+  selected_ns = not bypass_filters and (live_pair and LIVE_SOURCE
+      or applied_pair and NS_FILTERS[mode] and NS_FILTERS[mode].source) or nil
   local passive_capture = {}
   if filter or selected_ns then
     local function prepare (source, capture)
@@ -877,7 +897,7 @@ apply_all = function (recording)
     -- Keep the passive capture filters linked and ordered across recorder starts.
     -- AEC's playback sink stays on demand because speaker playback can wake its mic.
     prepare ("eq_source", "eq_capture")
-    if selected_ns then prepare (selected_ns, NS_FILTERS[mode].capture) end
+    if selected_ns then prepare (selected_ns, capture_for_source (selected_ns)) end
     if mode == 2 then prepare ("ns_source", "ns_capture") end
     if echo and not bypass_echo then
       if selected_ec then prepare (OWN_EC_SOURCE, "frame_mic_ec_capture")
@@ -885,7 +905,7 @@ apply_all = function (recording)
     end
   end
   local plan = table.concat ({ tostring(microphone), tostring(selected_ec and ec_pair or false),
-    tostring(selected_ns and applied_pair or false), tostring(mode), tostring(bypass_filters),
+    tostring(selected_ns and (live_pair or applied_pair) or false), tostring(live_pair and "live" or mode), tostring(bypass_filters),
     tostring(echo and not bypass_echo), tostring(ec_fallback), tostring(noise_fallback),
     tostring(not not can_warm), tostring(waiting_for_default) }, "/")
   if plan ~= route_plan or (capture_ended and not keep_warm) or warmth_changed or metadata:find (0, EPOCH_KEY) == nil then
@@ -926,7 +946,7 @@ apply_all = function (recording)
       has_capture_filter = has_capture_filter or name == "echo_cancel_source" or name == "dsp_source"
     end
   end
-  local noise_name = selected_ns and NS_FILTERS[mode].name
+  local noise_name = selected_ns and (live_pair and LIVE_FILTER or NS_FILTERS[mode].name)
   for _, entry in pairs (live_filters) do
     local name = entry.name
     if VALVE_CAPTURE_STAGES[name] then
@@ -938,6 +958,10 @@ apply_all = function (recording)
     set_disabled (metadata, id, "false")
   end
   local warm_value = can_warm and "true" or "false"
+  local live_value = live_pair and tostring (requested_noise) or "0"
+  if metadata:find (0, LIVE_REQUEST) ~= live_value then
+    metadata:set (0, LIVE_REQUEST, "Spa:String", live_value)
+  end
   if metadata:find (0, WARM_KEY) ~= warm_value then
     metadata:set (0, WARM_KEY, "Spa:String:JSON", warm_value)
   end

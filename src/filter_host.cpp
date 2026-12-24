@@ -1,8 +1,11 @@
+#include "live_noise.h"
+
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
 
 #include <sys/prctl.h>
+#include <dlfcn.h>
 
 #include <array>
 #include <atomic>
@@ -10,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -127,6 +131,7 @@ pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& li
 }
 
 struct CaptureProbe {
+    using SwitchNoise = unsigned (*)(unsigned);
     pw_core* core;
     pw_registry* registry;
     pw_metadata* filters = nullptr;
@@ -139,9 +144,17 @@ struct CaptureProbe {
     unsigned long long runningProbeRetry = 0;
     unsigned retryDelay = 0;
     CaptureEpoch requestedEpoch {};
+    void* liveLibrary = nullptr;
+    SwitchNoise switchNoise = nullptr;
+    unsigned liveRequest = 0, livePublished = 0;
 
     explicit CaptureProbe(pw_core* connection)
         : core(connection), registry(pw_core_get_registry(core, PW_VERSION_REGISTRY, 0)) {
+        if (const char* directory = std::getenv("LADSPA_PATH")) {
+            const auto path = std::string(directory) + "/" + kLiveNoisePlugin;
+            liveLibrary = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (liveLibrary) switchNoise = reinterpret_cast<SwitchNoise>(dlsym(liveLibrary, "frame_mic_live_noise"));
+        }
         if (!registry) return;
         static const pw_registry_events events = {
             PW_VERSION_REGISTRY_EVENTS,
@@ -166,6 +179,7 @@ struct CaptureProbe {
             spa_hook_remove(&registryListener);
             pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry));
         }
+        if (liveLibrary) dlclose(liveLibrary);
     }
 
     void bind(uint32_t id, uint32_t version) {
@@ -191,6 +205,12 @@ struct CaptureProbe {
                         epoch.copy(probe.requestedEpoch.data(), epoch.size());
                     }
                 }
+                if (!key || std::string_view(key) == kLiveNoiseRequest) {
+                    const auto requested = value ? std::string_view(value) : std::string_view{};
+                    probe.liveRequest = key && requested.size() == 1 && requested[0] >= '1' && requested[0] <= '6'
+                        ? static_cast<unsigned>(requested[0] - '0') : 0;
+                }
+                if (key && std::string_view(key) == kLiveNoiseState) probe.livePublished = LiveNoiseState::parse(value ? value : "").value;
                 return 0;
             },
         };
@@ -206,9 +226,19 @@ struct CaptureProbe {
         requestedWarm = false;
         requestedProbeRetry = 0;
         requestedEpoch = {};
+        liveRequest = livePublished = 0;
     }
 
     void update() {
+        if (switchNoise) {
+            const unsigned current = switchNoise(liveRequest);
+            if (filters && current != livePublished) {
+                char value[16];
+                std::snprintf(value, sizeof(value), "%u", current);
+                if (pw_metadata_set_property(filters, PW_ID_CORE, kLiveNoiseState, "Spa:String", value) >= 0)
+                    livePublished = current;
+            }
+        }
         const auto state = health.stream ? pw_stream_get_state(health.stream, nullptr) : PW_STREAM_STATE_UNCONNECTED;
         const bool retryRequested = requestedWarm && runningProbeRetry != requestedProbeRetry;
         if (retryRequested || runningWarm != requestedWarm || state == PW_STREAM_STATE_ERROR ||

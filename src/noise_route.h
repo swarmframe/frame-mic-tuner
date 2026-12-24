@@ -32,6 +32,7 @@ struct RecordingRoute {
     std::optional<NoiseMode> noiseMode;
     std::string externalSource;
     std::optional<RecordingEchoMode> echoMode;
+    bool liveNoise = false;
 
     bool operator==(const RecordingRoute& other) const {
         return noiseMode == other.noiseMode && externalSource == other.externalSource && echoMode == other.echoMode;
@@ -67,4 +68,4 @@ private:
 
 std::optional<RecordingRoute> traceRecordingRoute(const NoiseRouteNodes& nodes,
                                                    const std::vector<NoiseRouteLink>& links,
-                                                   const std::string& recorderId);
+                                                   const std::string& recorderId, int activeLiveNoise = 0);

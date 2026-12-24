@@ -28,7 +28,7 @@ python3 -B -m unittest discover -s tests
 # 安定版 SteamOS（glibc 2.39）でも起動するか: 要求する glibc の版が 2.38 を超えていたら止める
 # （ベータの Frame でビルドすると、関数によっては新しい版につながる。0.3.6 の前に log10f が GLIBC_2.43 になった）
 max_glibc="2.38"
-plugins=(frame-mic-denoise.so frame-mic-fft-v2.so frame-mic-xiphrnn.so frame-mic-fft-v3.so)
+plugins=(frame-mic-denoise.so frame-mic-fft-v2.so frame-mic-xiphrnn.so frame-mic-fft-v3.so frame-mic-live-noise.so)
 # 実行ファイルと、ノイズ除去のプラグイン（frame-mic-denoise.so）の両方を確かめる
 for artifact in "$name" "${plugins[@]}"; do
     built="$build_dir/$artifact"
