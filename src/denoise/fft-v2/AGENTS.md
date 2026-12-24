@@ -2,6 +2,10 @@
 
 Every FFT-v2 algorithm or tuning change must satisfy both audio quality goals below. Evaluate the goals together and fix regressions in either one before accepting a change.
 
+## Scope
+
+These requirements apply only when modifying FFT-v2 code under `src/denoise/fft-v2/`, including its subdirectories. In a change that spans multiple versions, apply them only to the FFT-v2 portion.
+
 ## Industry-leading noise suppression for home VR
 
 Aim for the best noise suppression available for home VR. Suppress computer fans, white noise, air purifiers, and other common household background noise, including fan noise from the VR headset itself, close to the microphone. Preserve the clarity, timbre, and dynamics of the original voice during ordinary speech. Keep the output clean and natural across speech levels and during pauses.
