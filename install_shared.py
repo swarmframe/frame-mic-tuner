@@ -18,6 +18,8 @@ import time
 
 APP = "frame-mic-tuner"
 RELEASE_MANIFEST = ".frame-mic-tuner-release"
+PANEL_PREVIEW_FILES = tuple(f"docs/panel-{language}-{tab}.png"
+                            for language in ("en", "sc") for tab in ("quick", "fine"))
 SHARED_MODULE = "install_shared.py"
 PANEL = f"{APP}.service"
 FILTER = f"{APP}-denoise.service"
@@ -364,13 +366,13 @@ def release_files(directory):
     root_files = {APP, *DENOISE_PLUGINS, "install.sh", "apply_release.py", "install.py",
                   "uninstall.py", SHARED_MODULE,
                   "README.md", "README.sc.md", "LICENSE", "THIRD_PARTY_LICENSES.md", "CHANGELOG.md"}
+    nested_files = {*PANEL_PREVIEW_FILES, "assets/app-icon.png", "vendor/frame-updater/frame-update.sh",
+                    "third_party/openvr/LICENSE", "third_party/rnnoise/COPYING"}
     if not {Path("install.sh"), Path("uninstall.py"), Path(APP)} <= names:
         raise OperationError(f"Incomplete release manifest: {manifest}")
     for name in names:
         if not name.parts or name.is_absolute() or ".." in name.parts or not (
-                name.as_posix() in root_files or name.parts[0] == "contrib"
-                or name.as_posix() in ("assets/app-icon.png", "vendor/frame-updater/frame-update.sh",
-                                       "third_party/openvr/LICENSE", "third_party/rnnoise/COPYING")):
+                name.as_posix() in root_files or name.parts[0] == "contrib" or name.as_posix() in nested_files):
             raise OperationError(f"Unexpected release path: {name}")
         if (directory / name).parent.resolve() != (directory / name).parent:
             raise OperationError(f"Unexpected symlink in extracted release: {name}")

@@ -37,7 +37,9 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -71,11 +73,13 @@ struct Options {
     std::string language;          ///< 空でなければ PNG の書き出しで設定の言語の代わりに使う（ja / en）
     bool previewQuit = false;      ///< 「もう一度押すと終了」の状態で描く
     bool previewLanguageMenu = false;  ///< 言語の一覧を開いた状態で描く
+    bool previewNoiseMenu = false;
     std::vector<MicCommand> sets;  ///< --set-echo などの書き込み（--print の前に実行する）
     // 見た目の確認用のダミーの状態（どれか 1 つでも付けると、実際の値を読まずにダミーで描く）
     bool fake = false;
     bool fakeEcho = true;
     bool fakeNs = false;
+    std::optional<NoiseMode> fakeNoiseMode;
     bool fakeIdle = false;
     bool fakeLoading = false;
     bool fakeMuted = false;
@@ -207,6 +211,7 @@ void printUsage() {
         "      --tab quick|fine  設定のタブの代わりに、このタブ（かんたん / 細かく調整）で描く\n"
         "      --fake            実際の値を読まず、ダミーの状態（スピーカー・使用中）で描く。次の --fake-* も同じ\n"
         "      --fake-echo on|off / --fake-ns on|off   ダミーのエコー除去・ノイズ除去\n"
+        "      --fake-noise-mode off|steamos-rnn|fft-legacy|fft-v2|fft-v3|xiphrnn  ダミーのノイズ除去モード\n"
         "      --fake-idle       マイク未使用\n"
         "      --fake-loading    まだ読んでいない状態\n"
         "      --fake-muted      既定のマイクがミュートされている（ミュート中のバッジと帯）\n"
@@ -222,6 +227,7 @@ void printUsage() {
         "      --preview-update-confirm  「更新する」を確認の表示にする（--fake-update available と組み合わせる）\n"
         "      --preview-pressed earphone|speaker|record|mute|updates  押している間の見た目\n"
         "      --preview-language-menu  言語の一覧を開いた見た目\n"
+        "      --preview-noise-menu     詳細設定のノイズ除去メニューを開いた見た目\n"
         "      --fake-ns-vad N / --fake-ns-grace N  ダミーのノイズ除去の強さ（既定 23 / 500）\n"
         "      --preview-drag-vad N / --preview-drag-grace N  そのバーを N までドラッグしている見た目\n"
         "      --fake-steady on|off  ダミーの一定の雑音を消す（on なら --fake-ns より優先）\n"
@@ -310,6 +316,8 @@ bool parseOptions(int argc, char** argv, Options& options) {
             options.previewQuit = true;
         } else if (arg == "--preview-language-menu") {
             options.previewLanguageMenu = true;
+        } else if (arg == "--preview-noise-menu") {
+            options.previewNoiseMenu = true;
         } else if (arg == "--tab" && hasNext) {
             options.tab = argv[++i];
             if (options.tab != "quick" && options.tab != "fine") {
@@ -332,6 +340,20 @@ bool parseOptions(int argc, char** argv, Options& options) {
             options.setSteadyDb = true;
             options.steadyDb = clampSteadyDb(std::atof(argv[++i]));
             options.mode = Options::Mode::Print;
+        } else if (arg == "--fake-noise-mode" && hasNext) {
+            const std::string name = argv[++i];
+            options.fakeNoiseMode.reset();
+            for (NoiseMode mode : kNoiseModes) {
+                if (name == noiseModeName(mode)) {
+                    options.fakeNoiseMode = mode;
+                    break;
+                }
+            }
+            if (!options.fakeNoiseMode) {
+                std::fprintf(stderr, "Unknown preview noise mode: %s\n", name.c_str());
+                return false;
+            }
+            options.fake = true;
         } else if (arg == "--fake-steady" && hasNext) {
             if (!parseOnOff(argv[++i], options.fakeSteady)) return false;
             options.fake = true;
@@ -907,15 +929,22 @@ MicState fakeState(const Options& options) {
     state.steadyMissing = options.fakeSteadyMissing || options.fakeGainMissing;
     state.steadyKnown = !state.steadyMissing;
     state.steady = state.steadyKnown && options.fakeSteady;
+    if (options.fakeNoiseMode && state.hasNoiseSelector) state.noiseSelection = static_cast<int>(*options.fakeNoiseMode);
+    const NoiseMode mode = state.noiseMode();
     state.gainMissing = options.fakeGainMissing;
     state.gainKnown = !options.fakeGainMissing;
     state.gain = !state.gainKnown || options.fakeGain;
     state.devices = fakeDevices(earphones, options.fakeExternalMic);
     state.linksKnown = true;
     state.inUse = !options.fakeIdle;
+    const bool frameCapture = state.inUse && !options.fakeExternalMic;
+    if (checksNoiseRoute(mode)) {
+        state.noiseRoute = options.fakeDenoiseStopped ? NoiseRoute::Unavailable
+                                                    : frameCapture ? NoiseRoute::Active : NoiseRoute::Idle;
+    }
     state.muteKnown = true;
     state.muted = options.fakeMuted;
-    if (state.inUse) {
+    if (frameCapture) {
         // tracker と同じ: 使用中は EQ が必ず入り、エコー除去・ノイズ除去は設定しだい
         state.chain.push_back({ChainStage::Kind::Eq, "eq"});
         if (state.echo) {
@@ -923,9 +952,13 @@ MicState fakeState(const Options& options) {
             const bool own = !state.gain && !options.fakeDenoiseStopped;
             state.chain.push_back({ChainStage::Kind::EchoCancel, own ? kOwnEchoStagePrefix : "echo_cancel"});
         }
-        if (state.ns) state.chain.push_back({ChainStage::Kind::NoiseSuppression, "ns"});
-        if (state.steady && !options.fakeDenoiseStopped) {
-            state.chain.push_back({ChainStage::Kind::SteadyNoise, kSteadyStagePrefix});
+        if (mode == NoiseMode::Valve) {
+            state.chain.push_back({ChainStage::Kind::NoiseSuppression, "ns"});
+        } else if (mode != NoiseMode::Off && !options.fakeDenoiseStopped) {
+            constexpr std::string_view captureSuffix = "_capture";
+            const std::string capture = noisePluginNode(mode);
+            state.chain.push_back({ChainStage::Kind::SteadyNoise,
+                                   capture.substr(0, capture.size() - captureSuffix.size())});
         }
     }
     state.autostart = options.fakeAutostart;
@@ -936,7 +969,7 @@ MicState fakeState(const Options& options) {
     state.nsParams.graceKnown = true;
     state.nsParams.grace = options.fakeNsGrace;
     // 別プロセスは、この版の tracker が動いてから（Frame を再起動してから）動く（install.sh）
-    if (state.steadyKnown && state.gainKnown && !options.fakeDenoiseStopped) {
+    if (state.steadyKnown && state.gainKnown && mode != NoiseMode::XiphRnn && !options.fakeDenoiseStopped) {
         state.steadyParams.nodeKnown = true;
         state.steadyParams.nodeId = 88;
         state.steadyParams.dbKnown = true;
@@ -1127,10 +1160,22 @@ int runDumpPng(const Options& options) {
             panel.setListScrollForPreview(options.previewScroll == "end" ? 1e9 : std::atof(options.previewScroll.c_str()));
         }
         if (options.previewQuit) panel.armQuitForPreview();
-        if (options.previewLanguageMenu) panel.openLanguageMenuForPreview();
+        if (options.previewLanguageMenu && !options.previewNoiseMenu) panel.openLanguageMenuForPreview();
         if (options.previewDrag != PanelAction::None) panel.setDragForPreview(options.previewDrag, options.previewDragValue);
         if (options.previewUpdateConfirm) panel.armUpdateForPreview();
         panel.render(config, model);
+        if (options.previewNoiseMenu) {
+            double x = 0.0;
+            double y = 0.0;
+            if (!panel.buttonCenter(PanelAction::NoiseModeMenu, x, y)) {
+                std::fprintf(stderr, "--preview-noise-menu requires Advanced Mode with the built-in microphone\n");
+                return 2;
+            }
+            panel.pointerDown(x, y, 0.0);
+            panel.pointerUp();
+            panel.pointerLeave();
+            panel.render(config, model);
+        }
         if (!options.previewPressed.empty()) {
             // 押している見た目: 1 回描いてボタンの位置を知り、そこにポインターを置いて描き直す
             const std::string& p = options.previewPressed;
@@ -2111,6 +2156,7 @@ int runSelfTest() {
             bottom = row.bottom();
         }
         expect("Noise selector lists six modes in separate rows above the footer", allModesShown);
+        expect("Open noise selector hides the sliders beneath its menu", !panel.trackCenter(PanelAction::NsVadSlider, x, y));
         panel.buttonCenter(PanelAction::NoiseModePick, x, y, noiseModeName(NoiseMode::FftV3));
         const PanelHit picked = panel.pointerDown(x, y, 0.0);
         panel.pointerUp();

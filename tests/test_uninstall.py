@@ -831,11 +831,13 @@ with open(sys.argv[1], "r+b") as source:
             with self.subTest(helper=helper):
                 release = self.home / helper
                 owned = ["install.sh", helper, "uninstall.py", shared.SHARED_MODULE, shared.APP,
-                         "contrib/icons/frame-mic-tuner-48.png", *shared.DENOISE_PLUGINS, "third_party/rnnoise/COPYING"]
+                         "contrib/icons/frame-mic-tuner-48.png", *shared.DENOISE_PLUGINS, *shared.PANEL_PREVIEW_FILES,
+                         "third_party/rnnoise/COPYING"]
                 for name in owned:
                     self.write(release / name, "owned\n")
                 self.write(release / shared.RELEASE_MANIFEST, "\n".join(owned) + "\n")
                 extra = self.write(release / "contrib/icons/personal.txt", "keep me\n")
+                notes = self.write(release / "docs/notes.txt", "keep me\n")
                 helpers = removal.remove_release(release)
                 self.assertEqual(helpers, {release / "uninstall.py", release / shared.SHARED_MODULE})
                 self.assertTrue(extra.is_file())
@@ -843,10 +845,11 @@ with open(sys.argv[1], "r+b") as source:
                 self.assertTrue((release / shared.SHARED_MODULE).is_file())
                 self.assertFalse((release / "install.sh").exists())
                 self.assertFalse((release / helper).exists())
-                for plugin in shared.DENOISE_PLUGINS:
-                    self.assertFalse((release / plugin).exists())
+                for name in (*shared.DENOISE_PLUGINS, *shared.PANEL_PREVIEW_FILES):
+                    self.assertFalse((release / name).exists())
                 removal.finish_uninstall(release / "uninstall.py", self.installed, self.state_path, helpers)
                 self.assertTrue(extra.is_file())
+                self.assertTrue(notes.is_file())
                 self.assertFalse((release / shared.SHARED_MODULE).exists())
 
     def test_mute_record_identifies_route_before_mutation(self):

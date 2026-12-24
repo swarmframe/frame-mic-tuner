@@ -1807,6 +1807,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     }
     drawSelect(ui, kNoiseSelect, known ? noiseModeLabel(mode, t) : t.loading, look(kNoiseSelect), noiseMenuOpen_);
     addButton({PanelAction::NoiseModeMenu}, kNoiseSelect);
+    if (noiseMenuOpen_) return;
 
     if (mode == NoiseMode::XiphRnn) {
         ui.text(kInnerX, 445, t.xiphExperimental, 16, rgb(kTextSoft));

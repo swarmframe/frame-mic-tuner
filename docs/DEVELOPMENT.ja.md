@@ -366,6 +366,8 @@ ctest --test-dir build --output-on-failure       # --self-test と rgba-test（�
 - パネルのプレビューは `--view settings|updates`、出力とマイクの一覧は `--overlay output|mic` で切り替える。
 - 音の出口のダミー（`--fake` のとき。つながっている出口は Frame のスピーカー・AB13X USB Audio・WH-1000XM4、マイクは内蔵・AB13X）: `--fake-output speaker|earphones`（今の出口。earphones = AB13X。`--fake-echo` を付けなければ、その出口のプリセットに合わせる）・`--fake-past-outputs N`（前に使った出口の数。既定 3 で、一覧がスクロールする）・`--fake-switched`（自動で切り替えた知らせ）・`--fake-external-mic`（外付けのマイクを使っている）・`--fake-viewing ab13x|past`（今の出口でない出口の設定を表示）
 - 声のチェックの見た目: `--fake-recording`（録音中）・`--fake-history N`（ダミーの履歴 N 件）・`--fake-playing I`（I 件目を再生中）・`--fake-voice-error record|play`・`--preview-pressed earphone|speaker|record|mute|updates`（押している間。1 回描いてボタンの位置を知り、そこにポインターを置いて描き直す）
+- ノイズ除去モードのプレビューは `--fake-noise-mode off|steamos-rnn|fft-legacy|fft-v2|fft-v3|xiphrnn` で指定できる。`--tab fine --preview-noise-menu` で選択メニューを開く
+- README のパネル画像は `--language en|sc --tab quick|fine --fake-history 3` で再生成する。Simple Mode は `--fake`、Advanced Mode は `--fake-noise-mode fft-v3` を付け、対応する `docs/panel-<language>-<tab>.png` を `--dump-png` に渡す
 - ノイズ除去の強さの見た目: `--fake-ns-vad N`・`--fake-ns-grace N`（ダミーの値）・`--preview-drag-vad N`・`--preview-drag-grace N`（そのバーを N までドラッグしている）
 - 一定の雑音を消すの見た目: `--fake-steady on|off`（on なら `--fake-ns` より優先）・`--fake-steady-db N`・`--preview-drag-steady N`・`--fake-steady-missing`（設定がまだ無い = 再起動前。灰色と「Frame を再起動すると使えます」）・`--fake-denoise-stopped`（ノードが無い = サービスが止まっている）
 - ミュートの見た目: `--fake-muted`（見出しが赤い「ミュート中」とミュートを解除）・`--fake-error write-mute`（解除に失敗した）・`--fake-error write-mute-on`（ミュートに失敗した）
