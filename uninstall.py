@@ -226,25 +226,31 @@ def check_native_recovery():
     shared.log("frame-mic-diag level=notice event=tracker.native_recovery_unverified")
 
 
-def tracker_load_failed(feature, pid, invocation):
-    if not (pid and pid.isdecimal() and re.fullmatch(r"[0-9a-f]{32}", invocation)):
+def tracker_load_failed(feature, invocation, pid=None):
+    if not re.fullmatch(r"[0-9a-f]{32}", invocation) or (pid is not None and not re.fullmatch(r"[0-9]+", pid)):
         return False
+    # MAINPID is gone after a fatal startup. Use journal identity fields and the
+    # exact per-release component name to attribute the error to this invocation.
+    process = f"_PID={pid}" if pid is not None else "_COMM=wireplumber"
     journal = shared.run("journalctl", "--user", "--boot", "--no-pager", "--output=cat",
                          f"_SYSTEMD_USER_UNIT={shared.WIREPLUMBER}", f"_SYSTEMD_INVOCATION_ID={invocation}",
-                         f"_PID={pid}", timeout=2)
-    component = re.escape(f"'{feature} [script/lua: ")
+                         process, timeout=2)
+    component = rf"'{re.escape(feature)} \[script/lua: [^\n]+?\]'"
     return re.search(
-        rf"(?:optional component {component}[^\n]+\]' failed to load:|"
-        rf"skipping component {component}[^\n]+\]' because some of its dependencies were not loaded)",
+        rf"(?:optional component {component} failed to load:|"
+        rf"skipping component {component} because some of its dependencies were not loaded|"
+        rf"failed to load (?:required )?component {component}(?::| \(required by )|"
+        rf"(?:no component provides '[^'\n]+'|component '[^'\n]+' is disabled), required by {component})",
         journal.stdout,
     ) is not None
 
 
-def guard_tracker(home, fragment, runtime):
+def guard_tracker(home, fragment, runtime, *, after_failure=False):
     pending = runtime / "native-pending"
     if pending.exists():
-        pending.unlink(missing_ok=True)
-        check_native_recovery()
+        if not after_failure:
+            pending.unlink(missing_ok=True)
+            check_native_recovery()
         return False
     if (runtime / "native.env").exists() or not fragment.is_file():
         return False
@@ -252,15 +258,17 @@ def guard_tracker(home, fragment, runtime):
     marker = re.search(r'^\s*provides = "(custom\.frame-mic-tracker\.[0-9a-f]{32})",?\s*$', policy, re.M)
     if not marker:
         return False
-    try:
-        check_tracker_start(fragment)
-        return False
-    except (shared.OperationError, ValueError) as error:
-        shared.log(f"frame-mic-diag level=warning event=tracker.start_unverified detail={error}")
-    if not tracker_load_failed(marker[1], os.environ.get("MAINPID"), os.environ.get("INVOCATION_ID", "")):
+    if not after_failure:
+        try:
+            check_tracker_start(fragment)
+            return False
+        except (shared.OperationError, ValueError) as error:
+            shared.log(f"frame-mic-diag level=warning event=tracker.start_unverified detail={error}")
+    pid = None if after_failure else os.environ.get("MAINPID", "")
+    if not tracker_load_failed(marker[1], os.environ.get("INVOCATION_ID", ""), pid):
         return False
     with shared.operation_lock(home):
-        if not fragment.is_file() or fragment.read_text(encoding="utf-8") != policy:
+        if pending.exists() or not fragment.is_file() or fragment.read_text(encoding="utf-8") != policy:
             return False
         pending.touch()
         try:
@@ -1115,15 +1123,18 @@ def main():
     modes.add_argument("--tracker-started", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-native", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--guard-tracker", nargs=2, type=Path, help=argparse.SUPPRESS)
+    modes.add_argument("--guard-tracker-after-failure", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--stage-native-config", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-active", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--run-filters", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     home, current, state_path = shared.user_paths()
 
-    if args.guard_tracker:
+    if guard_paths := args.guard_tracker or args.guard_tracker_after_failure:
         try:
-            return 42 if guard_tracker(home, *args.guard_tracker) else 0
+            after_failure = args.guard_tracker_after_failure is not None
+            staged = guard_tracker(home, *guard_paths, after_failure=after_failure)
+            return 42 if staged and not after_failure else 0
         except (shared.OperationError, OSError, ValueError) as error:
             shared.log(f"frame-mic-diag level=warning event=tracker.guard_unverified detail={error}")
             return 0

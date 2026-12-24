@@ -1533,6 +1533,16 @@ int runSelfTest() {
         expect("FFT-v2: idle and paused recorders do not invalidate another app's filtered recording",
                parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + idleTargeted + pausedRecorder +
                    link(1, 11) + link(12, 2) + link(3, 4) + link(3, 16, "paused") + "]") == NoiseRoute::Active);
+        const std::string secondRecorder = R"json(,{"id":40,"type":"PipeWire:Interface:Node","info":{"state":"running",
+            "props":{"node.name":"second-recorder","media.class":"Stream/Input/Audio"}}})json";
+        const std::string filteredFrame = graph + fftFilter + otherSources + link(1, 11) + link(12, 2) + link(3, 4);
+        expect("FFT-v2: one complete recording confirms the shared filter while other apps reconnect",
+               parseNoiseRoute(NoiseMode::FftV2, filteredFrame + runningRecorder + secondRecorder + link(8, 40) + "]") ==
+                   NoiseRoute::Active);
+        expect("FFT-v2: only a complete recording path can confirm the filter",
+               parseNoiseRoute(NoiseMode::FftV2, filteredFrame + link(8, 4) + "]") == NoiseRoute::Unfiltered);
+        expect("FFT-v2: a recorder directly using the raw mic leaves the shared filter idle",
+               parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + link(1, 4) + "]") == NoiseRoute::Idle);
         const std::string builtinRnn = R"json(,
             {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_capture"}}},
             {"id":14,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_source"}}})json";

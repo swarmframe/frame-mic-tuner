@@ -374,18 +374,17 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
 
     std::set<std::string_view> frameSourceIdentities;
     for (const auto& [id, node] : nodes) {
-        if (frameRouteSource(node.name)) frameSourceIdentities.insert(node.identity);
+        if (!captureForSource(node.name).empty()) frameSourceIdentities.insert(node.identity);
     }
-    graph.route = NoiseRoute::Idle;
+    bool verified = false;
     for (const auto& [id, recorder] : nodes) {
         if (!recorder.recorder) continue;
         const auto found = inputs.find(id);
         if (found == inputs.end()) {
             // A running stream can briefly have no links while WirePlumber reconnects it.
-            if (recorder.running && (recorder.target.empty() || frameRouteSource(recorder.target) ||
+            if (recorder.running && (recorder.target.empty() || !captureForSource(recorder.target).empty() ||
                                      frameSourceIdentities.count(kSerialIdentityPrefix + recorder.target))) {
                 graph.frameRecorders.insert(recorder.identity);
-                graph.route = NoiseRoute::Unfiltered;
             }
             continue;
         }
@@ -399,14 +398,17 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             continue;
         }
         const bool recordsFrame = std::any_of(links.begin(), links.end(), [](const Link& link) {
-            return link.source && frameRouteSource(link.source->name);
+            return link.source && !captureForSource(link.source->name).empty();
         });
         if (!recordsFrame) continue;
         graph.frameRecorders.insert(recorder.identity);
         const auto path = traceInputs(traceInputs, links, {}, kMaxStages);
-        if (!path || path->noise != mode) graph.route = NoiseRoute::Unfiltered;
-        else if (graph.route == NoiseRoute::Idle) graph.route = NoiseRoute::Active;
+        verified |= path && path->noise == mode;
     }
+    // One complete Frame recording path confirms the shared filter. A second
+    // recorder may still be reconnecting or using a different path.
+    graph.route = verified ? NoiseRoute::Active :
+                  graph.frameRecorders.empty() ? NoiseRoute::Idle : NoiseRoute::Unfiltered;
     return graph;
 }
 
@@ -1023,12 +1025,12 @@ NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before) {
     do {
         const NoiseGraph now = readNoiseGraph(mode);
         route = now.route;
-        if (route == NoiseRoute::Unavailable) break;
-        if (route == NoiseRoute::Active || route == NoiseRoute::Idle) {
-            // Recorders can close or pause during the switch. A continuing
-            // recorder must regain its mic link before we report success.
-            if (std::all_of(before.frameRecorders.begin(), before.frameRecorders.end(), [&](const std::string& id) {
-                    return now.frameRecorders.count(id) || !now.recorders.count(id);
+        if (route == NoiseRoute::Active || route == NoiseRoute::Unavailable) return route;
+        if (route == NoiseRoute::Idle) {
+            // A route can look idle while the previous Frame recorders are
+            // still alive and waiting for their links to return.
+            if (std::none_of(before.frameRecorders.begin(), before.frameRecorders.end(), [&](const std::string& id) {
+                    return now.recorders.count(id);
                 })) return route;
         }
         std::this_thread::sleep_for(milliseconds(40));
