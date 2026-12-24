@@ -110,8 +110,7 @@ SimpleEventHook {
         return
       end
     end
-    local public_target = compat_stage and (not compat_stage.committed and compat_stage.previous_source or
-        compat_stage.live_pair and compat_stage.source) or
+    local public_target = compat_stage and (compat_stage.committed and compat_stage.source or compat_stage.previous_source) or
         compat_route and compat_route.source
     local probe_target = name == COMPAT_PROBE and compat_stage and compat_stage.source
     if probe_target or (name == BUILTIN_CAPTURE_LOOPBACK and public_target and
@@ -403,12 +402,18 @@ local function restore_compat_filter (route)
   end
 end
 
-local function restore_compat_target (route)
-  restore_compat_filter (route)
+local function restore_target (route)
   if route and route.defaults and has_features (route.defaults, Feature.Proxy.BOUND | Feature.Metadata.DATA) and
       route.defaults:find (route.id, "target.object") == route.target then
     route.defaults:set (route.id, "target.object", route.old_type or "Spa:String", route.old_target)
   end
+end
+
+local function restore_compat_target (route)
+  if not route then return end
+  restore_compat_filter (route)
+  restore_target (route.public_target)
+  restore_target (route)
 end
 
 local function pin_target (route, defaults, id, target)
@@ -765,14 +770,25 @@ local function watch_recording_route ()
       return true
     end
   elseif compat_stage then
-    if compat_stage.committed and (on_public or route_tick >= compat_stage.deadline) then
+    local handed_off = on_public and prepared
+    if compat_stage.committed and (handed_off or route_tick >= compat_stage.deadline) then
       local metadata = find_metadata ("filters")
       if metadata then metadata:set (0, COMPAT_REQUEST, "Spa:String", "") end
       local completed = compat_stage
       compat_stage = nil
       local previous_route = completed.previous_route
       completed.previous_route = nil
-      if not on_public then
+      if handed_off then
+        -- Carry the original target through consecutive switches, so releasing
+        -- this pin cannot restore a retired filter from the preceding switch.
+        local public, previous_public = completed.public_target, previous_route and previous_route.public_target
+        if previous_public and public.defaults == previous_public.defaults and public.id == previous_public.id and
+            public.old_target == previous_public.target then
+          public.old_target, public.old_type = previous_public.old_target, previous_public.old_type
+        end
+        restore_compat_filter (completed)
+        restore_compat_target (previous_route)
+      else
         compat_route, requested_noise = previous_route, completed.previous_mode
         compat_retry_at = route_tick + ROUTE_CONFIRM_CHECKS
         if completed.recovery then
@@ -781,10 +797,6 @@ local function watch_recording_route ()
         restore_compat_target (completed)
       end
       apply_all (recording)
-      if on_public then
-        restore_compat_filter (completed)
-        restore_compat_target (previous_route)
-      end
       return true
     elseif not compat_stage.committed and (prepared or route_tick >= compat_stage.deadline) then
       apply_all (recording)
@@ -890,7 +902,8 @@ local function watch_recording_route ()
   local metadata = find_metadata ("filters")
   local can_probe_live = live_pair and metadata and metadata:find (0, LIVE_PREPARE_SUPPORT) == "1"
   local can_probe_compat = metadata and metadata:find (0, COMPAT_SUPPORT) == "1"
-  local retry_capture = route_ready and bypass_filters and can_probe_live and flow == "flowing"
+  local public_flow = warm_input and probe.status == "flowing"
+  local retry_capture = route_ready and bypass_filters and can_probe_live and (public_flow or flow == "flowing")
   local retry_noise = not live_pair and not bypass_filters and requested_noise > 1 and preferred_noise_available and
       (noise_fallback or stock_noise_failed) and (not state.keep_warm or
           (route_ready and flow == "flowing" and (can_probe_compat or (not recording and not pending))))
@@ -1093,7 +1106,7 @@ apply_all = function (recording, recovery)
     compat_stage = nil
   end
   if (live_pair and not (compat_stage and compat_stage.live_pair)) or
-      (compat_stage and not compat_stage.live_pair and compat_stage.mode ~= mode) then
+      (compat_stage and not compat_stage.live_pair and not compat_stage.committed and compat_stage.mode ~= mode) then
     if compat_stage then
       metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
       restore_compat_target (compat_stage.previous_route)
@@ -1121,6 +1134,9 @@ apply_all = function (recording, recovery)
     compat_route = nil
   end
   local deferred = 0
+  if compat_stage and not compat_stage.live_pair and compat_stage.committed and mode ~= compat_stage.mode then
+    deferred, mode = mode, compat_stage.mode
+  end
   local candidate = not live_pair and (NS_FILTERS[mode] or mode == 2 and COMPAT_VALVE)
   local can_stage = compat_upstream and compat_upstream ~= SILENCE_SOURCE and
       (policy_noise == 1 or selected_ns or policy_noise == 2)
@@ -1132,6 +1148,8 @@ apply_all = function (recording, recovery)
       compat_stage.previous_route = compat_route
       compat_route = compat_stage
       compat_stage.committed, compat_stage.deadline = true, route_tick + ROUTE_CONFIRM_CHECKS
+      compat_stage.public_target = {}
+      pin_target (compat_stage.public_target, defaults, loopback and loopback.id, compat_stage.source)
       if recover_compat then reset_noise_fallbacks () end
     else
       if compat_stage and route_tick >= compat_stage.deadline then

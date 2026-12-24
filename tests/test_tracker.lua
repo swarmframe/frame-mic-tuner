@@ -850,10 +850,16 @@ advance (5500)
 assert (not enabled (live_source) and protected_target (capture, bare) == bare,
     "a failed live link must restore capture even while the game stays open")
 link (raw, loopback)
+local direct_recorder = "direct-filter-recorder"
+add_node (direct_recorder, "Stream/Input/Audio", nil, false, "frame_mic_fft_v3_source")
+link ("frame_mic_fft_v3_source", direct_recorder)
 advance (2500)
 assert (enabled (live_source) and stores.filters[0][prepare_key]:match ("^L/") and
     protected_target (capture, live) == bare and stores.filters[0][live_in_path] == "false",
-    "the probe may start the DSP while the game stays on emergency capture")
+    "the public probe can recover the DSP even when another recorder uses a different capture path")
+links:remove (direct_recorder)
+streams:remove (ids[direct_recorder])
+audio:remove (ids[direct_recorder])
 advance (3000)
 assert (not enabled (live_source) and stores.filters[0][prepare_key] == "" and protected_target (capture, bare) == bare,
     "an unsuccessful probe must leave the working public input in place")
@@ -943,7 +949,32 @@ link ("frame_mic_fft_v3_source", compat_probe)
 advance (250)
 assert (enabled ("frame_mic_fft_v2_source") and enabled ("frame_mic_fft_v3_source"),
     "retain the previous compatibility filter until the public source reaches the prepared candidate")
+assert (stores.default[ids[loopback]]["target.object"] == "frame_mic_fft_v3_source",
+    "request the public link change while both filters are available")
+set ("frame-mic.noise-mode", 2)
+assert (stores.filters[0][prepare_key] == compat_epoch and settings["frame-mic.noise-deferred"] == 2 and
+    enabled ("frame_mic_fft_v2_source") and enabled ("frame_mic_fft_v3_source"),
+    "a new request must preserve the filters involved in the current handoff")
+set ("frame-mic.noise-mode", 6)
+props["frame-mic.capture-health"] = "stalled"
 link ("frame_mic_fft_v3_source", loopback)
+advance (250)
+assert (enabled ("frame_mic_fft_v2_source") and stores.filters[0][prepare_key] == compat_epoch,
+    "a public link alone must not retire the old filter while the probe is stalled")
+props["frame-mic.capture-health"] = "flowing"
 advance (250)
 assert (not enabled ("frame_mic_fft_v2_source") and enabled ("frame_mic_fft_v3_source") and
     stores.filters[0]["frame-mic.compat-prepare"] == "", "retire the old filter and temporary probe after the handoff")
+
+set ("frame-mic.noise-mode", 4)
+props["frame-mic.capture-epoch"] = stores.filters[0][prepare_key]
+link ("frame_mic_fft_v2_source", compat_probe)
+advance (250)
+assert (stores.default[ids[loopback]]["target.object"] == "frame_mic_fft_v2_source",
+    "a second handoff can replace the first handoff's public target")
+props["frame-mic.capture-health"] = "stalled"
+link ("frame_mic_fft_v2_source", loopback)
+advance (1000)
+assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source") and
+    stores.default[ids[loopback]]["target.object"] == "frame_mic_fft_v3_source",
+    "restore the preceding public target when the new source stops delivering PCM during handoff")
