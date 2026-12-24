@@ -23,7 +23,6 @@
 #include <new>
 #include <optional>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 namespace {
@@ -692,7 +691,7 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
 
 bool VoiceCheck::captureReady(const MicState& settings, double now) {
     auto* stream = captureStream_.load(std::memory_order_relaxed);
-    if (!stream) return false;
+    if (!stream || recordWriterActive_.load()) return false;
     const auto state = pw_stream_get_state(stream, nullptr);
     const unsigned buffers = captureBuffers_.load(std::memory_order_relaxed);
     if (buffers != lastCaptureBuffers_) {
@@ -762,14 +761,15 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     recordDeadline_ = recordProgressAt_ + kVoiceMaxSec + kNoProgressSec;
     levelPeak_ = 0;
 
-    // For the warmed mic, the running stream switches from discarding samples
-    // to keeping them. Retain its writable buffer until the callback has stopped.
+    // The running stream starts keeping samples at the next callback. Only
+    // reuse the write position after any callback for the previous clip exits.
     pw_thread_loop_lock(loop_);
     const bool cancelled = hidden();
     int activationResult = 0;
     auto* stream = captureStream_.load(std::memory_order_relaxed);
     if (!cancelled && captureOnDemand_) stream = connectRecording(false);
-    const bool ready = captureOnDemand_ ? stream != nullptr : captureReady(settings, recordProgressAt_);
+    const bool ready = captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load()
+                                       : captureReady(settings, recordProgressAt_);
     if (!cancelled && ready && !captureOnDemand_) {
         const spa_dict_item props[] = {{"frame-mic.voice-standby", "false"}};
         const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
@@ -815,9 +815,8 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     pw_thread_loop_lock(loop_);
     auto* stream = captureStream_.load(std::memory_order_relaxed);
     recordingId_.store(0);
-    // Wait on the control thread only for a copy already in progress. A
-    // callback that hasn't started copying checks its recording ID again.
-    while (recordWriterActive_.load()) std::this_thread::yield();
+    // Copy only the published prefix. A concurrent callback can still append
+    // beyond that prefix, and its write position is kept until the next clip.
     const size_t count = recordFrames_.load(std::memory_order_acquire);
     const uint32_t nodeId = pw_stream_get_node_id(stream);
     const StreamFailure failure = recordFailure_;
@@ -829,7 +828,6 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
         startMode = recordRoute_->firstRouteLabel();
         verifiedRoute = recordRoute_->takeVerifiedRoute();
     }
-    recordFrames_.store(0, std::memory_order_relaxed);
     const spa_dict_item props[] = {{"frame-mic.voice-standby", "true"}};
     const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
     if (captureOnDemand_ || failed || failure.reason || pw_stream_update_properties(stream, &dict) < 0) {

@@ -1,8 +1,12 @@
 #include "../src/denoise/ladspa.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace {
+
+unsigned instances = 0;
+unsigned peak = 0;
 
 struct Filter {
     float* input;
@@ -17,7 +21,9 @@ constexpr LADSPA_PortRangeHint hints[] = {{}, {}};
 LADSPA_Descriptor descriptor(unsigned long id, const char* label) {
     return {id, label, 0, "Live noise test filter", "Swarmframe", "MIT", 2, ports, names, hints, nullptr,
         [](const LADSPA_Descriptor* descriptor, unsigned long) -> LADSPA_Handle {
-            return new Filter{nullptr, nullptr, descriptor->UniqueID == 1 ? 0.0f : -0.5f};
+            auto* filter = new Filter{nullptr, nullptr, descriptor->UniqueID == 1 ? 0.0f : -0.5f};
+            peak = std::max(peak, ++instances);
+            return filter;
         },
         [](LADSPA_Handle handle, unsigned long port, float* data) {
             auto& filter = *static_cast<Filter*>(handle);
@@ -32,10 +38,18 @@ LADSPA_Descriptor descriptor(unsigned long id, const char* label) {
             }
         },
         nullptr, nullptr, nullptr,
-        [](LADSPA_Handle handle) { delete static_cast<Filter*>(handle); }};
+        [](LADSPA_Handle handle) {
+            delete static_cast<Filter*>(handle);
+            --instances;
+        }};
 }
 
 }  // namespace
+
+extern "C" unsigned frame_mic_test_instances(unsigned* maximum) {
+    *maximum = peak;
+    return instances;
+}
 
 extern "C" const LADSPA_Descriptor* ladspa_descriptor(unsigned long index) {
     static const auto fftV2 = descriptor(1, "frame_mic_fft_v2");

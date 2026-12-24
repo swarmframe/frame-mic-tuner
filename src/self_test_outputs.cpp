@@ -427,6 +427,18 @@ void outputSelfTests(const Expect& expect) {
     }
     {
         MicWorker worker;
+        auto selection = MicCommand::noiseMode(NoiseMode::XiphRnn, kSteadyDbDefault);
+        selection.outputKey = kBuiltinSpeakerKey;
+        const auto first = worker.request(selection);
+        selection.mode = NoiseMode::FftV2;
+        const auto latest = worker.request(selection);
+        selection.outputKey = kAb13xKey;
+        const auto otherOutput = worker.request(selection);
+        expect("Rapid denoiser selections coalesce for the same output",
+               first != 0 && latest == first && otherOutput > latest && worker.completed() == 0);
+    }
+    {
+        MicWorker worker;
         unsigned accepted = 0;
         for (unsigned i = 0; i < 100; ++i) {
             accepted += worker.request({MicCommand::Kind::SetMute, i % 2 != 0}) != 0;

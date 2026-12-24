@@ -3,6 +3,7 @@
 #include "../live_noise.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -36,16 +38,32 @@ enum Port : unsigned long {
     Input, Output, Vad, Grace, LegacyStrength, V2Strength, V3Strength, Latency, PortCount
 };
 
+struct FilterLibrary { const char* name; const char* label; };
+constexpr FilterLibrary filters[] = {
+    {"/usr/lib/ladspa/audiofilter.so", "noise_suppressor_mono"},
+    {"frame-mic-denoise.so", "frame_mic_denoise"},
+    {"frame-mic-fft-v2.so", "frame_mic_fft_v2"},
+    {"frame-mic-xiphrnn.so", "frame_mic_xiphrnn"},
+    {"frame-mic-fft-v3.so", "frame_mic_fft_v3"},
+};
+
+std::string libraryPath(const char* name) {
+    const char* directory = std::getenv("LADSPA_PATH");
+    return name[0] == '/' || !directory || !*directory ? name : std::string(directory) + "/" + name;
+}
+
 struct Algorithm {
     void* library = nullptr;
     const LADSPA_Descriptor* descriptor = nullptr;
     LADSPA_Handle instance = nullptr;
     std::vector<float> controls;
     std::array<float, kBlock> input {}, output {};
-    std::vector<float> delay;
-    size_t cursor = 0;
+    std::vector<float> history;
+    size_t cursor = 0, historyFrames = 0;
     unsigned long strength = kNoPort, vad = kNoPort, grace = kNoPort, latency = kNoPort;
     float actualLatency = 0;
+
+    explicit Algorithm(unsigned rate) : history(rate / 4 + 2) {}
 
     ~Algorithm() {
         if (instance) {
@@ -55,17 +73,15 @@ struct Algorithm {
         if (library) dlclose(library);
     }
 
-    bool load(const char* name, const char* label, unsigned long rate) {
-        const char* directory = std::getenv("LADSPA_PATH");
-        const std::string path = name[0] == '/' || !directory || !*directory
-            ? name : std::string(directory) + "/" + name;
+    bool load(const FilterLibrary& filter, unsigned long rate) {
+        const std::string path = libraryPath(filter.name);
         library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!library) return false;
         using Descriptor = const LADSPA_Descriptor* (*)(unsigned long);
         const auto describe = reinterpret_cast<Descriptor>(dlsym(library, "ladspa_descriptor"));
         if (!describe) return false;
         for (unsigned long index = 0; (descriptor = describe(index)); ++index) {
-            if (std::string_view(descriptor->Label) == label) break;
+            if (std::string_view(descriptor->Label) == filter.label) break;
         }
         if (!descriptor || !descriptor->instantiate || !descriptor->connect_port ||
             !descriptor->run || !descriptor->cleanup) return false;
@@ -108,15 +124,6 @@ struct Algorithm {
         return true;
     }
 
-    void align(float latencyFrames) {
-        delay.resize(static_cast<size_t>(std::lround(latencyFrames - actualLatency)));
-    }
-
-    void resetDelay() {
-        std::fill(delay.begin(), delay.end(), 0.0f);
-        cursor = 0;
-    }
-
     bool process(const float* samples, unsigned count, bool passthrough) {
         if (instance) {
             std::transform(samples, samples + count, input.begin(), [](float sample) {
@@ -128,54 +135,59 @@ struct Algorithm {
         } else {
             return false;
         }
-        if (!std::all_of(output.begin(), output.begin() + count, [](float sample) { return std::isfinite(sample); })) {
-            resetDelay();
-            return false;
-        }
-        if (delay.empty()) return true;
-        for (unsigned index = 0; index < count; ++index) {
-            std::swap(output[index], delay[cursor]);
-            if (++cursor == delay.size()) cursor = 0;
-        }
-        return true;
+        return std::all_of(output.begin(), output.begin() + count, [](float sample) { return std::isfinite(sample); });
+    }
+
+    void remember(float sample) {
+        history[cursor] = sample;
+        if (++cursor == history.size()) cursor = 0;
+        historyFrames = std::min(historyFrames + 1, history.size());
+    }
+
+    float delayed(float padding) const {
+        const auto offset = static_cast<size_t>(padding);
+        if (offset >= historyFrames) return 0.0f;
+        const size_t index = cursor > offset ? cursor - offset - 1 : cursor + history.size() - offset - 1;
+        const float fraction = padding - static_cast<float>(offset);
+        const float previous = offset + 1 < historyFrames ? history[index ? index - 1 : history.size() - 1] : 0.0f;
+        return history[index] + fraction * (previous - history[index]);
     }
 };
 
+enum class SlotState { Free, Ready, InUse };
+static_assert(std::atomic<SlotState>::is_always_lock_free);
+
+struct PluginSlot {
+    std::atomic<SlotState> state {SlotState::Free};
+    int mode = 0;
+    std::unique_ptr<Algorithm> algorithm;
+};
+
 struct Switcher {
-    std::array<Algorithm, kExperimental + 1> algorithms;
+    Algorithm off;
+    std::array<PluginSlot, 2> slots;
+    std::array<PluginSlot*, kExperimental + 1> inUse {};
     std::array<float*, PortCount> ports {};
     std::atomic<uint64_t> status {0};
     std::atomic<uint64_t> processedFrames {0};
+    std::atomic<uint64_t> prepareRequest {0};
+    std::atomic<uint64_t> prepareFailure {0};
     unsigned available = 1U << kOff;
     int current = 0, candidate = 0, failed = 0;
     int standby = 0;
     LiveNoiseRequest selection;
-    unsigned rate, fadeLength, fadePosition = 0, remaining = 0;
-    unsigned standbyFrames = 0;
+    unsigned rate, fadeLength, fadePosition = 0, candidateFrames = 0, standbyFrames = 0;
     unsigned retryFrames = 0;
     unsigned failedBackups = 0;
     float latency = 0;
 
     explicit Switcher(unsigned long sampleRate)
-        : rate(static_cast<unsigned>(sampleRate)), fadeLength(std::max(1U, rate / 100)) {
-        struct Library { const char* name; const char* label; };
-        constexpr Library filters[] = {
-            {"/usr/lib/ladspa/audiofilter.so", "noise_suppressor_mono"},
-            {"frame-mic-denoise.so", "frame_mic_denoise"},
-            {"frame-mic-fft-v2.so", "frame_mic_fft_v2"},
-            {"frame-mic-xiphrnn.so", "frame_mic_xiphrnn"},
-            {"frame-mic-fft-v3.so", "frame_mic_fft_v3"},
-        };
+        : off(sampleRate), rate(static_cast<unsigned>(sampleRate)), fadeLength(std::max(1U, rate / 100)) {
         for (int mode = kValve; mode <= kExperimental; ++mode) {
-            const auto& filter = filters[mode - kValve];
-            auto& algorithm = algorithms[mode];
-            if (algorithm.load(filter.name, filter.label, rate)) {
-                available |= 1U << mode;
-                latency = std::max(latency, algorithm.actualLatency);
-            }
+            const auto path = libraryPath(filters[mode - kValve].name);
+            // When given a bare library name, let the loader resolve its own search path.
+            if (path.find('/') == std::string::npos || access(path.c_str(), R_OK) == 0) available |= 1U << mode;
         }
-        for (int mode = kOff; mode <= kExperimental; ++mode)
-            if (has(mode)) algorithms[mode].align(latency);
         publish();
         const std::lock_guard lock(instancesMutex);
         instances.push_back(this);
@@ -195,36 +207,111 @@ struct Switcher {
         return 0;
     }
 
+    // Only the filter host's control thread allocates, prefaults and destroys
+    // plugin instances. A slot is pinned from the audio thread's claim to release.
+    void prepare() {
+        const auto loading = prepareRequest.load(std::memory_order_acquire);
+        const int mode = loading & 7;
+        PluginSlot* spare = nullptr;
+        bool present = false;
+        for (auto& slot : slots) {
+            auto state = slot.state.load(std::memory_order_acquire);
+            if (state == SlotState::Ready && slot.mode != mode &&
+                slot.state.compare_exchange_strong(state, SlotState::Free, std::memory_order_acq_rel)) {
+                state = SlotState::Free;
+            }
+            if (state == SlotState::Free) {
+                slot.algorithm.reset();
+                spare = &slot;
+            } else if (slot.mode == mode) {
+                present = true;
+            }
+        }
+        if (mode <= kOff || present || !spare || prepareFailure.load(std::memory_order_relaxed) == loading) return;
+        try {
+            auto prepared = std::make_unique<Algorithm>(rate);
+            if (prepared->load(filters[mode - kValve], rate)) {
+                if (prepareRequest.load(std::memory_order_acquire) == loading) {
+                    spare->mode = mode;
+                    spare->algorithm = std::move(prepared);
+                    spare->state.store(SlotState::Ready, std::memory_order_release);
+                }
+                return;
+            }
+        } catch (const std::bad_alloc&) {}
+        prepareFailure.store(loading, std::memory_order_release);
+    }
+
+    Algorithm* algorithm(int mode) {
+        if (mode == kOff) return &off;
+        return inUse[mode] ? inUse[mode]->algorithm.get() : nullptr;
+    }
+
+    uint64_t requestPreparation(int mode) {
+        auto loading = prepareRequest.load(std::memory_order_relaxed);
+        if ((loading & 7) != static_cast<unsigned>(mode)) {
+            loading = ((loading >> 3) + 1) * 8 + static_cast<unsigned>(mode);
+            prepareRequest.store(loading, std::memory_order_release);
+        }
+        return loading;
+    }
+
+    bool claim(int mode) {
+        for (auto& slot : slots) {
+            auto expected = SlotState::Ready;
+            if (!slot.state.compare_exchange_strong(expected, SlotState::InUse, std::memory_order_acquire)) continue;
+            if (slot.mode == mode) {
+                inUse[mode] = &slot;
+                return true;
+            }
+            slot.state.store(SlotState::Ready, std::memory_order_release);
+        }
+        return false;
+    }
+
+    void releaseUnused() {
+        for (int mode = kValve; mode <= kExperimental; ++mode) {
+            if (!inUse[mode] || mode == current || mode == candidate || mode == standby) continue;
+            auto* slot = inUse[mode];
+            inUse[mode] = nullptr;
+            slot->state.store(SlotState::Free, std::memory_order_release);
+        }
+    }
+
     void publish() {
-        const uint64_t state = available | (current << 8) | (failed << 12) |
-            (static_cast<uint64_t>(selection.generation()) << 16);
+        const bool settling = current && current == selection.mode() && latency != algorithm(current)->actualLatency;
+        const uint64_t generation = settling ? 0 : selection.generation();
+        const uint64_t state = available | (current << 8) | (failed << 12) | (generation << 16);
         if (status.load(std::memory_order_relaxed) != state) status.store(state, std::memory_order_release);
     }
 
     void reset() {
         current = candidate = failed = standby = 0;
         selection = {};
-        remaining = fadePosition = retryFrames = standbyFrames = 0;
-        failedBackups = 0;
-        for (auto& algorithm : algorithms) {
-            if (algorithm.instance && algorithm.descriptor->activate) algorithm.descriptor->activate(algorithm.instance);
-            algorithm.resetDelay();
-        }
+        fadePosition = candidateFrames = standbyFrames = retryFrames = failedBackups = 0;
+        off.cursor = off.historyFrames = 0;
+        requestPreparation(0);
+        releaseUnused();
+        latency = 0.0f;
         if (ports[Latency]) *ports[Latency] = latency;
         publish();
     }
 
     unsigned warmupFrames(int mode) const {
-        const unsigned warmFrames = mode == kOff ? 0 : mode == kFftV2 ? rate * 65 / 100 :
+        return mode == kOff ? 0 : mode == kFftV2 ? rate * 65 / 100 :
             mode == kExperimental ? rate * 5 / 4 : rate / 4;
-        // The first frames out of the delay line still belong to the unready DSP.
-        return warmFrames + static_cast<unsigned>(std::lround(latency));
     }
 
     void startCandidate(int mode) {
         candidate = mode;
-        algorithms[mode].resetDelay();
-        remaining = warmupFrames(mode);
+        fadePosition = 0;
+        if (mode == standby) {
+            candidateFrames = standbyFrames;
+            standby = 0;
+        } else {
+            candidateFrames = 0;
+            if (auto* prepared = algorithm(mode)) prepared->historyFrames = 0;
+        }
     }
 
     void startFallback() {
@@ -233,7 +320,6 @@ struct Switcher {
         } else {
             if (current == kOff) current = 0;
             if (failedBackups) {
-                // Give transient failures time to clear before trying the list again.
                 failedBackups = 0;
                 retryFrames = rate * 2;
             }
@@ -243,59 +329,53 @@ struct Switcher {
     void retryAfterFailure(int mode, unsigned delay) {
         failed = selection.mode();
         failedBackups |= 1U << mode;
-        if (has(failed)) {
-            retryFrames = delay;
-        }
-        // Try another denoiser immediately if the failed one left no processed
-        // route. Retry the preferred mode once the backup is serving audio.
+        if (has(failed)) retryFrames = delay;
         if (failed != kOff && current <= kOff) startFallback();
     }
 
     void select(LiveNoiseRequest next) {
         if (next.value == selection.value) return;
         const int mode = next.mode();
-        // Finish an audible fade before starting another, unless it would keep
-        // sending unfiltered audio after the user enabled noise suppression.
         if (fadePosition && mode && current != kOff && candidate != kOff) return;
         selection = next;
-        candidate = failed = 0;
-        remaining = fadePosition = retryFrames = 0;
-        failedBackups = 0;
+        candidate = failed = fadePosition = retryFrames = failedBackups = 0;
         if (!mode) {
             current = standby = 0;
             return;
         }
-        if (mode == kOff) {
-            if (!current && !standby) {
-                standby = backupMode();
-                if (standby) {
-                    algorithms[standby].resetDelay();
-                    standbyFrames = warmupFrames(standby);
-                }
-            }
-        } else if (standby) {
-            // A ready standby can take over immediately. While it is cold,
-            // retain the outgoing Off route until the normal handoff.
-            if (standbyFrames == 0) {
-                current = standby;
-            } else if (mode == standby) {
-                candidate = mode;
-                remaining = standbyFrames;
-            }
-            standby = 0;
+        if (mode == kOff && !current && !standby) {
+            standby = backupMode();
+            standbyFrames = 0;
         }
         if (!has(mode)) {
             failed = mode;
-            // Persisted modes can outlive a library or a system update.
-            // Only a confirmed missing filter takes this cold-start path.
-            if (current <= kOff) startFallback();
-        } else if (mode != current && !candidate) {
+            if (current <= kOff) {
+                if (standby) startCandidate(standby);
+                else startFallback();
+            }
+        } else if (mode != current) {
             startCandidate(mode);
+        }
+        if (mode != kOff) standby = 0;
+    }
+
+    void claimPrepared() {
+        const int wanted = candidate > kOff && !algorithm(candidate) ? candidate :
+            standby && !algorithm(standby) ? standby : 0;
+        const auto loading = requestPreparation(wanted);
+        if (!wanted || claim(wanted) || prepareFailure.load(std::memory_order_acquire) != loading) return;
+        requestPreparation(0);
+        if (wanted == candidate) {
+            candidate = 0;
+            retryAfterFailure(wanted, rate * 2);
+        } else {
+            failedBackups |= 1U << wanted;
+            standby = backupMode();
+            standbyFrames = 0;
         }
     }
 
-    bool process(int mode, const float* input, unsigned count) {
-        auto& algo = algorithms[mode];
+    bool process(int mode, Algorithm& algo, const float* input, unsigned count) {
         const auto setControl = [&](unsigned long index, Port port, float maximum) {
             if (index != kNoPort && ports[port] && std::isfinite(*ports[port]))
                 algo.controls[index] = std::clamp(*ports[port], 0.0f, maximum);
@@ -322,62 +402,81 @@ struct Switcher {
                     else startFallback();
                 }
             }
-            auto* output = ports[Output] + offset;
+            releaseUnused();
+            claimPrepared();
             const auto* input = ports[Input] + offset;
-            if (standby) {
-                if (process(standby, input, count)) standbyFrames -= std::min(standbyFrames, count);
-                else standbyFrames = warmupFrames(standby);
-            }
-            const int previous = current;
-            const bool currentValid = current && process(current, input, count);
-            const bool candidateValid = candidate && process(candidate, input, count);
-            if (currentValid) {
-                std::copy_n(algorithms[current].output.data(), count, output);
-            } else {
-                if (previous) failedBackups |= 1U << previous;
-                current = 0;
-                std::fill_n(output, count, 0.0f);
-            }
-            if (candidate) {
-                if (candidateValid) {
-                    blend(output, count);
+            if (auto* warm = algorithm(standby)) {
+                if (process(standby, *warm, input, count)) {
+                    for (unsigned i = 0; i < count; ++i) warm->remember(warm->output[i]);
+                    standbyFrames = std::min(standbyFrames + count, warmupFrames(standby) + rate / 4);
                 } else {
-                    const int rejected = candidate;
-                    candidate = 0;
-                    fadePosition = 0;
-                    retryAfterFailure(rejected, rate * 2);
+                    standbyFrames = 0;
+                    warm->historyFrames = 0;
                 }
-            } else if (previous && !current) {
-                retryAfterFailure(previous, rate / 4);
             }
+
+            auto* outgoing = algorithm(current);
+            auto* incoming = algorithm(candidate);
+            if (outgoing && !process(current, *outgoing, input, count)) {
+                const int previous = current;
+                failedBackups |= 1U << previous;
+                current = 0;
+                outgoing = nullptr;
+                if (!candidate) retryAfterFailure(previous, rate / 4);
+            }
+            if (incoming && !process(candidate, *incoming, input, count)) {
+                const int rejected = candidate;
+                candidate = fadePosition = 0;
+                incoming = nullptr;
+                retryAfterFailure(rejected, rate * 2);
+            }
+            render(outgoing, incoming, ports[Output] + offset, count);
+            releaseUnused();
             publish();
             offset += count;
         }
+        if (ports[Latency]) *ports[Latency] = latency;
         processedFrames.fetch_add(frames, std::memory_order_relaxed);
     }
 
-    void blend(float* output, unsigned count) {
-        const auto& next = algorithms[candidate].output;
-        const auto warm = std::min(remaining, count);
-        remaining -= warm;
-        if (warm == count) return;
-        if (!current) fadePosition = fadeLength;
-        for (unsigned index = warm; index < count; ++index) {
-            if (fadePosition == fadeLength) {
-                output[index] = next[index];
-                continue;
-            }
-            const float mix = static_cast<float>(std::min(++fadePosition, fadeLength)) / fadeLength;
-            output[index] = (1.0f - mix) * output[index] + mix * next[index];
+    void render(Algorithm* outgoing, Algorithm* incoming, float* output, unsigned count) {
+        constexpr float slew = 1.0f / 32.0f;  // Transition at most one sample per 32 frames.
+        const float native = outgoing ? outgoing->actualLatency : 0.0f;
+        const float target = incoming ? std::max(native, incoming->actualLatency) : native;
+        if (!incoming && latency == native && outgoing) {
+            for (unsigned i = 0; i < count; ++i) outgoing->remember(outgoing->output[i]);
+            std::copy_n(outgoing->output.data(), count, output);
+            return;
         }
-        if (fadePosition >= fadeLength) {
+        const unsigned warmFrames = warmupFrames(candidate);
+        const auto readyAt = warmFrames + static_cast<unsigned>(std::ceil(target));
+        if (!outgoing) latency = target;
+        for (unsigned i = 0; i < count; ++i) {
+            // Align only during a handoff. Moving the read position gradually
+            // keeps the old stream continuous when the algorithms differ in latency.
+            latency += std::clamp(target - latency, -slew, slew);
+            if (outgoing) outgoing->remember(outgoing->output[i]);
+            output[i] = outgoing ? outgoing->delayed(latency - native) : 0.0f;
+            if (!incoming) continue;
+            incoming->remember(incoming->output[i]);
+            if (candidateFrames <= warmFrames + rate / 4) ++candidateFrames;
+            if (candidateFrames <= readyAt || latency != target) continue;
+            if (outgoing) {
+                const float amount = static_cast<float>(std::min(++fadePosition, fadeLength)) / fadeLength;
+                const float next = incoming->delayed(target - incoming->actualLatency);
+                output[i] += (next - output[i]) * amount;
+            } else {
+                output[i] = incoming->delayed(target - incoming->actualLatency);
+                fadePosition = fadeLength;
+            }
+        }
+        if (incoming && fadePosition >= fadeLength) {
             if (candidate == kOff && current > kOff) {
                 standby = current;
-                standbyFrames = 0;
+                standbyFrames = warmupFrames(standby) + rate / 4;
             }
             current = candidate;
-            candidate = 0;
-            fadePosition = 0;
+            candidate = fadePosition = 0;
             if (current == selection.mode()) {
                 failed = 0;
                 retryFrames = failedBackups = 0;
@@ -421,6 +520,7 @@ extern "C" __attribute__((visibility("default"))) uint64_t frame_mic_live_noise_
     // A graph replacement can briefly leave two instances alive. Only the
     // primary drives readback until it is destroyed. Audio callbacks use no lock.
     const std::lock_guard lock(instancesMutex);
+    for (auto* instance : instances) instance->prepare();
     if (frames) *frames = instances.empty() ? 0 : instances.front()->processedFrames.load(std::memory_order_relaxed);
     return instances.empty() ? 0 : instances.front()->status.load(std::memory_order_acquire);
 }

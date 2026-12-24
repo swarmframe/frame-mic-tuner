@@ -474,7 +474,7 @@ uint64_t MicWorker::request(MicCommand command) {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool slider = isSlider(command);
     const bool final = slider && command.finalParams;
-    if (slider && !queue_.empty()) {
+    if ((slider || command.kind == MicCommand::Kind::SetNoiseMode) && !queue_.empty()) {
         auto& pending = queue_.back();
         if (pending.command.kind == command.kind && pending.command.outputKey == command.outputKey &&
             (!pending.command.finalParams || final)) {
@@ -811,8 +811,20 @@ void MicWorker::run() {
             const SteadyHiddenWrite hiddenSteady = hiddenSteady_;
             lock.unlock();
             if (command.kind == MicCommand::Kind::SetNoiseMode) {
+                const auto cancelled = [&] {
+                    std::lock_guard<std::mutex> guard(mutex_);
+                    return stop_ || std::any_of(queue_.begin(), queue_.end(), [&](const QueuedCommand& queued) {
+                        return queued.command.kind == MicCommand::Kind::SetNoiseMode && queued.command.outputKey == command.outputKey;
+                    });
+                };
                 std::optional<NoiseMode> fallback;
-                const MicError error = writeNoiseMode(command.mode, before, false, command.steadyDb, &fallback);
+                const MicError error = writeNoiseMode(command.mode, before, false, command.steadyDb, &fallback, cancelled);
+                if (cancelled()) {
+                    lock.lock();
+                    lastSkippedWrite_ = completed_ = pending.ticket;
+                    store(state_);
+                    continue;
+                }
                 MicState fresh = readMicState(true);
                 logNoiseSelection("panel", command.mode, fresh, error);
                 fresh.devices = before.devices;

@@ -5,6 +5,7 @@
 #include "outputs.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -363,7 +364,8 @@ NoiseMode customNoiseStageMode(const std::string& stage);
 SteadyParams readSteadyParams(NoiseMode mode = NoiseMode::FftLegacy, bool live = false);
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool onlyIfChanged = false,
                         std::optional<double> strengthDb = std::nullopt,
-                        std::optional<NoiseMode>* savedFallback = nullptr);
+                        std::optional<NoiseMode>* savedFallback = nullptr,
+                        const std::function<bool()>& cancelled = {});
 
 /**
  * 一定の雑音を消す段に、消す強さを書く（pw-cli set-param <id> Props '{ params = [ "denoise:Strength (dB)" N ] }'）。

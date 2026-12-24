@@ -287,7 +287,6 @@ struct NoiseGraph {
     bool liveFilterAvailable = false;
     bool captureProtected = false;
     bool liveSwitching = false;
-    bool allFrameRecordersLive = true;
     LiveNoiseRequest liveRequest;
     LiveNoiseState liveNoise;
     std::set<std::string> recorders;
@@ -430,7 +429,6 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             if (recorder.running && (recorder.target.empty() || !captureForSource(recorder.target).empty() ||
                                      frameSourceIdentities.count(kSerialIdentityPrefix + recorder.target))) {
                 graph.frameRecorders.insert(recorder.identity);
-                graph.allFrameRecordersLive = false;
             }
             continue;
         }
@@ -457,7 +455,6 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         graph.frameRecorders.insert(recorder.identity);
         const auto path = traceInputs(traceInputs, links, {}, kMaxStages);
         verified |= path && path->noise == mode;
-        graph.allFrameRecordersLive &= path && path->liveNoise && path->noise == mode;
     }
     // One complete Frame recording path confirms the shared filter. A second
     // recorder may still be reconnecting or using a different path.
@@ -1397,7 +1394,7 @@ LiveNoiseState readLiveNoiseState() {
 }
 
 MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph& initial,
-                           std::optional<NoiseMode>* savedFallback) {
+                           std::optional<NoiseMode>* savedFallback, const std::function<bool()>& cancelled) {
     const int selection = static_cast<int>(mode);
     const auto error = mode == NoiseMode::XiphRnn ? MicError::WriteXiphRnnUnavailable
         : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
@@ -1408,21 +1405,25 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
     if (!previous) return MicError::WriteNs;
     if (onlyIfChanged && previous->current == selection && previous->saved == selection &&
         ((!initial.captureProtected && !initial.liveRequest.value) ||
-         (initial.liveNoise.applied(initial.liveRequest) && initial.livePath && initial.allFrameRecordersLive) ||
+         (initial.liveNoise.applied(initial.liveRequest) && initial.livePath) ||
          (!initial.warmRequired && initial.frameRecorders.empty()))) return MicError::None;
     using namespace std::chrono;
     const auto saveIfCurrent = [&] {
         const auto actual = readNoiseSelection();
-        return actual && actual->current == selection &&
+        return (!cancelled || !cancelled()) && actual && actual->current == selection &&
             (actual->saved == selection || saveNoiseSelection(selection));
     };
-    if (setNoiseSelection(selection).ok()) {
+    if (cancelled && cancelled()) return MicError::None;
+    const bool submitted = setNoiseSelection(selection).ok();
+    bool failedSelection = false;
+    if (submitted) {
         if (!initial.warmRequired && initial.frameRecorders.empty()) {
             // An on-demand or external input has no live Frame audio to switch.
             if (saveIfCurrent()) return MicError::None;
         } else {
             const auto deadline = steady_clock::now() + seconds(4);
             do {
+                if (cancelled && cancelled()) return MicError::None;
                 const auto live = readLiveNoiseState();
                 if (!live.value || live.active() == selection || live.failed() == selection) {
                     const auto graph = readNoiseGraph(mode);
@@ -1434,9 +1435,15 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
                         (previous->current == selection || graph.liveRequest.value != initial.liveRequest.value);
                     const bool legacy = !initial.captureProtected && !graph.captureProtected &&
                         !graph.liveRequest.value && !initial.liveRequest.value;
-                    if ((sameRequest || legacy) && graph.liveNoise.failed() == selection) break;
-                    if ((sameRequest || legacy) && graph.liveNoise.active() == selection &&
-                        graph.livePath && graph.allFrameRecordersLive && saveIfCurrent()) return MicError::None;
+                    if ((sameRequest || legacy) && graph.liveNoise.failed() == selection) {
+                        failedSelection = true;
+                        break;
+                    }
+                    if ((sameRequest || legacy) && graph.liveNoise.active() == selection && graph.livePath) {
+                        // The shared source is already on the selected DSP. A
+                        // reconnecting recorder or a save error cannot undo it.
+                        return saveIfCurrent() ? MicError::None : MicError::WriteNs;
+                    }
                 }
                 std::this_thread::sleep_for(milliseconds(100));
             } while (steady_clock::now() < deadline);
@@ -1447,10 +1454,16 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
         }
     }
 
+    // Missing readback or topology verification is not a DSP failure. Let the
+    // submitted request finish while the public source continues running.
+    if (initial.captureProtected && submitted && !failedSelection) return error;
     const auto actual = readNoiseSelection();
-    if (actual && actual->current == selection && previous->current != selection) {
-        if (!initial.captureProtected || previous->current != static_cast<int>(NoiseMode::Off)) {
-            setNoiseSelection(previous->current);
+    if (cancelled && cancelled()) return MicError::None;
+    const int restore = initial.captureProtected && initial.livePath && initial.liveNoise.active()
+        ? initial.liveNoise.active() : previous->current;
+    if (actual && actual->current == selection && restore != selection) {
+        if (!initial.captureProtected || restore != static_cast<int>(NoiseMode::Off)) {
+            setNoiseSelection(restore);
         } else {
             // After a failed enable from Off, remember the already working
             // denoiser if it has taken over. Report the failed selection.
@@ -1462,7 +1475,8 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
             const bool captureReady = running.warmReady ||
                 (!running.warmRequired && running.livePath && !running.frameRecorders.empty());
             if (confirmed && captureReady && running.liveNoise.failed() == selection &&
-                backup > static_cast<int>(NoiseMode::Off) && setNoiseSelection(backup).ok()) {
+                backup > static_cast<int>(NoiseMode::Off) && (!cancelled || !cancelled()) &&
+                setNoiseSelection(backup).ok()) {
                 if (saveNoiseSelection(backup) && savedFallback) *savedFallback = static_cast<NoiseMode>(backup);
             }
         }
@@ -1470,11 +1484,13 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
     return error;
 }
 
-NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before, bool requirePrepared) {
+NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before, bool requirePrepared,
+                             const std::function<bool()>& cancelled) {
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + milliseconds(requirePrepared ? 3500 : 750);
     NoiseRoute route;
     do {
+        if (cancelled && cancelled()) return NoiseRoute::Unknown;
         const NoiseGraph now = readNoiseGraph(mode);
         route = now.route;
         if (route == NoiseRoute::Unavailable || route == NoiseRoute::Deferred) return route;
@@ -1492,7 +1508,8 @@ NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before, bool requ
     return route == NoiseRoute::Unavailable || route == NoiseRoute::Unknown ? route : NoiseRoute::Unfiltered;
 }
 
-MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTrial, const NoiseGraph& before) {
+MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTrial, const NoiseGraph& before,
+                               const std::function<bool()>& cancelled) {
     const bool xiph = mode == NoiseMode::XiphRnn;
     const auto unavailable = xiph ? MicError::WriteXiphRnnUnavailable
         : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
@@ -1507,12 +1524,13 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     const bool verifyPreparation = before.warmRequired || (before.preparesCapture && !before.frameRecorders.empty());
 
     const auto verifyRoute = [&](bool requirePrepared) {
-        const NoiseRoute route = waitForNoiseRoute(mode, before, requirePrepared);
+        const NoiseRoute route = waitForNoiseRoute(mode, before, requirePrepared, cancelled);
         if (route == NoiseRoute::Active || route == NoiseRoute::Idle || route == NoiseRoute::Prepared ||
             route == NoiseRoute::Deferred) return MicError::None;
         if (route == NoiseRoute::Unavailable || route == NoiseRoute::Unknown) return unavailable;
         return xiph ? MicError::WriteXiphRnn : isFft(mode) ? MicError::WriteSteady : MicError::WriteNs;
     };
+    if (cancelled && cancelled()) return MicError::None;
     const CommandResult set = withTrial ? runCommand({"wpctl", "settings", kNoiseTrialKey, std::to_string(selection)})
                                        : setNoiseSelection(selection);
     MicError routeError = set.ok() ? verifyRoute(!withTrial && verifyPreparation) : MicError::WriteNs;
@@ -1522,7 +1540,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     if (withTrial) {
         const auto trial = readNoiseSelection(kNoiseTrialKey);
         const bool ownsTrial = trial && trial->current == selection;
-        if (routeError == MicError::None) {
+        if (routeError == MicError::None && (!cancelled || !cancelled())) {
             if (!ownsTrial || !actual || actual->current != previous->current || actual->saved != previous->saved) {
                 routeError = MicError::WriteNs;
             } else {
@@ -1538,6 +1556,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
             routeError = verifyRoute(true);
         }
     }
+    if (cancelled && cancelled()) return MicError::None;
     if (routeError == MicError::None && actual && actual->current == selection) {
         if (actual->saved == selection) return MicError::None;
         // Check both values even if wpctl timed out after sending the save.
@@ -1548,12 +1567,12 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     }
 
     // Restore the live value after a failed switch or save, provided it is still ours.
-    if (previous->current != selection && actual && actual->current == selection) {
+    if (previous->current != selection && actual && actual->current == selection && (!cancelled || !cancelled())) {
         setNoiseSelection(previous->current);
         actual = readNoiseSelection();
         if (actual && actual->current == previous->current) {
             const auto restoredMode = static_cast<NoiseMode>(previous->current);
-            if (verifyPreparation && checksNoiseRoute(restoredMode)) waitForNoiseRoute(restoredMode, before, true);
+            if (verifyPreparation && checksNoiseRoute(restoredMode)) waitForNoiseRoute(restoredMode, before, true, cancelled);
             return routeError == MicError::None ? MicError::WriteNs : routeError;
         }
     }
@@ -1566,7 +1585,8 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
 }  // namespace
 
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::optional<double> strengthDb,
-                        std::optional<NoiseMode>* savedFallback) {
+                        std::optional<NoiseMode>* savedFallback, const std::function<bool()>& cancelled) {
+    if (cancelled && cancelled()) return MicError::None;
     if (savedFallback) savedFallback->reset();
     if (checksNoiseRoute(mode)) {
         const NoiseSchema schema = before.noiseSchemaFor(mode);
@@ -1588,8 +1608,9 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::
                 if (!sameSteadyNode(target, readSteadyParams(mode, useLive))) return MicError::WriteFftUnavailable;
             }
         }
-        if (useLive) return writeLiveNoiseMode(mode, skip, graph, savedFallback);
-        if (verifyRoute) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial && !graph.captureProtected, graph);
+        if (useLive) return writeLiveNoiseMode(mode, skip, graph, savedFallback, cancelled);
+        if (verifyRoute)
+            return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial && !graph.captureProtected, graph, cancelled);
         const int selection = static_cast<int>(mode);
         if (skip && before.noiseMode() == mode) return MicError::None;
         const CommandResult result = setNoiseSelection(selection);

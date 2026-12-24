@@ -7,7 +7,9 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -39,8 +41,13 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < controls.size(); ++i) descriptor.connect_port(instance, 2 + i, &controls[i]);
     descriptor.activate(instance);
 
+    uint64_t requested = 0;
     const auto run = [&](unsigned blocks) {
-        for (unsigned i = 0; i < blocks; ++i) descriptor.run(instance, input.size());
+        for (unsigned i = 0; i < blocks; ++i) {
+            descriptor.run(instance, input.size());
+            // Step the non-real-time host after the callback requests a plugin.
+            select(requested, nullptr);
+        }
     };
     const auto silent = [&] {
         return std::all_of(output.begin(), output.end(), [](float value) { return value == 0.0f; });
@@ -49,12 +56,24 @@ int main(int argc, char** argv) {
     const auto fft = LiveNoiseRequest::make(6, 2);
     const auto fftV2 = LiveNoiseRequest::make(4, 3);
     const auto xiph = LiveNoiseRequest::make(5, 4);
-    const auto apply = [&](LiveNoiseRequest requested) { return LiveNoiseState{select(requested.value, nullptr)}; };
+    const auto apply = [&](LiveNoiseRequest selection) {
+        requested = selection.value;
+        return LiveNoiseState{select(requested, nullptr)};
+    };
 
     if (testFailures) {
+        const auto* directory = std::getenv("LADSPA_PATH");
+        if (!check(directory != nullptr, "The mock filter directory was not set")) return 1;
+        const std::string mockPath = std::string(directory) + "/frame-mic-fft-v2.so";
+        auto* mockLibrary = dlopen(mockPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!check(mockLibrary != nullptr, "Could not inspect the mock plugin instances")) return 1;
+        const auto instances = reinterpret_cast<unsigned (*)(unsigned*)>(dlsym(mockLibrary, "frame_mic_test_instances"));
+        if (!check(instances != nullptr, "Could not count the mock plugin instances")) return 1;
+        unsigned peak = 0;
+        bool ok = check(instances(&peak) == 0, "The switcher eagerly instantiated its filters");
         const auto missing = LiveNoiseRequest::make(5, 5);
         const auto state = apply(missing);
-        bool ok = check(state.available(4) && state.available(3) && !state.available(5),
+        ok &= check(state.available(4) && state.available(3) && !state.available(5),
                         "The failover test requires two backups and a missing requested filter");
         input.fill(-0.1f);  // The FFT-v2 test filter rejects negative input.
         run(1);
@@ -98,7 +117,7 @@ int main(int argc, char** argv) {
             descriptor.activate(instance);
             apply(missing);
             input.fill(-1.0f);  // Both backups fail while the input is below their limits.
-            run(2);
+            run(4);
             input.fill(0.1f);
             run(50);
             ok &= check(silent(), "Exhausted backups did not back off before retrying");
@@ -135,6 +154,9 @@ int main(int argc, char** argv) {
                         "The denoiser did not take over from Off after warming up");
         }
         descriptor.cleanup(instance);
+        const auto remaining = instances(&peak);
+        ok &= check(remaining == 0 && peak == 2, "The switcher retained plugins after teardown or exceeded its pool");
+        dlclose(mockLibrary);
         dlclose(library);
         return ok ? 0 : 1;
     }
@@ -147,20 +169,25 @@ int main(int argc, char** argv) {
                 "A cold Off request must confirm readiness once it passes audio");
     run(60);
     ok &= check(apply(off).applied(off) && output.back() == 0.1f, "An explicit Off request must pass audio");
-    const float latency = controls.back();
+    input[0] = 0.5f;
+    run(1);
+    ok &= check(controls.back() == 0 && output[0] == 0.5f && output[1] == 0.1f,
+                "Off is carrying the latency of an inactive denoiser");
+    input[0] = 0.1f;
     apply(fft);
     run(1);
-    ok &= check(apply(fft).active() == 4 && !apply(fft).applied(fft) && output.back() != 0.1f,
-                "Enabling noise suppression did not immediately use the already-warmed denoiser");
+    ok &= check(apply(fft).active() == 1 && !apply(fft).applied(fft) && output.back() == 0.1f,
+                "Starting a handoff changed the outgoing Off route before the denoiser was ready");
     run(135);
     ok &= check(apply(fft).applied(fft), "The FFT algorithm did not take over after warmup");
-    ok &= check(controls.back() == latency, "Switching changed the filter latency");
+    ok &= check(controls.back() == 1024, "FFT is carrying the latency of an inactive denoiser");
 
     apply(off);
-    run(8);
-    ok &= check(apply(off).applied(off) && output.back() == 0.1f, "Switching Off did not return to unfiltered audio");
+    run(90);
+    ok &= check(apply(off).applied(off) && output.back() == 0.1f && controls.back() == 0,
+                "Switching Off did not return to unfiltered, unbuffered audio");
     apply(fft);
-    run(1);
+    run(80);
     ok &= check(apply(fft).applied(fft), "Re-enabling the last filter required a second warmup");
 
     descriptor.activate(instance);
@@ -179,6 +206,7 @@ int main(int argc, char** argv) {
     ok &= check(apply(xiph).active() == 6, "A superseded request took over");
     run(15);
     ok &= check(apply(xiph).applied(xiph), "The latest request did not take over");
+    ok &= check(controls.back() == 1440, "XiphRNN did not report its native latency");
     ok &= check(!apply(xiph).applied(LiveNoiseRequest::make(5, 5)), "A stale acknowledgement matched a new request");
 
     auto replacement = descriptor.instantiate(&descriptor, 48000);
