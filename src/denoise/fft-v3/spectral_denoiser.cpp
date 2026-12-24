@@ -494,8 +494,23 @@ void SpectralDenoiserV3::adaptNoiseBands(const Bins& tone, float power, const Ba
     }
     for (int band = 0; band < numNoiseBands_; ++band) {
         if (localRiseHops_[band] != localStepHops_) continue;
+        localRiseHops_[band] = 0;
+        const int first = noiseBandEdges_[band];
+        if (pitchHold_ != 0 && first * binHz_ >= kPitchProtectionHz - 0.5f * binHz_) {
+            // A sustained vowel can lift most bins in an upper band. Keep the
+            // existing floor if a strong pitched foreground supports that rise.
+            // Require a clear lift in the lowest band because a fan can also
+            // trigger the pitch detector.
+            double lowPower = 0;
+            double lowFloor = 0;
+            for (int k = 1; k < noiseBandEdges_[1]; ++k) {
+                lowPower += smoothed_[k];
+                lowFloor += noise_[k];
+            }
+            if (lowPower > 48.0 * lowFloor) continue;
+        }
         const int previous = (block_ + kHistory - 1) % kHistory;
-        for (int k = noiseBandEdges_[band]; k < noiseBandEdges_[band + 1]; ++k) {
+        for (int k = first; k < noiseBandEdges_[band + 1]; ++k) {
             // Keep this newer floor separate from the minimum history. If
             // periodic foreground appears, its protection takes precedence.
             const float recent = std::min(history_[block_][k], history_[previous][k]);
@@ -503,7 +518,6 @@ void SpectralDenoiserV3::adaptNoiseBands(const Bins& tone, float power, const Ba
             localFloor_[k] = floor + (1.0f - tone[k]) * std::max(0.0f, recent * 1.40f - floor);
             reference_[k] = std::max(reference_[k], localFloor_[k]);
         }
-        localRiseHops_[band] = 0;
     }
 }
 

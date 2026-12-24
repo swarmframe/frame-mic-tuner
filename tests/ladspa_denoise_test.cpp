@@ -1082,7 +1082,7 @@ void checkFftColoredNoiseStep(const char* v2) {
     }
 }
 
-void checkFftSoftVoiceDetail(const char* v2) {
+void checkFftSoftVoiceDetail(const char* plugin) {
     constexpr double start = 2.0;
     constexpr double duration = 1.55;
     auto background = whiteNoise(5 * kRate, 1.0f, 8);
@@ -1111,7 +1111,7 @@ void checkFftSoftVoiceDetail(const char* v2) {
         mix[sample] += detail[sample] + 0.008 * envelope * modulation *
             (std::sin(phase) + 0.42 * std::sin(2 * phase) + 0.37 * std::sin(3 * phase) + 0.15 * std::sin(5 * phase));
     }
-    const auto output = process(v2, mix, 513);
+    const auto output = process(plugin, mix, 513);
     require(level(detail, output, 2.55, 3.2, true) > -3,
             "filter learned the upper-band detail of a sustained soft voice as noise");
     require(level(background, output, 4.2, 4.8) < -12,
@@ -1245,6 +1245,7 @@ int main(int argc, char** argv) {
         checkFftStationaryPeaks(argv[2]);
         checkFftHarmonicHum(argv[2]);
         checkFftColoredNoiseStep(argv[2]);
+        checkFftSoftVoiceDetail(argv[2]);
         checkFftWeakOnset(argv[2]);
         checkFftWhineBesideFricative(argv[2]);
         checkFftReconstruction(argv[2]);
@@ -1257,7 +1258,6 @@ int main(int argc, char** argv) {
         checkStreaming(argv[2], 44100, 1024, 0, fftV3);
         checkStreaming(argv[2], 96000, 2048, 0, fftV3);
         if (argc == 4) {
-            checkFftSoftVoiceDetail(argv[2]);
             pluginUnderTest = argv[3];
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);
