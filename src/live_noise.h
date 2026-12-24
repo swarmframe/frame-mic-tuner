@@ -1,6 +1,7 @@
 #pragma once
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -11,6 +12,14 @@ inline constexpr char kLiveNoiseRequest[] = "frame-mic.live-noise-request";
 inline constexpr char kLiveNoiseState[] = "frame-mic.live-noise-state";
 inline constexpr char kLiveNoiseControl[] = "frame_mic_live_noise_v2";
 using LiveNoiseControl = uint64_t (*)(uint64_t request, uint64_t* frames);
+inline constexpr char kRecordedNoiseProcessor[] = "frame_mic_recorded_noise_processor_v1";
+struct RecordedNoiseProcessor {
+    void* (*create)(const char* libraryDirectory, int mode, unsigned rate, float vad, float grace,
+                    float strength, unsigned* latency);
+    bool (*process)(void* processor, const int16_t* input, int16_t* output, std::size_t frames);
+    void (*destroy)(void* processor);
+};
+using GetRecordedNoiseProcessor = const RecordedNoiseProcessor* (*)();
 
 struct LiveNoiseRequest {
     uint64_t value = 0;

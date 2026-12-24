@@ -33,6 +33,8 @@ std::atomic<uint64_t> request {0};
 struct Switcher;
 std::mutex instancesMutex;
 std::list<Switcher*> instances;
+uint64_t observedProgress = 0;
+uint64_t heartbeat = 0;
 
 enum Port : unsigned long {
     Input, Output, Vad, Grace, LegacyStrength, V2Strength, V3Strength, Latency, PortCount
@@ -73,8 +75,9 @@ struct Algorithm {
         if (library) dlclose(library);
     }
 
-    bool load(const FilterLibrary& filter, unsigned long rate) {
-        const std::string path = libraryPath(filter.name);
+    bool load(const FilterLibrary& filter, unsigned long rate, const char* directory = nullptr) {
+        const std::string path = directory && filter.name[0] != '/'
+            ? std::string(directory) + "/" + filter.name : libraryPath(filter.name);
         library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!library) return false;
         using Descriptor = const LADSPA_Descriptor* (*)(unsigned long);
@@ -172,6 +175,8 @@ struct Switcher {
     std::array<float*, PortCount> ports {};
     std::atomic<uint64_t> status {0};
     std::atomic<uint64_t> processedFrames {0};
+    uint64_t observedFrames = 0;
+    uint64_t lastProgress = 0;
     std::atomic<uint64_t> prepareRequest {0};
     std::atomic<uint64_t> prepareFailure {0};
     std::atomic<unsigned> available {1U << kOff};
@@ -198,6 +203,7 @@ struct Switcher {
     ~Switcher() {
         const std::lock_guard lock(instancesMutex);
         instances.remove(this);
+        if (instances.empty()) observedProgress = heartbeat = 0;
     }
 
     void refreshAvailability() {
@@ -550,12 +556,59 @@ extern "C" __attribute__((visibility("default"))) const LADSPA_Descriptor* ladsp
     return index == 0 ? &kDescriptor : nullptr;
 }
 
+extern "C" __attribute__((visibility("default"))) const RecordedNoiseProcessor* frame_mic_recorded_noise_processor_v1() {
+    static const RecordedNoiseProcessor processor = {
+        [](const char* directory, int mode, unsigned rate, float vad, float grace, float strength, unsigned* latency) -> void* {
+            if (mode < kOff || mode > kExperimental || rate < 8000 || rate > 384000 || !latency) return nullptr;
+            try {
+                auto algorithm = std::make_unique<Algorithm>(rate);
+                if (mode != kOff && !algorithm->load(filters[mode - kValve], rate, directory)) return nullptr;
+                if (algorithm->vad != kNoPort) algorithm->controls[algorithm->vad] = std::clamp(vad, 0.0f, 100.0f);
+                if (algorithm->grace != kNoPort) algorithm->controls[algorithm->grace] = std::clamp(grace, 0.0f, 2000.0f);
+                if (algorithm->strength != kNoPort) algorithm->controls[algorithm->strength] = std::clamp(strength, 0.0f, 40.0f);
+                *latency = static_cast<unsigned>(std::lround(algorithm->actualLatency));
+                return algorithm.release();
+            } catch (const std::bad_alloc&) {
+                return nullptr;
+            }
+        },
+        [](void* handle, const int16_t* pcm, int16_t* output, size_t frames) {
+            auto& algorithm = *static_cast<Algorithm*>(handle);
+            std::array<float, kBlock> input;
+            for (size_t offset = 0; offset < frames;) {
+                const auto count = static_cast<unsigned>(std::min<size_t>(kBlock, frames - offset));
+                for (unsigned i = 0; i < count; ++i) input[i] = pcm ? pcm[offset + i] / 32768.0f : 0.0f;
+                if (!algorithm.process(input.data(), count, true)) return false;
+                for (unsigned i = 0; i < count && output; ++i) {
+                    const float sample = std::clamp(algorithm.output[i], -1.0f, 32767.0f / 32768.0f);
+                    output[offset + i] = static_cast<int16_t>(std::lround(sample * 32768.0f));
+                }
+                offset += count;
+            }
+            return true;
+        },
+        [](void* handle) { delete static_cast<Algorithm*>(handle); },
+    };
+    return &processor;
+}
+
 extern "C" __attribute__((visibility("default"))) uint64_t frame_mic_live_noise_v2(uint64_t selection, uint64_t* frames) {
     request.store(selection, std::memory_order_release);
-    // A graph replacement can briefly leave two instances alive. Only the
-    // primary drives readback until it is destroyed. Audio callbacks use no lock.
+    // Retired graphs may remain registered. Report the most recently processing
+    // instance and keep the heartbeat monotonic across overlapping graphs.
     const std::lock_guard lock(instancesMutex);
-    for (auto* instance : instances) instance->prepare();
-    if (frames) *frames = instances.empty() ? 0 : instances.front()->processedFrames.load(std::memory_order_relaxed);
-    return instances.empty() ? 0 : instances.front()->status.load(std::memory_order_acquire);
+    Switcher* running = nullptr;
+    const auto progress = ++observedProgress;
+    for (auto* instance : instances) {
+        instance->prepare();
+        const auto currentFrames = instance->processedFrames.load(std::memory_order_relaxed);
+        if (currentFrames != instance->observedFrames) {
+            heartbeat += currentFrames - instance->observedFrames;
+            instance->observedFrames = currentFrames;
+            instance->lastProgress = progress;
+        }
+        if (!running || (instance->lastProgress && instance->lastProgress >= running->lastProgress)) running = instance;
+    }
+    if (frames) *frames = heartbeat;
+    return running ? running->status.load(std::memory_order_acquire) : 0;
 }

@@ -72,6 +72,18 @@ int main(int argc, char** argv) {
         if (!check(instances != nullptr, "Could not count the mock plugin instances")) return 1;
         unsigned peak = 0;
         bool ok = check(instances(&peak) == 0, "The switcher eagerly instantiated its filters");
+        const auto processor = reinterpret_cast<GetRecordedNoiseProcessor>(dlsym(library, kRecordedNoiseProcessor));
+        std::array<int16_t, 1029> recorded {};
+        recorded.front() = 8000;
+        recorded.back() = 20000;
+        const auto* api = processor ? processor() : nullptr;
+        unsigned recordingDelay = 0;
+        void* recordingDsp = api ? api->create(directory, 4, 48000, 23, 500, 20, &recordingDelay) : nullptr;
+        ok &= check(recordingDsp && recordingDelay == 0 &&
+                        api->process(recordingDsp, recorded.data(), recorded.data(), recorded.size()) &&
+                        recorded.front() == 2000 && recorded.back() == 5000,
+                    "Rendering a recording lost its first or last sample or applied the wrong filter");
+        if (recordingDsp) api->destroy(recordingDsp);
         const auto missing = LiveNoiseRequest::make(5, 5);
         const auto state = apply(missing);
         ok &= check(state.available(4) && state.available(3) && !state.available(5),
@@ -238,6 +250,17 @@ int main(int argc, char** argv) {
     ok &= check(replacement && apply(xiph).applied(xiph), "Instantiating a second graph reset the active status");
     if (replacement) {
         descriptor.activate(replacement);
+        std::array<float, 480> replacementOutput {};
+        descriptor.connect_port(replacement, 0, input.data());
+        descriptor.connect_port(replacement, 1, replacementOutput.data());
+        const auto replacementRequest = LiveNoiseRequest::make(1, 8);
+        uint64_t oldFrames = 0;
+        uint64_t newFrames = 0;
+        select(replacementRequest.value, &oldFrames);
+        descriptor.run(replacement, input.size());
+        const auto newGraph = LiveNoiseState{select(replacementRequest.value, &newFrames)};
+        ok &= check(newGraph.applied(replacementRequest) && newFrames - oldFrames == input.size(),
+                    "A stopped predecessor hid the active state or heartbeat of the replacement graph");
         descriptor.cleanup(replacement);
         ok &= check(apply(xiph).applied(xiph), "Destroying another graph erased the active status");
     }

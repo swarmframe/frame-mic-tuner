@@ -194,6 +194,14 @@ void checkFftV2MuteProfile(const char* v2, bool report) {
     const double steady = level(input, afterMute, 4.5, 4.9);
     if (report) std::printf("digital_mute,350,%f,%f,%f\n", resumed, resumed, steady);
     else require(resumed < -15, "a long digital mute erased learned noise suppression");
+
+    auto repeated = whiteNoise(16 * kRate, 0.002f, 350);
+    std::fill(repeated.begin() + 5 * kRate, repeated.begin() + 9 * kRate, 0.0f);
+    std::fill(repeated.begin() + 9 * kRate + 12480, repeated.begin() + 13 * kRate, 0.0f);
+    const auto afterShortResume = process(v2, repeated, 137);
+    const double secondResume = level(repeated, afterShortResume, 13.03, 13.20);
+    if (report) std::printf("repeated_digital_mute,350,%f,%f,%f\n", secondResume, secondResume, steady);
+    else require(secondResume < -15, "a short active interval between long mutes lost the last trained profile");
 }
 
 void checkFftResume(const char* v2) {

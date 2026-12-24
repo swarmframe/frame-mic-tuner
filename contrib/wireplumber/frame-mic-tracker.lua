@@ -37,7 +37,7 @@ local NS_FILTERS = {
   [6] = { source = "frame_mic_fft_v3_source", capture = "frame_mic_fft_v3_capture", name = "frame-mic-tuner-fft-v3" },
 }
 local ns_modes = {}
-local watched_nodes = { eq_capture = true, echo_cancel_capture = true, ns_capture = true }
+local watched_nodes = { eq_capture = true, echo_cancel_capture = true, ns_capture = true, ns_source = true }
 for _, name in ipairs (BUILTIN_INPUT_NODES) do watched_nodes[name] = true end
 local LIVE_SOURCE = "frame_mic_live_noise_source"
 local LIVE_CAPTURE = "frame_mic_live_noise_capture"
@@ -59,6 +59,12 @@ local FFT_LEGACY = 3
 local valve_noise = { ns_source = true, dsp_source = true }
 local selected_ns, policy_noise, live_pair
 local bypass_filters = false
+local COMPAT_REQUEST = "frame-mic.compat-prepare"
+local COMPAT_SUPPORT = "frame-mic.compat-prepare-supported"
+local COMPAT_PROBE = "frame-mic-tuner-compat-health"
+local COMPAT_VALVE = { source = "ns_source", capture = "ns_capture" }
+local compat_stage, compat_route
+local compat_generation, compat_retry_at = 0, 0
 local function noise_mode ()
   local mode = Settings.get_int (NOISE_KEY)
   if mode > 0 then return mode end
@@ -93,6 +99,39 @@ SimpleEventHook {
     local _, om, _, props, flags, target = linking:unwrap_select_target_event (event)
     local name = props ["node.name"]
     local target_name = target and target.properties ["node.name"]
+    if name == "frame-mic-tuner-record-tap" and props ["frame-mic.voice-tap"] == "true" then
+      local input = props ["target.object"]
+      if input == BUILTIN_SOURCE or input == "eq_source" or input == "echo_cancel_source" or
+          input == "frame_mic_ec_source" then
+        flags.can_passthrough = false
+        event:set_data ("target", om:lookup { type = "SiLinkable", Constraint { "node.name", "=", input } })
+        return
+      end
+    end
+    local public_target = compat_stage and not compat_stage.committed and compat_stage.previous_source or
+        compat_route and compat_route.source
+    if name == BUILTIN_CAPTURE_LOOPBACK and public_target and not bypass_filters then
+      local candidate = om:lookup {
+        type = "SiLinkable", Constraint { "node.name", "=", public_target },
+      }
+      if candidate then
+        flags.can_passthrough = false
+        event:set_data ("target", candidate)
+        return
+      end
+    end
+    local prepared = compat_stage and (compat_stage.capture == name or compat_stage.previous_capture == name) and compat_stage or
+        compat_route and compat_route.capture == name and compat_route
+    if prepared then
+      local input = om:lookup {
+        type = "SiLinkable", Constraint { "node.name", "=", prepared.upstream },
+      }
+      if input then
+        flags.can_passthrough = false
+        event:set_data ("target", input)
+        return
+      end
+    end
     if name ~= BUILTIN_CAPTURE_LOOPBACK then
       if target_name ~= BUILTIN_SOURCE or watched_nodes[name] or props ["steamos.mic_filter"] == "true"
           or props ["media.class"] ~= "Stream/Input/Audio" or props ["node.virtual"] == "true" then return end
@@ -351,6 +390,21 @@ local function set_disabled (metadata, id, value)
   end
 end
 
+local function restore_compat_filter (route)
+  if route and route.filters and has_features (route.filters, Feature.Proxy.BOUND | Feature.Metadata.DATA) and
+      route.filters:find (route.source_id, "filter.smart") == "false" then
+    route.filters:set (route.source_id, "filter.smart", route.old_smart_type or "Spa:String:JSON", route.old_smart)
+  end
+end
+
+local function restore_compat_target (route)
+  restore_compat_filter (route)
+  if route and route.defaults and has_features (route.defaults, Feature.Proxy.BOUND | Feature.Metadata.DATA) and
+      route.defaults:find (route.id, "target.object") == route.upstream then
+    route.defaults:set (route.id, "target.object", route.old_type or "Spa:String", route.old_target)
+  end
+end
+
 local function capture_for_source (name)
   if name == BUILTIN_SOURCE_LOOPBACK then return BUILTIN_CAPTURE_LOOPBACK end
   if name == LIVE_SOURCE then return LIVE_CAPTURE end
@@ -372,7 +426,7 @@ end
 
 local function recording_routes (defaults)
   local nodes, by_name, by_serial, by_path, inputs = {}, {}, {}, {}, {}
-  local health_probe
+  local health_probe, compat_probe
   for node in audio_nodes:iterate () do
     local props = node_properties (node)
     local id, name = props and props ["object.id"], props and props ["node.name"]
@@ -390,6 +444,9 @@ local function recording_routes (defaults)
       if name == "frame-mic-tuner-capture-health" and props ["node.virtual"] == "true" then
         health_probe = { id = id, status = props ["frame-mic.capture-health"],
           warm = props [WARM_KEY] == "true", epoch = props [EPOCH_KEY] }
+      end
+      if name == COMPAT_PROBE and props ["node.virtual"] == "true" then
+        compat_probe = { id = id, status = props ["frame-mic.capture-health"], epoch = props [EPOCH_KEY] }
       end
       by_name[name] = entry
       by_serial[entry.serial] = entry
@@ -528,8 +585,28 @@ local function recording_routes (defaults)
   end
   local loopback = by_name[BUILTIN_SOURCE_LOOPBACK]
   local muted = monitors_loopback and not monitors_other_frame and loopback and loopback.serial == muted_loopback
+  local function active_source (name)
+    local destination = by_name[name]
+    local from
+    for _, link in ipairs (destination and inputs[destination.id] or {}) do
+      if link.active and link.source then
+        if from and from ~= link.source.name then return nil end
+        from = link.source.name
+      end
+    end
+    return from
+  end
+  local public_input = active_source (BUILTIN_CAPTURE_LOOPBACK)
+  local old_capture = public_input and (ns_modes[public_input] or public_input == "ns_source" or public_input == "dsp_source")
+      and capture_for_source (public_input)
+  local upstream = old_capture and active_source (old_capture) or not old_capture and public_input
+  local on_public = compat_stage and public_input == compat_stage.source
+  local compat_input = compat_probe and inputs[compat_probe.id]
+  local prepared = compat_stage and compat_probe and compat_probe.epoch == compat_stage.epoch and
+      compat_probe.status == "flowing" and active_source (compat_stage.capture) == compat_stage.upstream and
+      compat_input and connected_recordings (compat_stage.source, false, { compat_input })
   return connected_recordings, ec_playback_linked or #monitored == 0, real_count, next (current) ~= nil,
-      health, muted, #monitored, warm_input, pending, health_probe
+      health, muted, #monitored, warm_input, pending, health_probe, upstream, prepared, on_public, public_input, old_capture
 end
 
 -- すべてのフィルターを今の状態に合わせる
@@ -626,13 +703,42 @@ local function refresh_frame_capture ()
 end
 
 local function watch_recording_route ()
-  if state.stream_count == 0 and not state.keep_warm then
+  if state.stream_count == 0 and not state.keep_warm and not compat_stage and compat_retry_at == 0 then
     route_timer = false
     return false
   end
   route_tick = route_tick + 1
-  local routes, ec_playback_linked, real_count, recording, health, muted, monitored, warm_input, pending, probe =
+  local routes, ec_playback_linked, real_count, recording, health, muted, monitored, warm_input, pending, probe,
+      _, prepared, on_public =
       recording_routes (read_defaults ())
+  if compat_stage then
+    if compat_stage.committed and (on_public or route_tick >= compat_stage.deadline) then
+      local metadata = find_metadata ("filters")
+      if metadata then metadata:set (0, COMPAT_REQUEST, "Spa:String", "") end
+      local completed = compat_stage
+      compat_stage = nil
+      local previous_route = completed.previous_route
+      completed.previous_route = nil
+      if not on_public then
+        compat_route, requested_noise = previous_route, completed.previous_mode
+        compat_retry_at = route_tick + ROUTE_CONFIRM_CHECKS
+        restore_compat_target (completed)
+      end
+      apply_all (recording)
+      if on_public then
+        restore_compat_filter (completed)
+        restore_compat_target (previous_route)
+      end
+      return true
+    elseif not compat_stage.committed and (prepared or route_tick >= compat_stage.deadline) then
+      apply_all (recording)
+      return true
+    end
+  elseif compat_retry_at > 0 and route_tick >= compat_retry_at then
+    compat_retry_at = 0
+    apply_all (recording)
+    return true
+  end
   local flow = health and health.status
   if not muted then muted_checks, muted_retry = 0, false end
   if recording ~= state.frame_capture then
@@ -863,10 +969,13 @@ apply_all = function (recording)
   local was_recording = state.frame_capture
   local warmth_changed = state.keep_warm ~= keep_warm
   local pending = false
-  if state.stream_count > 0 then
-    local _, _, _, in_use, _, _, _, _, starting = recording_routes (defaults)
+  local compat_upstream, compat_prepared, compat_previous_source, compat_previous_capture
+  if state.stream_count > 0 or (keep_warm and metadata:find (0, COMPAT_SUPPORT) == "1") then
+    local _, _, _, in_use, _, _, _, _, starting, _, upstream, prepared, _, public_input, old_capture = recording_routes (defaults)
     if recording == nil then recording = in_use end
     pending = keep_warm and starting
+    compat_upstream, compat_prepared, compat_previous_source = upstream, prepared, public_input
+    compat_previous_capture = old_capture
   end
   recording = not not recording
   local capture_ended = was_recording and not recording
@@ -884,7 +993,7 @@ apply_all = function (recording)
     local name = props and props ["node.name"]
     local generation = props and (props ["object.serial"] or props ["object.id"])
     if watched_nodes[name] and generation then
-      live_nodes[name] = { generation = generation, state = node:get_state (),
+      live_nodes[name] = { generation = generation, id = props ["object.id"], state = node:get_state (),
         passive = props ["node.passive"] == "true", protocol = props ["frame-mic.live-noise.protocol"] }
     end
   end
@@ -901,12 +1010,15 @@ apply_all = function (recording)
       reset_fallbacks ()
     end
   end
-  -- Clear deferrals left by older trackers. Noise changes use the same
-  -- public microphone even if its input leg needs a compatibility relink.
-  if Settings.get_int (DEFERRED_KEY) ~= 0 then
-    Settings.set (DEFERRED_KEY, Json.Int (0))
+  if live_pair or (compat_stage and compat_stage.mode ~= mode) then
+    if compat_stage then
+      metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
+      restore_compat_target (compat_stage.previous_route)
+      compat_stage.previous_route = nil
+    end
+    if compat_stage ~= compat_route then restore_compat_target (compat_stage) end
+    compat_stage, compat_retry_at = nil, 0
   end
-  local filter = not live_pair and NS_FILTERS[mode] or nil
   -- The AEC reference is wired to the built-in speaker. A Bluetooth or USB
   -- playback route must not depend on that device running.
   local speaker_output = state.sink == "" or state.sink:match ("HiFi__Speaker__sink$") ~= nil
@@ -915,6 +1027,51 @@ apply_all = function (recording)
   echo_deferred = speaker_output and keep_warm and (recording or pending) and echo_enabled ~= nil and
       (echo ~= echo_enabled or ec ~= requested_echo)
   if echo_deferred then echo, ec = echo_enabled, requested_echo end
+  if live_pair or echo ~= echo_enabled or ec ~= requested_echo then
+    restore_compat_target (compat_route)
+    compat_route = nil
+  end
+  local deferred = 0
+  local candidate = not live_pair and (NS_FILTERS[mode] or mode == 2 and COMPAT_VALVE)
+  local can_stage = compat_upstream and compat_upstream ~= SILENCE_SOURCE and
+      (policy_noise == 1 or selected_ns or policy_noise == 2)
+  if candidate and mode ~= previous and not bypass_filters and (compat_stage or can_stage) and
+      metadata:find (0, COMPAT_SUPPORT) == "1" then
+    if compat_stage and compat_prepared then
+      compat_stage.previous_route = compat_route
+      compat_route = compat_stage
+      compat_stage.committed, compat_stage.deadline = true, route_tick + ROUTE_CONFIRM_CHECKS
+    else
+      if compat_stage and route_tick >= compat_stage.deadline then
+        metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
+        restore_compat_target (compat_stage)
+        compat_stage, compat_retry_at = nil, route_tick + ROUTE_CONFIRM_CHECKS
+      elseif not compat_stage and route_tick >= compat_retry_at and
+          node_generation (live_nodes, { candidate.source, candidate.capture }) then
+        compat_generation = compat_generation + 1
+        compat_stage = { mode = mode, source = candidate.source, capture = candidate.capture, upstream = compat_upstream,
+          previous_source = compat_previous_source, previous_capture = compat_previous_capture, previous_mode = previous,
+          epoch = ("%d/%d"):format (mode, compat_generation), deadline = route_tick + 12 }
+        -- Keep the staged node out of WirePlumber's automatic filter order.
+        -- The probe explicitly targets its output and its capture is pinned.
+        local source_id = live_nodes[candidate.source].id
+        if source_id then
+          compat_stage.filters, compat_stage.source_id = metadata, source_id
+          compat_stage.old_smart, compat_stage.old_smart_type = metadata:find (source_id, "filter.smart")
+          metadata:set (source_id, "filter.smart", "Spa:String:JSON", "false")
+        end
+        if defaults and live_nodes[candidate.capture].id then
+          compat_stage.defaults, compat_stage.id = defaults, live_nodes[candidate.capture].id
+          compat_stage.old_target, compat_stage.old_type = defaults:find (compat_stage.id, "target.object")
+          defaults:set (compat_stage.id, "target.object", "Spa:String", compat_upstream)
+        end
+        metadata:set (0, COMPAT_REQUEST, "Spa:String", compat_stage.epoch)
+      end
+      deferred, mode = mode, previous
+    end
+  end
+  if Settings.get_int (DEFERRED_KEY) ~= deferred then Settings.set (DEFERRED_KEY, Json.Int (deferred)) end
+  local filter = not live_pair and NS_FILTERS[mode] or nil
   local selection_changed = live_changed or (not live_pair and mode ~= requested_noise)
       or echo ~= echo_enabled or ec ~= requested_echo
   if warmth_changed or selection_changed then
@@ -984,6 +1141,11 @@ apply_all = function (recording)
   selected_ec = not bypass_filters and not bypass_echo and ec_pair and not ec_fallback
   selected_ns = not bypass_filters and (live_pair and LIVE_SOURCE
       or applied_pair and NS_FILTERS[mode] and NS_FILTERS[mode].source) or nil
+  if compat_route and compat_route.source ~= selected_ns and
+      not (policy_noise == 2 and compat_route.source == COMPAT_VALVE.source) then
+    restore_compat_target (compat_route)
+    compat_route = nil
+  end
   local passive_capture = {}
   if filter or selected_ns then
     local function prepare (source, capture)
@@ -1028,10 +1190,12 @@ apply_all = function (recording)
     if not live_filters[id] then order_overrides[id] = nil end
   end
   local enable = {}
-  -- Disable the previous route before changing its order or enabling the new one.
   for id, entry in pairs (live_filters) do
     local name = entry.name
     local enabled = node_enabled (name, mode, fallback, passive_capture, processing)
+    -- The loopback selects the prepared source directly while its old input
+    -- remains available. Retire the old filter after observing the new link.
+    enabled = enabled or (compat_stage and (name == compat_stage.source or name == compat_stage.previous_source))
     if enabled then
       enable[#enable + 1] = id
     else

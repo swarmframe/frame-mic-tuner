@@ -2666,8 +2666,7 @@ int runOverlay(const Options& options) {
     std::optional<RecordRequest> recordRequest;
     const auto recordRouteReady = [&] {
         const auto& input = state.devices.defaultInputKey;
-        if (!input.empty() && !isBuiltinMic(input)) return state.readyForVoiceCheck();
-        return state.writesDone >= captureSettingsTicket && state.readyForVoiceCheck();
+        return (!input.empty() && !isBuiltinMic(input)) || state.writesDone >= captureSettingsTicket;
     };
     const auto recordWaiting = [&] { return !recordPrepared || !recordRouteReady(); };
     if (outputSync.update(state, config, todayText())) saveNow();  // ワーカーが SteamVR を待つ間に読み終えていたとき
@@ -2741,6 +2740,10 @@ int runOverlay(const Options& options) {
         return state.devices.defaultsKnown && !key.empty() && key == outputSync.activeKey() &&
                key == state.devices.defaultOutputKey;
     };
+    const auto voiceOutputProfile = [&]() -> const OutputProfile* {
+        const auto profile = config.outputs.find(state.devices.defaultOutputKey);
+        return profile == config.outputs.end() ? nullptr : &profile->second;
+    };
     const auto writeViewed = [&](MicCommand command) {
         const NoiseMode mode = command.mode;
         command.outputKey = panel.viewedOutputKey();
@@ -2749,9 +2752,10 @@ int runOverlay(const Options& options) {
         if (ticket != 0 && kind == MicCommand::Kind::SetNoiseMode) {
             noiseSwitchTicket = ticket;
             pendingPanelNoise = mode;
+            if (vr.panelVisible()) recordPrepared = voice.prepareRecording(state, mode, true, voiceOutputProfile());
         }
-        if (ticket != 0 && ((kind == MicCommand::Kind::SetNoiseMode && !state.liveNoise) || kind == MicCommand::Kind::ApplySettings ||
-                            kind == MicCommand::Kind::SetEcho || kind == MicCommand::Kind::SetGain)) {
+        if (ticket != 0 && (kind == MicCommand::Kind::ApplySettings || kind == MicCommand::Kind::SetEcho ||
+                            kind == MicCommand::Kind::SetGain)) {
             captureSettingsTicket = ticket;
         }
         outputSync.noteWrite(ticket);
@@ -2939,6 +2943,9 @@ int runOverlay(const Options& options) {
         captureSettingsTicket = std::max(captureSettingsTicket, worker.request(MicCommand::setDefault(output, *endpoint)));
     };
     const auto panelIsVisible = [&] { return vr.panelVisible(); };
+    const auto startVoiceRecording = [&](bool quickMode, std::optional<NoiseMode> mode) {
+        return voice.startRecording(state, quickMode, panelIsVisible, mode, voiceOutputProfile());
+    };
     /**
      * パネルのボタンの操作を実行する（押したとき・一覧の中は離したとき）。
      * @param hit 押されたボタン
@@ -3019,7 +3026,7 @@ int runOverlay(const Options& options) {
                     const bool quickMode = config.tab == PanelTab::Quick;
                     const auto& input = state.devices.defaultInputKey;
                     const auto mode = isBuiltinMic(input) ? pendingPanelNoise : std::nullopt;
-                    if (!recordWaiting() && voice.startRecording(state, quickMode, panelIsVisible, mode)) break;
+                    if (!recordWaiting() && startVoiceRecording(quickMode, mode)) break;
                     voice.stopPlayback();
                     recordRequest = RecordRequest{input, state.devices.defaultOutputKey, mode,
                         noiseSwitchTicket, nowSeconds() + 6.0, quickMode};
@@ -3192,7 +3199,7 @@ int runOverlay(const Options& options) {
         const bool warmVoiceCheck = state.captureWarmReady && isBuiltinMic(input);
         if (!visible && !warmVoiceCheck) voice.cancelPreparation();
         const auto recordMode = recordRequest && recordRequest->noiseMode ? recordRequest->noiseMode : pendingPanelNoise;
-        const bool prepared = (visible || warmVoiceCheck) && voice.prepareRecording(state, recordMode);
+        const bool prepared = (visible || warmVoiceCheck) && voice.prepareRecording(state, recordMode, visible, voiceOutputProfile());
         if (prepared != recordPrepared) dirty = true;
         recordPrepared = prepared;
         if (visible && recordRequest) {
@@ -3206,7 +3213,7 @@ int runOverlay(const Options& options) {
                 recordRequest.reset();
                 dirty = true;
             } else if (!recordWaiting() && vr.panelVisible() &&
-                       voice.startRecording(state, pending.quickMode, panelIsVisible, pending.noiseMode)) {
+                       startVoiceRecording(pending.quickMode, pending.noiseMode)) {
                 recordRequest.reset();
                 dirty = true;
             }

@@ -860,3 +860,29 @@ assert (enabled ("ns_source") and protected_target (capture, stock) == stock,
     "the stock denoiser is also a valid compatibility route")
 set ("frame-mic.noise-mode", 1)
 assert (protected_target (capture, bare) == bare, "an explicit Off request permits the ordinary path")
+
+set ("frame-mic.echo-cancel", false)
+set ("frame-mic.noise-mode", 4)
+link (raw, "frame_mic_fft_v2_capture")
+link ("frame_mic_fft_v2_source", loopback)
+stores.filters[0]["frame-mic.compat-prepare-supported"] = "1"
+set ("frame-mic.noise-mode", 6)
+local compat_epoch = stores.filters[0]["frame-mic.compat-prepare"]
+assert (compat_epoch:match ("^6/") and enabled ("frame_mic_fft_v2_source") and
+    settings["frame-mic.noise-deferred"] == 6,
+    "the installed compatibility filter stays in use until its candidate has PCM")
+local compat_probe = "frame-mic-tuner-compat-health"
+add_node (compat_probe, "Stream/Input/Audio", nil, false, "frame_mic_fft_v3_source")
+local props = audio.objects[ids[compat_probe]].properties
+props["node.virtual"] = "true"
+props["frame-mic.capture-health"] = "flowing"
+props["frame-mic.capture-epoch"] = compat_epoch
+link (raw, "frame_mic_fft_v3_capture")
+link ("frame_mic_fft_v3_source", compat_probe)
+advance (250)
+assert (enabled ("frame_mic_fft_v2_source") and enabled ("frame_mic_fft_v3_source"),
+    "retain the previous compatibility filter until the public source reaches the prepared candidate")
+link ("frame_mic_fft_v3_source", loopback)
+advance (250)
+assert (not enabled ("frame_mic_fft_v2_source") and enabled ("frame_mic_fft_v3_source") and
+    stores.filters[0]["frame-mic.compat-prepare"] == "", "retire the old filter and temporary probe after the handoff")

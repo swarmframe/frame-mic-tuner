@@ -232,6 +232,7 @@ void SpectralDenoiserV2::reset() noexcept {
     popVoice_ = popPresence_ = 0;
     silent_ = 0;
     muteResumeHops_ = 0;
+    muteProfileKnown_ = false;
     position_ = 0;
     pitchSignal_.fill(0.0f);
     bassPitchSignal_.fill(0.0f);
@@ -1330,6 +1331,7 @@ void SpectralDenoiserV2::processFrame() noexcept {
         }
         if (silent_ < silenceHops_ && ++silent_ == silenceHops_) {
             if (age_ >= startupHops_) rememberMuteProfile();
+            if (muteProfileKnown_) muteResumeHops_ = startupHops_;
             resetNoiseEstimator();
         }
     } else {
@@ -1378,30 +1380,37 @@ void SpectralDenoiserV2::rememberMuteProfile() noexcept {
         muteGain_[k] = gain_[k];
         muteNoise_[bandIndex_[k]] += ambient_[k];
     }
-    muteResumeHops_ = startupHops_;
+    muteProfileKnown_ = true;
 }
 
 void SpectralDenoiserV2::applyResumeGain() noexcept {
     Bands observed {};
-    for (int k = 0; k < bins_; ++k) observed[bandIndex_[k]] += std::norm(spectrum_[k]);
     float total = 0.0f, reference = 0.0f;
-    for (size_t band = 0; band < observed.size(); ++band) {
-        total += observed[band];
+    int first = 0;
+    for (int band = 0; band < bands_; ++band) {
+        const int end = ((band + 1) * bins_ + bands_ - 1) / bands_;
+        float power = 0.0f;
+        for (int k = first; k < end; ++k) power += std::norm(spectrum_[k]);
+        observed[band] = power;
+        total += power;
         reference += muteNoise_[band];
+        first = end;
     }
     // Recall gains only for a comparable noise bed. Keep the fresh estimator
     // and its foreground protection independent of the recalled spectrum.
     const float level = total / std::max(reference, kPowerFloor);
     const float amount = confidence(level, 0.4f, 0.7f) * (1.0f - confidence(level, 1.4f, 2.0f)) *
         confidence(static_cast<float>(muteResumeHops_), 0.0f, 0.3f * startupHops_);
-    Bands recall {};
-    for (size_t band = 0; band < recall.size(); ++band) {
+    first = 0;
+    for (int band = 0; band < bands_; ++band) {
+        const int end = ((band + 1) * bins_ + bands_ - 1) / bands_;
         const float ratio = observed[band] / std::max(muteNoise_[band], kPowerFloor);
-        recall[band] = amount * (1.0f - confidence(ratio, 1.45f, 2.1f));
-    }
-    for (int k = 0; k < bins_; ++k) {
-        const float recalled = 1.0f + recall[bandIndex_[k]] * (muteGain_[k] - 1.0f);
-        spectrum_[k] *= std::max(std::min(gain_[k], recalled), floorGain_);
+        const float recall = amount * (1.0f - confidence(ratio, 1.45f, 2.1f));
+        for (int k = first; k < end; ++k) {
+            const float recalled = 1.0f + recall * (muteGain_[k] - 1.0f);
+            spectrum_[k] *= std::max(std::min(gain_[k], recalled), floorGain_);
+        }
+        first = end;
     }
 }
 

@@ -187,6 +187,7 @@ struct MicState {
     bool liveNoiseProtected = false;
     bool liveNoiseSwitching = false;
     std::optional<NoiseMode> activeLiveNoise;
+    std::string voiceTapSource;     ///< Verified Frame source before noise suppression.
     bool readyForVoiceCheck() const {
         const auto& input = devices.defaultInputKey.empty() ? devices.defaultSourceName : devices.defaultInputKey;
         const bool external = !input.empty() && !isBuiltinMic(input);

@@ -588,6 +588,14 @@ void MicWorker::run() {
     NoiseMode pendingNoiseMode = NoiseMode::Off;
     MicError pendingNoiseError = MicError::None;
     Clock::time_point nextNoiseTry = Clock::now();
+    const auto noiseSuperseded = [&](const std::string& outputKey) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return stop_ || std::any_of(queue_.begin(), queue_.end(), [&](const QueuedCommand& queued) {
+            return queued.command.outputKey == outputKey &&
+                (queued.command.kind == MicCommand::Kind::SetNoiseMode ||
+                 (queued.command.kind == MicCommand::Kind::ApplySettings && !queued.command.onlyIfChanged));
+        });
+    };
     const auto checkSteadyNode = [&] {
         if (!monitor.takeSteadyChange()) return;
         steadyNodeChanged = true;
@@ -810,13 +818,8 @@ void MicWorker::run() {
             const NsHiddenWrite hidden = hiddenNs_;
             const SteadyHiddenWrite hiddenSteady = hiddenSteady_;
             lock.unlock();
+            const auto cancelled = [&] { return noiseSuperseded(command.outputKey); };
             if (command.kind == MicCommand::Kind::SetNoiseMode) {
-                const auto cancelled = [&] {
-                    std::lock_guard<std::mutex> guard(mutex_);
-                    return stop_ || std::any_of(queue_.begin(), queue_.end(), [&](const QueuedCommand& queued) {
-                        return queued.command.kind == MicCommand::Kind::SetNoiseMode && queued.command.outputKey == command.outputKey;
-                    });
-                };
                 std::optional<NoiseMode> fallback;
                 const MicError error = writeNoiseMode(command.mode, before, false, command.steadyDb, &fallback, cancelled);
                 if (cancelled()) {
@@ -867,7 +870,13 @@ void MicWorker::run() {
                     echoOk = writeSetting(kEchoCancelKey, command.value);
                 }
                 const auto strength = command.withNsParams ? std::optional<double>{command.steadyDb} : std::nullopt;
-                const MicError noiseError = writeNoiseMode(command.mode, before, skip, strength);
+                const MicError noiseError = writeNoiseMode(command.mode, before, skip, strength, nullptr, cancelled);
+                if (cancelled()) {
+                    lock.lock();
+                    completed_ = pending.ticket;
+                    store(state_);
+                    continue;
+                }
                 if (command.withNsParams) {
                     const NsParams now = readNsParams(before.liveNoise);
                     if (now.nodeKnown) {
@@ -1123,7 +1132,13 @@ void MicWorker::run() {
             const bool sameOutput = isLiveOutput(pendingNoiseOutput, before.devices);
             if (sameOutput) {
                 const MicState settings = waitingForSchema || !before.hasNoiseSelector ? readMicSettings() : before;
-                const MicError error = writeNoiseMode(pendingNoiseMode, settings, true, strength);
+                const auto cancelled = [&] { return noiseSuperseded(pendingNoiseOutput); };
+                const MicError error = writeNoiseMode(pendingNoiseMode, settings, true, strength, nullptr, cancelled);
+                if (cancelled()) {
+                    lock.lock();
+                    nextNoiseTry = after(kApplyRetrySec);
+                    continue;
+                }
                 if (error != pendingNoiseError) {
                     fresh = readMicState(false);
                     logNoiseSelection("retry", pendingNoiseMode, fresh, error);

@@ -270,6 +270,7 @@ private:
     float frameEnergy_ = 0.0f;
     bool levelDropChecked_ = false;
     int muteResumeHops_ = 0;
+    bool muteProfileKnown_ = false;
     Bins muteGain_;
     Bands muteNoise_;
 };

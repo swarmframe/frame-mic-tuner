@@ -89,7 +89,8 @@ public:
     VoiceCheck& operator=(const VoiceCheck&) = delete;
 
     /** Prepare the stream and its recording buffer before enabling Record. */
-    bool prepareRecording(const MicState& settings, std::optional<NoiseMode> requested = {});
+    bool prepareRecording(const MicState& settings, std::optional<NoiseMode> requested = {}, bool prepareEarly = false,
+                          const OutputProfile* profile = nullptr);
     void cancelPreparation();
     void reportRecordUnavailable() { error_ = VoiceError::Record; }
 
@@ -101,7 +102,8 @@ public:
      * @return 始められたら true
      */
     bool startRecording(const MicState& settings, bool quickMode = false,
-                        const std::function<bool()>& canRecord = {}, std::optional<NoiseMode> requested = {});
+                        const std::function<bool()>& canRecord = {}, std::optional<NoiseMode> requested = {},
+                        const OutputProfile* profile = nullptr);
 
     /**
      * 録音を止めて、録った音を履歴のいちばん上に入れる（6 件目ならいちばん古いものを消す）。
@@ -155,6 +157,7 @@ public:
 
 private:
     class RecordingNoiseRoute;
+    class EarlyRecording;
     struct StreamFailure {
         const char* reason = nullptr;
         char detail[160] = {};
@@ -183,6 +186,21 @@ private:
     double recordProgressAt_ = 0.0;
     double recordDeadline_ = 0.0;
     std::unique_ptr<RecordingNoiseRoute> recordRoute_;
+    std::atomic<pw_stream*> tapStream_ {nullptr};
+    std::atomic<bool> recordFromTap_ {false};
+    std::atomic<unsigned> tapBuffers_ {0};
+    unsigned lastTapBuffers_ = 0;
+    double tapProgressAt_ = 0.0;
+    double tapRetryAt_ = 0.0;
+    std::string tapSource_;
+    std::unique_ptr<std::atomic<int16_t>[]> tapPreroll_;
+    std::atomic<size_t> tapPrerollFrames_ {0};
+    size_t tapWarmEnd_ = 0;
+    double nextEarlyPrepare_ = 0.0;
+    std::unique_ptr<EarlyRecording> earlyRecording_;
+    std::atomic<int> tapMute_ {-1};  // Unknown, unmuted, or muted on the public Frame source.
+    std::vector<uint8_t> tapMuteMask_;
+    std::unique_ptr<RecordingNoiseRoute> tapRoute_;
     std::atomic<int> levelPeak_ {0};  // Absolute PCM peak since the last UI snapshot.
     VoiceClip pending_;          ///< 録っている 1 件の設定と時刻
     std::string recordSourceName_;
@@ -204,6 +222,11 @@ private:
     bool ensureLoop();
     pw_stream* connectRecording(bool standby);  // Called with the control loop locked.
     void destroyStandbyRecording();  // Called with the control loop locked.
+    void updateRecordingTap(const std::string& target, double now);
+    void destroyRecordingTap();
+    void recordProcess(bool tap);
+    bool prepareEarlyCapture(const VoiceClip& clip, size_t historyEnd);
+    bool processEarlyCapture(size_t frames, bool finish);
     bool captureReady(NoiseMode mode, double now);  // Control loop locked.
 
     void finishRecording(const char* reason, bool failed);
@@ -213,7 +236,7 @@ private:
      * 録音のストリームのイベント（process・状態の変化。PipeWire のスレッドで呼ばれる）。
      * @return イベントの表
      */
-    static const pw_stream_events& recordEvents();
+    static const pw_stream_events& recordEvents(bool tap);
 
     /**
      * 再生のストリームのイベント（process・出し切った・状態の変化）。
@@ -227,7 +250,7 @@ private:
      * @param capture 録音なら true、再生なら false
      * @return ストリーム。失敗したら nullptr
      */
-    pw_stream* connectStream(const char* name, bool capture, bool standby = true);
+    pw_stream* connectStream(const char* name, bool capture, bool standby = true, bool tap = false);
 };
 
 /**

@@ -23,6 +23,9 @@ constexpr char kWarmKey[] = "frame-mic.capture-warm";
 constexpr char kProbeRetryKey[] = "frame-mic.capture-probe-retry";
 constexpr char kEpochKey[] = "frame-mic.capture-epoch";
 constexpr char kCaptureStatusKey[] = "frame-mic.capture-status";
+constexpr char kCompatRequest[] = "frame-mic.compat-prepare";
+constexpr char kCompatSupport[] = "frame-mic.compat-prepare-supported";
+constexpr char kCompatProbe[] = "frame-mic-tuner-compat-health";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
 constexpr unsigned kStallChecks = 4;
@@ -39,7 +42,17 @@ struct CaptureHealth {
     bool flowing = false;
     CaptureEpoch requestedEpoch {}, publishedEpoch {};
 
-    void check(const CaptureEpoch& epoch) {
+    void reset() {
+        if (stream) pw_stream_destroy(stream);
+        stream = nullptr;
+        frames.store(0, std::memory_order_relaxed);
+        lastFrames = epochStartFrames = stalled = 0;
+        health = "waiting";
+        flowing = false;
+        requestedEpoch = publishedEpoch = {};
+    }
+
+    void check(const CaptureEpoch& epoch, unsigned warmFrames = kSampleRate / 4) {
         const unsigned current = frames.load(std::memory_order_relaxed);
         const bool advanced = current != lastFrames;
         const bool epochChanged = epoch != requestedEpoch;
@@ -61,10 +74,6 @@ struct CaptureHealth {
         lastFrames = current;
         CaptureEpoch confirmed {};
         if (std::string_view(next) == "flowing" && !epochChanged && requestedEpoch[0] != '\0') {
-            // Warm the filter with fresh frames from this graph. FFT-Experimental
-            // has a longer initial adaptation and fricative protection window.
-            const unsigned warmFrames = epoch[0] == '6' && epoch[1] == '/'
-                ? kSampleRate * 5 / 4 : kSampleRate / 4;
             if (current - epochStartFrames >= warmFrames) confirmed = requestedEpoch;
         } else if (std::string_view(next) == "stalled") {
             epochStartFrames = current;
@@ -81,12 +90,13 @@ struct CaptureHealth {
 
 static_assert(std::atomic<unsigned>::is_always_lock_free);
 
-pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& listener, bool warm) {
-    auto* props = pw_properties_new(PW_KEY_NODE_NAME, "frame-mic-tuner-capture-health",
+pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& listener, bool warm,
+                              const char* target = kFrameSource, const char* name = "frame-mic-tuner-capture-health") {
+    auto* props = pw_properties_new(PW_KEY_NODE_NAME, name,
                                     PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture",
                                     PW_KEY_NODE_VIRTUAL, "true", PW_KEY_NODE_PASSIVE, warm ? "false" : "true",
                                     kWarmKey, warm ? "true" : "false",
-                                    PW_KEY_TARGET_OBJECT, kFrameSource, "node.dont-move", "true",
+                                    PW_KEY_TARGET_OBJECT, target, "node.dont-move", "true",
                                     "node.dont-fallback", "true", "state.restore-props", "false",
                                     "state.restore-target", "false", kHealthKey, "waiting", nullptr);
     if (!props) return nullptr;
@@ -138,6 +148,9 @@ struct CaptureProbe {
     uint32_t filtersId = PW_ID_ANY;
     spa_hook registryListener {}, metadataListener {}, streamListener {};
     CaptureHealth health;
+    CaptureHealth compatHealth;
+    spa_hook compatListener {};
+    CaptureEpoch compatRequested {}, compatConnected {};
     bool requestedWarm = false;
     bool runningWarm = false;
     unsigned long long requestedProbeRetry = 0;
@@ -178,7 +191,8 @@ struct CaptureProbe {
     }
 
     ~CaptureProbe() {
-        if (health.stream) pw_stream_destroy(health.stream);
+        health.reset();
+        compatHealth.reset();
         releaseMetadata();
         if (registry) {
             spa_hook_remove(&registryListener);
@@ -212,6 +226,14 @@ struct CaptureProbe {
                 }
                 if (!key || std::string_view(key) == kCaptureStatusKey)
                     probe.captureBypass = key && value && std::string_view(value) == "bypass";
+                if (!key || std::string_view(key) == kCompatRequest) {
+                    probe.compatRequested = {};
+                    const std::string_view request = value ? value : "";
+                    if (request.size() >= 3 && request.size() < probe.compatRequested.size() &&
+                        request[0] >= '2' && request[0] <= '6' && request[1] == '/') {
+                        request.copy(probe.compatRequested.data(), request.size());
+                    }
+                }
                 if (!key || std::string_view(key) == kLiveNoiseRequest) {
                     probe.liveRequest = key && value ? LiveNoiseRequest::parse(value) : LiveNoiseRequest{};
                     // During an update the previously installed tracker can
@@ -226,6 +248,7 @@ struct CaptureProbe {
             },
         };
         pw_metadata_add_listener(filters, &metadataListener, &events, this);
+        pw_metadata_set_property(filters, PW_ID_CORE, kCompatSupport, "Spa:String", "1");
     }
 
     void releaseMetadata() {
@@ -237,6 +260,7 @@ struct CaptureProbe {
         requestedWarm = false;
         requestedProbeRetry = 0;
         requestedEpoch = {};
+        compatRequested = {};
         captureBypass = false;
         liveRequest = {};
         livePublished = 0;
@@ -244,6 +268,21 @@ struct CaptureProbe {
     }
 
     void update() {
+        if (compatRequested != compatConnected) {
+            compatHealth.reset();
+            compatConnected = compatRequested;
+            constexpr const char* targets[] = {
+                "ns_source", "frame_mic_denoise_source", "frame_mic_fft_v2_source", "frame_mic_xiphrnn_source", "frame_mic_fft_v3_source",
+            };
+            if (compatConnected[0]) {
+                connectHealthProbe(core, compatHealth, compatListener, true, targets[compatConnected[0] - '2'], kCompatProbe);
+            }
+        }
+        if (compatHealth.stream) {
+            const unsigned warmFrames = compatConnected[0] == '6' ? kSampleRate * 5 / 4 :
+                compatConnected[0] == '4' ? kSampleRate * 65 / 100 : kSampleRate / 4;
+            compatHealth.check(compatConnected, warmFrames);
+        }
         if (switchNoise) {
             uint64_t frames = 0;
             uint64_t current = switchNoise(liveRequest.value, &frames);
@@ -274,12 +313,7 @@ struct CaptureProbe {
                 --retryDelay;
                 return;
             }
-            if (health.stream) pw_stream_destroy(health.stream);
-            health.frames.store(0, std::memory_order_relaxed);
-            health.lastFrames = health.epochStartFrames = health.stalled = 0;
-            health.health = "waiting";
-            health.flowing = false;
-            health.requestedEpoch = health.publishedEpoch = {};
+            health.reset();
             runningWarm = requestedWarm;
             runningProbeRetry = requestedProbeRetry;
             retryDelay = 2000 / kCheckMs;
@@ -289,7 +323,8 @@ struct CaptureProbe {
             }
         }
         if (retryDelay) --retryDelay;
-        health.check(runningWarm ? requestedEpoch : CaptureEpoch{});
+        const unsigned warmFrames = requestedEpoch[0] == '6' ? kSampleRate * 5 / 4 : kSampleRate / 4;
+        health.check(runningWarm ? requestedEpoch : CaptureEpoch{}, warmFrames);
     }
 };
 

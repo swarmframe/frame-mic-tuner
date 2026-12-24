@@ -266,7 +266,8 @@ void parseLinks(const std::string& text, MicState& state) {
         const bool fromDevice = startsWith(edge.first, kLoopbackDevicePrefix);
         if (!fromDevice && !frameRouteSource(edge.first)) continue;
         for (const auto& to : edge.second) {
-            if (to == "frame-mic-tuner-capture-health") continue;
+            if (to == "frame-mic-tuner-capture-health" || to == "frame-mic-tuner-record-tap" ||
+                to == "frame-mic-tuner-compat-health") continue;
             if (!fromDevice && (endsWith(to, "_capture") || startsWith(to, kLoopbackStreamPrefix))) continue;
             state.users.push_back(to);
         }
@@ -287,6 +288,7 @@ struct NoiseGraph {
     bool liveFilterAvailable = false;
     bool captureProtected = false;
     bool liveSwitching = false;
+    std::string voiceTapSource;
     LiveNoiseRequest liveRequest;
     LiveNoiseState liveNoise;
     std::set<std::string> recorders;
@@ -339,6 +341,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         NoiseMode noise = NoiseMode::Off;
         std::optional<RecordingEchoMode> echo = RecordingEchoMode::Off;
         bool liveNoise = false;
+        std::string_view voiceTapSource;
     };
     const auto traceInputs = [&](const auto& trace, const std::vector<Link>& incoming, FilterPath downstream,
                                  int depth, bool allowPaused = false) -> std::optional<FilterPath> {
@@ -382,6 +385,18 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
                     upstream = &found->second;
                 }
                 if (!upstream) return std::nullopt;
+                if (live || filter != NoiseMode::Off || source->name == kBuiltinLoopbackDevice) {
+                    std::string_view tapSource;
+                    for (const auto& input : *upstream) {
+                        if (!input.active && !(allowPaused && input.paused)) continue;
+                        if (!input.source || (!tapSource.empty() && tapSource != input.source->name)) {
+                            tapSource = {};
+                            break;
+                        }
+                        tapSource = input.source->name;
+                    }
+                    path.voiceTapSource = tapSource;
+                }
                 const auto traced = trace(trace, *upstream, path, depth - 1, allowPaused);
                 if (!traced) return std::nullopt;
                 path = *traced;
@@ -391,6 +406,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             } else {
                 if (commonPath->noise != path.noise || commonPath->liveNoise != path.liveNoise) return std::nullopt;
                 if (commonPath->echo != path.echo) commonPath->echo.reset();
+                if (commonPath->voiceTapSource != path.voiceTapSource) commonPath->voiceTapSource = {};
             }
         }
         return commonPath;
@@ -465,6 +481,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         const std::vector<Link> upstream {{&nodes.at(begin->second), true, false}};
         const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation);
         graph.livePath = path && path->liveNoise;
+        if (path) graph.voiceTapSource = path->voiceTapSource;
         if (graph.route == NoiseRoute::Idle && path && path->noise == mode) graph.route = NoiseRoute::Prepared;
     }
     return graph;
@@ -977,6 +994,7 @@ MicState readMicState(bool withAutostart) {
         state.liveNoise = graph.liveCapable;
         state.liveNoiseProtected = graph.captureProtected;
         state.liveNoiseSwitching = graph.liveSwitching;
+        state.voiceTapSource = graph.voiceTapSource;
         if (graph.liveNoise.active()) state.activeLiveNoise = static_cast<NoiseMode>(graph.liveNoise.active());
         state.captureWarmRequired = !graph.readable || graph.warmRequired;
         state.captureWarmReady = graph.warmReady;
@@ -1037,6 +1055,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
            a.captureWarmRequired == b.captureWarmRequired && a.captureWarmReady == b.captureWarmReady &&
            a.liveNoise == b.liveNoise && a.liveNoiseProtected == b.liveNoiseProtected &&
            a.liveNoiseSwitching == b.liveNoiseSwitching && a.activeLiveNoise == b.activeLiveNoise &&
+           a.voiceTapSource == b.voiceTapSource &&
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
            a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError &&
