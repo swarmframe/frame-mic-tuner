@@ -121,8 +121,8 @@ local function add_node (name, class, group, is_filter, target)
   if is_filter then filters:add (ids[name], node) end
   if class == "Stream/Input/Audio" then streams:add (ids[name], node) end
 end
-local function link (from, to, state)
-  links:add (to, { ["global-properties"] = { ["link.input.node"] = ids[to], ["link.output.node"] = ids[from] },
+local function link (from, to, state, key)
+  links:add (key or to, { ["global-properties"] = { ["link.input.node"] = ids[to], ["link.output.node"] = ids[from] },
     state = state or "active" })
 end
 local function enabled (name)
@@ -336,3 +336,16 @@ assert (enabled ("ns_source") and enabled ("echo_cancel_source"),
 assert (messages[#messages]:find ("noise_requested=2 noise_policy=2", 1, true)
     and messages[#messages]:find ("capture_path=linked noise_in_path=unverified echo_in_path=unverified", 1, true),
     "the current recording is connected while its stock stages are still unverified")
+
+-- Keep processing a live Frame input during overlap, then ignore its old link
+-- as soon as only the external input is active.
+link ("external-mic", "stock-recorder", "active", "new-input")
+advance (250)
+assert (enabled ("ns_source") and enabled ("echo_cancel_source"), "an active Frame channel still needs processing")
+stores.default[ids["stock-recorder"]] = { ["target.object"] = "external-mic" }
+link (mic, "stock-recorder", "paused")
+local before_switch_messages = #messages
+advance (1250)
+assert (not enabled ("eq_source") and not enabled ("ns_source") and not enabled ("echo_cancel_sink"),
+    "an old Frame link must not keep the built-in filters active after switching inputs")
+assert (#messages == before_switch_messages, "a paused Frame link must not trigger fallback on a live external input")

@@ -103,7 +103,7 @@ def stage_tracker(source, paths):
     escaped = json.dumps(str(fragment), ensure_ascii=False)[1:-1].replace("%", "%%")
     # systemctl show joins the hook arguments with spaces. Use one token to
     # identify the guard version and its exact fragment, including paths with spaces.
-    guard_id = f"frame-mic-guard-v5-{os.fsencode(fragment).hex()}"
+    guard_id = f"frame-mic-guard-v6-{os.fsencode(fragment).hex()}"
     guard_text = (source / guard.name).read_text(encoding="utf-8").replace("@GUARD_ID@", guard_id).replace(
         "@FRAGMENT@", escaped)
     script = paths["data"] / "wireplumber/scripts/frame-mic-tracker.lua"
@@ -115,9 +115,10 @@ def stage_tracker(source, paths):
         shared.wait_for_graph(tracker_install_compatible, "the Steam Frame microphone filter layout", timeout=5)
         install_integration(guard, guard_text)
         shared.systemctl("daemon-reload")
-        hooks = shared.systemctl("show", "--property=ExecStartPost,ExecStopPost", shared.WIREPLUMBER).stdout
+        phases = ("ExecStartPre", "ExecStartPost", "ExecStopPost")
+        hooks = shared.systemctl("show", f"--property={','.join(phases)}", shared.WIREPLUMBER).stdout
         properties = dict(line.split("=", 1) for line in hooks.splitlines() if "=" in line)
-        if not all(guard_id in properties.get(hook, "").split() for hook in ("ExecStartPost", "ExecStopPost")):
+        if not all(guard_id in properties.get(phase, "").split() for phase in phases):
             raise shared.OperationError(f"WirePlumber did not load the startup guard for {fragment}")
     except (shared.OperationError, OSError, ValueError) as error:
         shared.log(f"Using the SteamOS microphone tracker at the next start: {error}")

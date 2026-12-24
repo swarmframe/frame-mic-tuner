@@ -270,21 +270,23 @@ local function recording_routes (defaults)
   for id, node in pairs (nodes) do
     if node.recorder then
       local incoming = inputs[id]
-      local frame_inputs, active, other_source = {}, false, false
+      local frame_inputs, active_frame, other_source, active_other = {}, false, false, false
       for _, link in ipairs (incoming or {}) do
         if link.source then
           if link.source.frame_source then
             frame_inputs[#frame_inputs + 1] = link
-            active = active or link.active
+            active_frame = active_frame or link.active
           else
             other_source = true
+            active_other = active_other or link.active
           end
         end
       end
       local running = node.node:get_state () == "running"
-      if #frame_inputs > 0 and (active or running or frame_recorders[node.serial]) then
+      -- A paused Frame link can outlive a switch to a working external input.
+      if active_frame or (not active_other and #frame_inputs > 0 and (running or frame_recorders[node.serial])) then
         current[node.serial] = true
-        if active or running then monitored[#monitored + 1] = frame_inputs end
+        if active_frame or running then monitored[#monitored + 1] = frame_inputs end
       elseif not other_source and frame_recorders[node.serial] then
         -- Keep a previously observed Frame recorder through a relink only
         -- while its effective target still permits the Frame path.

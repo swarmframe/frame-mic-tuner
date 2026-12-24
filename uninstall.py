@@ -38,6 +38,9 @@ PLAYBACK_STATE_KEY = re.compile(
     rf"(?:Audio/Sink|Output/Audio):media\.name:{shared.APP}-play\.[0-9]+\.spatialize_filter_chain")
 WP_STATE_FILES = ("sm-settings", "default-routes", *STREAM_STATE_FILES, "default-nodes", "default-streams")
 STATE_FILE_LIMIT = 32 * 1024 * 1024
+INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
+TRACKER_PROVIDES = re.compile(r'^\s*provides = "(custom\.frame-mic-tracker\.[0-9a-f]{32})",?\s*$', re.M)
+NATIVE_TRACKER_DISABLED = re.compile(r'^\s*"steamos\.microphone-tracker"\s*=\s*"disabled"\s*,?\s*$', re.M)
 
 
 def node_name(value):
@@ -226,8 +229,16 @@ def check_native_recovery():
     shared.log("frame-mic-diag level=notice event=tracker.native_recovery_unverified")
 
 
-def tracker_load_failed(feature, invocation, pid=None):
-    if not re.fullmatch(r"[0-9a-f]{32}", invocation) or (pid is not None and not re.fullmatch(r"[0-9]+", pid)):
+def remember_tracker_start(fragment, runtime, invocation):
+    if not INVOCATION_ID.fullmatch(invocation) or not fragment.is_file() or (runtime / "native.env").exists():
+        return
+    policy = fragment.read_text(encoding="utf-8")
+    if TRACKER_PROVIDES.search(policy) and NATIVE_TRACKER_DISABLED.search(policy):
+        shared.atomic_write(runtime / "tracker-start", f"{invocation}\n{policy}")
+
+
+def tracker_load_failed(feature, invocation, pid=None, *, disabled_native_tracker=False):
+    if not INVOCATION_ID.fullmatch(invocation) or (pid is not None and not re.fullmatch(r"[0-9]+", pid)):
         return False
     # MAINPID is gone after a fatal startup. Use journal identity fields and the
     # exact per-release component name to attribute the error to this invocation.
@@ -236,12 +247,19 @@ def tracker_load_failed(feature, invocation, pid=None):
                          f"_SYSTEMD_USER_UNIT={shared.WIREPLUMBER}", f"_SYSTEMD_INVOCATION_ID={invocation}",
                          process, timeout=2)
     component = rf"'{re.escape(feature)} \[script/lua: [^\n]+?\]'"
-    return re.search(
+    if re.search(
         rf"(?:optional component {component} failed to load:|"
         rf"skipping component {component} because some of its dependencies were not loaded|"
         rf"failed to load (?:required )?component {component}(?::| \(required by )|"
         rf"(?:no component provides '[^'\n]+'|component '[^'\n]+' is disabled), required by {component})",
         journal.stdout,
+    ):
+        return True
+    # This fatal error names Valve's feature instead of the custom component.
+    return disabled_native_tracker and re.search(
+        r"^failed to load components: component 'steamos\.microphone-tracker(?: \[[^'\n]+\])?'"
+        r" is disabled, required by\b",
+        journal.stdout, re.M,
     ) is not None
 
 
@@ -255,7 +273,7 @@ def guard_tracker(home, fragment, runtime, *, after_failure=False):
     if (runtime / "native.env").exists() or not fragment.is_file():
         return False
     policy = fragment.read_text(encoding="utf-8")
-    marker = re.search(r'^\s*provides = "(custom\.frame-mic-tracker\.[0-9a-f]{32})",?\s*$', policy, re.M)
+    marker = TRACKER_PROVIDES.search(policy)
     if not marker:
         return False
     if not after_failure:
@@ -264,11 +282,22 @@ def guard_tracker(home, fragment, runtime, *, after_failure=False):
             return False
         except (shared.OperationError, ValueError) as error:
             shared.log(f"frame-mic-diag level=warning event=tracker.start_unverified detail={error}")
+    invocation = os.environ.get("INVOCATION_ID", "")
+    disabled_native_tracker = False
+    if after_failure and NATIVE_TRACKER_DISABLED.search(policy):
+        try:
+            started = (runtime / "tracker-start").read_text(encoding="utf-8")
+            disabled_native_tracker = started == f"{invocation}\n{policy}"
+        except (OSError, UnicodeError):
+            pass
     pid = None if after_failure else os.environ.get("MAINPID", "")
-    if not tracker_load_failed(marker[1], os.environ.get("INVOCATION_ID", ""), pid):
+    if not tracker_load_failed(marker[1], invocation, pid, disabled_native_tracker=disabled_native_tracker):
         return False
-    with shared.operation_lock(home):
-        if pending.exists() or not fragment.is_file() or fragment.read_text(encoding="utf-8") != policy:
+    # A preference write can briefly hold the lock. Bound the wait because an
+    # installer may itself be waiting on a service ordered after WirePlumber.
+    with shared.operation_lock(home, wait=2):
+        if (pending.exists() or (runtime / "native.env").exists()
+                or not fragment.is_file() or fragment.read_text(encoding="utf-8") != policy):
             return False
         pending.touch()
         try:
@@ -1122,6 +1151,7 @@ def main():
     modes.add_argument("--record-config", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-started", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-native", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--guard-tracker-before-start", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--guard-tracker", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--guard-tracker-after-failure", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--stage-native-config", nargs=2, type=Path, help=argparse.SUPPRESS)
@@ -1130,8 +1160,11 @@ def main():
     args = parser.parse_args()
     home, current, state_path = shared.user_paths()
 
-    if guard_paths := args.guard_tracker or args.guard_tracker_after_failure:
+    if guard_paths := args.guard_tracker_before_start or args.guard_tracker or args.guard_tracker_after_failure:
         try:
+            if args.guard_tracker_before_start:
+                remember_tracker_start(*guard_paths, os.environ.get("INVOCATION_ID", ""))
+                return 0
             after_failure = args.guard_tracker_after_failure is not None
             staged = guard_tracker(home, *guard_paths, after_failure=after_failure)
             return 42 if staged and not after_failure else 0

@@ -397,10 +397,17 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             }
             continue;
         }
-        const bool recordsFrame = std::any_of(links.begin(), links.end(), [](const Link& link) {
-            return link.source && !captureForSource(link.source->name).empty();
+        const bool hasActiveInput = std::any_of(links.begin(), links.end(), [](const Link& link) {
+            return link.active && link.source;
         });
-        if (!recordsFrame) continue;
+        const bool recordsFrame = std::any_of(links.begin(), links.end(), [hasActiveInput](const Link& link) {
+            return (link.active || !hasActiveInput) && link.source && !captureForSource(link.source->name).empty();
+        });
+        if (!recordsFrame) {
+            // An active input elsewhere means this recorder is no longer waiting for Frame.
+            if (hasActiveInput) graph.recorders.erase(recorder.identity);
+            continue;
+        }
         graph.frameRecorders.insert(recorder.identity);
         const auto path = traceInputs(traceInputs, links, {}, kMaxStages);
         verified |= path && path->noise == mode;

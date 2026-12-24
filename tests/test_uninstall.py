@@ -413,7 +413,7 @@ with open(sys.argv[1], "r+b") as source:
     def test_systemd_guard_only_fails_after_successful_recovery_staging(self):
         guard = Path(removal.__file__).parent / "contrib/wireplumber" / Path(shared.TRACKER_GUARD).name
         hooks = dict(line.split("=:", 1) for line in guard.read_text().splitlines() if line.startswith("Exec"))
-        self.assertEqual(set(hooks), {"ExecStartPost", "ExecStopPost"})
+        self.assertEqual(set(hooks), {"ExecStartPre", "ExecStartPost", "ExecStopPost"})
         helper = self.write(self.home / "startup-check.py",
                             "import os, sys\nprint(sys.argv[1])\nraise SystemExit(int(os.environ['CHECK_RESULT']))\n")
 
@@ -424,6 +424,9 @@ with open(sys.argv[1], "r+b") as source:
             argv[4:] = (str(helper), str(self.dropin), str(self.home / "run"))
             return subprocess.run(argv, env={**os.environ, **env}, capture_output=True, text=True)
 
+        starting = run_hook("ExecStartPre", CHECK_RESULT="2")
+        self.assertEqual(starting.returncode, 0)
+        self.assertEqual(starting.stdout.strip(), "--guard-tracker-before-start")
         for result, expected in ((0, 0), (1, 0), (2, 0), (42, 1)):
             with self.subTest(result=result):
                 self.assertEqual(run_hook("ExecStartPost", CHECK_RESULT=str(result)).returncode, expected)
@@ -503,6 +506,65 @@ with open(sys.argv[1], "r+b") as source:
             journal.assert_not_called()
             self.assertTrue((runtime / "native-pending").is_file())
 
+    def test_guard_recovers_when_the_policy_disables_a_required_native_tracker(self):
+        runtime = self.home / "run"
+        runtime.mkdir()
+        source = Path(removal.__file__).parent / "contrib/wireplumber" / self.dropin.name
+        policy = source.read_text().replace("@POLICY_ID@", "a" * 32).replace("@SCRIPT_PATH@", "/tracker.lua")
+        invocation = "b" * 32
+        failure = ("failed to load components: component 'steamos.microphone-tracker [virtual]'"
+                   " is disabled, required by \n")
+        self.write(self.dropin, policy)
+        with patch.dict(os.environ, {"INVOCATION_ID": invocation}), \
+                patch.object(shared, "run", return_value=SimpleNamespace(stdout=failure)) as journal:
+            self.assertFalse(removal.guard_tracker(self.home, self.dropin, runtime, after_failure=True))
+            removal.remember_tracker_start(self.dropin, runtime, "c" * 32)
+            self.assertFalse(removal.guard_tracker(self.home, self.dropin, runtime, after_failure=True))
+
+            removal.remember_tracker_start(self.dropin, runtime, invocation)
+            self.write(self.dropin, policy + "# Replaced after startup\n")
+            self.assertFalse(removal.guard_tracker(self.home, self.dropin, runtime, after_failure=True))
+            self.assertTrue(self.dropin.is_file())
+
+            self.write(self.dropin, policy)
+            journal.return_value.stdout = failure.replace("steamos.microphone-tracker", "other.feature")
+            self.assertFalse(removal.guard_tracker(self.home, self.dropin, runtime, after_failure=True))
+            journal.return_value.stdout = failure
+            self.assertTrue(removal.guard_tracker(self.home, self.dropin, runtime, after_failure=True))
+            self.assertFalse(self.dropin.exists())
+            self.assertTrue((runtime / "native-pending").is_file())
+
+    def test_guard_waits_for_the_operation_lock_and_rechecks_the_policy(self):
+        runtime = self.home / "run"
+        runtime.mkdir()
+        policy = f'provides = "{shared.TRACKER_FEATURE}.{"a" * 32}",\n'
+        replacement = policy.replace("a" * 32, "b" * 32)
+        lock = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, lock)
+
+        for changed in (True, False):
+            with self.subTest(changed=changed):
+                self.write(self.dropin, policy)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+
+                def release_lock(_):
+                    if changed:
+                        self.write(self.dropin, replacement)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+                sleep = Mock(side_effect=release_lock)
+                clock = SimpleNamespace(monotonic=shared.time.monotonic, sleep=sleep)
+                with patch.object(shared, "time", clock), \
+                        patch.object(removal, "tracker_load_failed", return_value=True):
+                    staged = removal.guard_tracker(self.home, self.dropin, runtime, after_failure=True)
+                sleep.assert_called_once()
+                self.assertEqual(staged, not changed)
+                if changed:
+                    self.assertEqual(self.dropin.read_text(), replacement)
+                else:
+                    self.assertFalse(self.dropin.exists())
+                self.assertEqual((runtime / "native-pending").exists(), not changed)
+
     def test_startup_guard_can_bypass_a_fragment_in_a_read_only_config(self):
         runtime = self.home / "run"
         runtime.mkdir()
@@ -535,23 +597,26 @@ with open(sys.argv[1], "r+b") as source:
         native_tracker = self.write(self.home / "valve.lua", "Valve tracker\n")
         paths = {**self.paths, "config": self.home / "new config"}
         fragment = shared.wp_dropin(paths["config"])
-        guard_id = f"frame-mic-guard-v5-{os.fsencode(fragment).hex()}"
+        guard_id = f"frame-mic-guard-v6-{os.fsencode(fragment).hex()}"
         hook = f"{{ path=/usr/bin/bash ; argv[]=/usr/bin/bash -c script {guard_id} arg ; }}"
+        phases = ("ExecStartPre", "ExecStartPost", "ExecStopPost")
+        loaded = "\n".join(f"{phase}={hook}" for phase in phases)
         with patch.object(installer, "VALVE_TRACKER", native_tracker):
-            for loaded in ("", f"ExecStartPost=frame-mic-guard-v4-{os.fsencode(fragment).hex()}",
-                           f"ExecStartPost={hook}\nExecStopPost=frame-mic-guard-v5-{os.fsencode(self.dropin).hex()}",
-                           f"ExecStopPost={hook}"):
-                with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=loaded)):
+            old_guard = f"frame-mic-guard-v5-{os.fsencode(fragment).hex()}"
+            wrong_path = f"frame-mic-guard-v6-{os.fsencode(self.dropin).hex()}"
+            invalid = ("", loaded.replace(guard_id, old_guard), loaded.replace(guard_id, wrong_path),
+                       *("\n".join(f"{other}={hook}" for other in phases if other != phase) for phase in phases))
+            for properties in invalid:
+                with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=properties)):
                     self.assertEqual(installer.stage_tracker(source, paths), shared.NATIVE_POLICY)
 
-            loaded = f"ExecStartPost={hook}\nExecStopPost={hook}\n"
             with patch.object(shared, "systemctl", return_value=SimpleNamespace(stdout=loaded)):
                 first = installer.stage_tracker(source, paths)
                 second = installer.stage_tracker(source, paths)
                 self.assertRegex(first, r'provides = "custom\.frame-mic-tracker\.[0-9a-f]{32}",')
                 self.assertNotEqual(first, second)
             guard_text = (paths["config"] / shared.TRACKER_GUARD).read_text()
-            self.assertEqual(guard_text.count(guard_id), 2)
+            self.assertEqual(guard_text.count(guard_id), 3)
             self.assertIn(f'"{fragment}"', guard_text)
 
             with patch.object(shared, "wait_for_graph", side_effect=shared.OperationError("Incompatible")):
@@ -587,12 +652,12 @@ with open(sys.argv[1], "r+b") as source:
         self.install_graph[3]["info"]["props"]["node.name"] = shared.FRAME_MIC
         self.install_graph.append({"info": {"props": {"node.name": "dsp_source",
                                                      "steamos.mic_filter": True, "filter.smart": True}}})
-        guard_id = f"frame-mic-guard-v5-{os.fsencode(self.dropin).hex()}"
+        guard_id = f"frame-mic-guard-v6-{os.fsencode(self.dropin).hex()}"
 
         def systemctl(*args, **kwargs):
-            if args == ("show", "--property=ExecStartPost,ExecStopPost", shared.WIREPLUMBER):
+            if args == ("show", "--property=ExecStartPre,ExecStartPost,ExecStopPost", shared.WIREPLUMBER):
                 hook = f"{{ argv[]=/usr/bin/bash -c script {guard_id} arg ; }}"
-                return SimpleNamespace(stdout=f"ExecStartPost={hook}\nExecStopPost={hook}\n")
+                return SimpleNamespace(stdout=f"ExecStartPre={hook}\nExecStartPost={hook}\nExecStopPost={hook}\n")
             return self.fake_systemctl(*args, **kwargs)
 
         def run(*args, **kwargs):

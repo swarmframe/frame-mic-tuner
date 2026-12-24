@@ -1520,6 +1520,9 @@ int runSelfTest() {
                    NoiseRoute::Unfiltered);
         expect("XiphRNN: an unrelated external recording leaves the Frame route idle",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + link(9, 4) + "]") == NoiseRoute::Idle);
+        expect("XiphRNN: a paused Frame link does not count after a live switch to USB",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + otherSources + runningRecorder +
+                   link(3, 15, "paused") + link(9, 15) + "]") == NoiseRoute::Idle);
         const std::string fftFilter = R"json(,
             {"id":11,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_fft_v2_capture"}}},
             {"id":12,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_fft_v2_source"}}})json";
