@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 (2026-12-24)
+
+- **Try stronger fan noise reduction.** In **Advanced Mode**, open **Noise filter** and choose **FFT-Experimental**. This preview can cut off the start of a whisper or make quiet, low voices harder to hear.
+
 ## 0.6.0 (2026-12-24)
 
 - **Less high-pitched background noise.** **FFT-v2** now quiets steady whines, even while you speak softly.
