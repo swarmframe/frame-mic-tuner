@@ -1082,23 +1082,33 @@ void checkFftColoredNoiseStep(const char* v2) {
     }
 }
 
-void checkFftSoftVoiceDetail(const char* plugin) {
-    constexpr double start = 2.0;
-    constexpr double duration = 1.55;
-    auto background = whiteNoise(5 * kRate, 1.0f, 8);
+Audio softVoiceBackground(std::size_t samples, unsigned seed) {
+    auto background = whiteNoise(samples, 1.0f, seed);
     shapeNoise(background, 680);
     setRms(background, 0.00007f);
-    const auto hiss = whiteNoise(background.size(), 0.00001f, 65);
-    auto room = whiteNoise(background.size(), 1.0f, 146);
+    const auto hiss = whiteNoise(samples, 0.00001f, seed + 57);
+    auto room = whiteNoise(samples, 1.0f, seed + 138);
     shapeNoise(room, 550, true);
     shapeNoise(room, 2100);
     setRms(room, 0.00002f);
     for (std::size_t i = 0; i < background.size(); ++i) background[i] += hiss[i] + room[i];
-    auto detail = whiteNoise(background.size(), 1.0f, 11);
+    return background;
+}
+
+Audio softVoiceUpperBands(std::size_t samples, unsigned seed) {
+    auto detail = whiteNoise(samples, 1.0f, seed);
     shapeNoise(detail, 3100, true);
     shapeNoise(detail, 3100, true);
     shapeNoise(detail, 8500);
     setRms(detail, 0.0001f);
+    return detail;
+}
+
+void checkFftSoftVoiceDetail(const char* plugin) {
+    constexpr double start = 2.0;
+    constexpr double duration = 1.55;
+    const auto background = softVoiceBackground(5 * kRate, 8);
+    auto detail = softVoiceUpperBands(background.size(), 11);
     auto mix = background;
     double phase = 0;
     for (int i = 0; i < duration * kRate; ++i) {
@@ -1116,6 +1126,157 @@ void checkFftSoftVoiceDetail(const char* plugin) {
             "filter learned the upper-band detail of a sustained soft voice as noise");
     require(level(background, output, 4.2, 4.8) < -12,
             "filter left the background open after a soft voice");
+}
+
+void checkFftForegroundAdaptation(const char* plugin, bool report) {
+    constexpr double starts[] = {2.0, 4.65, 7.3, 10.0};
+    constexpr double target = starts[3];
+    constexpr double duration = 1.55;
+    constexpr int samples = 13 * kRate;
+
+    for (unsigned seed : {8, 1042, 8051}) {
+        const auto background = softVoiceBackground(samples, seed);
+        const auto detail = softVoiceUpperBands(samples, seed + 3);
+        for (double vocalLevel : {0.0002, 0.0008, 0.0}) {
+            auto trained = background;
+            auto cold = background;
+            Audio reference(samples);
+            for (double start : starts) {
+                double phase = 0;
+                for (int i = 0; i < duration * kRate; ++i) {
+                    const double time = static_cast<double>(i) / kRate;
+                    const double attack = vocalLevel == 0 ? 0.27 : 0.025;
+                    const double envelope = std::min({1.0, time / attack, (duration - time) / 0.23});
+                    const double modulation = 1.0 + 0.10 * std::sin(2 * kPi * 3.7 * time);
+                    const double pitch = 128.0 + seed % 21 + (start == target ? 5.0 : 0.0);
+                    phase += 2 * kPi * (pitch + 8 * std::sin(2 * kPi * 3 * time)) / kRate;
+                    const int sample = static_cast<int>(start * kRate) + i;
+                    reference[sample] = detail[sample] * envelope * modulation;
+                    const auto foreground = reference[sample] + vocalLevel * envelope * modulation *
+                        (std::sin(phase) + 0.42 * std::sin(2 * phase) +
+                         0.37 * std::sin(3 * phase) + 0.15 * std::sin(5 * phase));
+                    trained[sample] += foreground;
+                    if (start == target) cold[sample] += foreground;
+                }
+            }
+            const auto untrained = process(plugin, cold, 513);
+            const auto learned = process(plugin, trained, 513);
+            const double coldDetail = level(reference, untrained, target + 0.62, target + 1.22, true);
+            const double learnedDetail = level(reference, learned, target + 0.62, target + 1.22, true);
+            const double tail = level(background, learned, target + 2.1, target + 2.7);
+            if (report) {
+                const char* scene = vocalLevel == 0 ? "breath" : (vocalLevel < 0.0008 ? "very_soft" : "soft");
+                std::printf("%s,%u,%.3f,%.3f,%.3f\n", scene, seed, coldDetail, learnedDetail, tail);
+            } else {
+                require(tail < -12, "foreground learning raised the background after the phrase");
+                if (vocalLevel == 0.0002) {
+                    require(learnedDetail > -3 && learnedDetail > coldDetail + 2,
+                            "separate weak phrases did not improve preservation of a new phrase");
+                    require(process(plugin, cold, 137, 20, kRate, true, &trained).audio == untrained.audio,
+                            "foreground learning leaked across activation or depended on chunk size");
+                }
+                if (vocalLevel == 0.0008) {
+                    require(coldDetail > -3, "a new quiet voice lost its upper-band detail");
+                }
+                if (vocalLevel == 0) {
+                    require(learnedDetail > -3 && learnedDetail > coldDetail + 2,
+                            "separate unvoiced breaths did not improve preservation of a new breath");
+                }
+            }
+            if (vocalLevel == 0.0002 && seed == 8) {
+                constexpr int insertAt = 9.4 * kRate;
+                constexpr int mute = 3.3 * kRate;
+                constexpr int preRoll = kRate;
+                constexpr double resumeTarget = target + (mute + preRoll) / static_cast<double>(kRate);
+                const auto insertMute = [&](const Audio& audio) {
+                    Audio resumed(audio.begin(), audio.begin() + insertAt);
+                    resumed.resize(insertAt + mute);
+                    resumed.insert(resumed.end(), audio.begin(), audio.begin() + preRoll);
+                    resumed.insert(resumed.end(), audio.begin() + insertAt, audio.end());
+                    return resumed;
+                };
+                const auto coldResume = process(plugin, insertMute(cold), 513);
+                const auto trainedResume = process(plugin, insertMute(trained), 513);
+                const auto resumedReference = insertMute(reference);
+                const double before = level(resumedReference, coldResume, resumeTarget + 0.62, resumeTarget + 1.22, true);
+                const double after = level(resumedReference, trainedResume, resumeTarget + 0.62, resumeTarget + 1.22, true);
+                const double resumedTail = level(insertMute(background), trainedResume, resumeTarget + 2.1, resumeTarget + 2.7);
+                if (report) {
+                    std::printf("speech_after_mute,%u,%.3f,%.3f,%.3f\n", seed, before, after, resumedTail);
+                } else {
+                    require(after > before + 2 && resumedTail < -12, "digital mute erased foreground learning");
+                }
+            }
+        }
+    }
+}
+
+void checkFftRecurringNoise(const char* plugin, bool report) {
+    constexpr double starts[] = {2.0, 7.4, 12.8};
+    constexpr double target = starts[2];
+    constexpr double duration = 3.2;
+    constexpr int samples = 18 * kRate;
+
+    for (unsigned seed : {52, 225, 877}) {
+        const auto background = whiteNoise(samples, 0.002f, seed);
+        auto air = whiteNoise(samples, 1.0f, seed + 42);
+        shapeNoise(air, 3200, true);
+        shapeNoise(air, 5100);
+        setRms(air, 0.006f);
+        for (bool ramp : {false, true}) {
+            auto trained = background;
+            auto cold = background;
+            for (double start : starts) {
+                for (int i = 0; i < duration * kRate; ++i) {
+                    const double time = static_cast<double>(i) / kRate;
+                    const double envelope = ramp ? std::min(1.0, time / 0.35) : 1.0;
+                    const int sample = static_cast<int>(start * kRate) + i;
+                    trained[sample] += envelope * air[sample];
+                    if (start == target) cold[sample] += envelope * air[sample];
+                }
+            }
+            const auto untrained = process(plugin, cold, 513);
+            const auto learned = process(plugin, trained, 513);
+            const double first = level(cold, untrained, target + 0.30, target + 0.58);
+            const double again = level(cold, learned, target + 0.30, target + 0.58);
+            const double coldSettled = level(cold, untrained, target + 1.25, target + 2.8);
+            const double settled = level(cold, learned, target + 1.25, target + 2.8);
+            if (report) {
+                std::printf("%s,%u,%.3f,%.3f,%.3f\n",
+                            ramp ? "noise_ramp" : "noise_step", seed,
+                            ramp ? coldSettled : first, ramp ? settled : again, settled);
+            } else {
+                require(again <= first + 1 && settled < -9, "repeated noise was treated as foreground");
+                require(ramp ? settled < coldSettled - 2 : again < first - 2,
+                        "confirmed noise history did not improve adaptation to a return");
+            }
+
+            if (ramp) continue;
+            Audio voice(samples);
+            double phase = 0;
+            for (int i = static_cast<int>((target + 0.1) * kRate); i < (target + 2.4) * kRate; ++i) {
+                const double time = static_cast<double>(i) / kRate - target - 0.1;
+                const double envelope = std::min({1.0, time / 0.04, (2.3 - time) / 0.19});
+                phase += 2 * kPi * (132 + 11 * std::sin(2 * kPi * 2.7 * time)) / kRate;
+                for (int harmonic = 1; harmonic <= 7; ++harmonic) {
+                    voice[i] += 0.003 * envelope * std::sin(harmonic * phase) / harmonic;
+                }
+                cold[i] += voice[i];
+                trained[i] += voice[i];
+            }
+            const auto coldOverlap = process(plugin, cold, 513);
+            const auto trainedOverlap = process(plugin, trained, 513);
+            const double coldVoice = level(voice, coldOverlap, target + 0.25, target + 1.7, true);
+            const double trainedVoice = level(voice, trainedOverlap, target + 0.25, target + 1.7, true);
+            const double afterVoice = level(cold, trainedOverlap, target + 2.5, target + 3.0);
+            if (report) {
+                std::printf("noise_over_voice,%u,%.3f,%.3f,%.3f\n", seed, coldVoice, trainedVoice, afterVoice);
+            } else {
+                require(trainedVoice > -5 && trainedVoice > coldVoice - 0.5 && afterVoice < -9,
+                        "noise memory damaged overlapping voice or stopped tracking after it");
+            }
+        }
+    }
 }
 
 void checkFftWeakOnset(const char* v2) {
@@ -1221,6 +1382,14 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::strcmp(argv[1], "--noise-memory") == 0) {
             checkBriefProfile(argv[2]);
             checkNoiseMemory(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && (std::strcmp(argv[1], "--fft-v2-adaptation") == 0 ||
+                          std::strcmp(argv[1], "--fft-v2-benchmark") == 0)) {
+            const bool report = std::strcmp(argv[1], "--fft-v2-benchmark") == 0;
+            if (report) std::puts("scene,seed,cold_db,trained_db,steady_background_db");
+            checkFftForegroundAdaptation(argv[2], report);
+            checkFftRecurringNoise(argv[2], report);
             return 0;
         }
         checkFft(argv[1], argv[2]);

@@ -29,9 +29,34 @@ private:
     using Bands = std::array<float, kMaxBands>;
     using BandFlags = std::array<bool, kMaxBands>;
 
-    struct UnvoicedBand {
+    struct LevelProfile {
+        float lift = 0;
+        float rise = 0;
+        int observations = 0;
+        int remaining = 0;
+
+        void tick() noexcept;
+        void observe(float peak, float riseShape, int lifetime) noexcept;
+        bool resembles(float peak, float riseShape) const noexcept;
+    };
+
+    struct BandActivity {
         int hold = 0;
         int age = 0;
+        int duration = 0;
+        int quietHops = 0;
+        float startFloor = 0;
+        float earlyLift = 0;
+        float peakLift = 0;
+        bool voiced = false;
+        bool noiseChange = false;
+        bool localNoiseConfirmed = false;
+        LevelProfile voice;
+        LevelProfile breath;
+        LevelProfile noise;
+
+        void clearEpisode() noexcept;
+        float riseShape() const noexcept;
     };
 
     struct CoherentBin {
@@ -97,9 +122,11 @@ private:
     bool hasVoicedPitch(float power) const noexcept;
     bool hasBassPitch(float power) const noexcept;
     bool hasPitchBandEnergy(float power, float cutoff) const noexcept;
+    void trackUpperBandEpisode(BandActivity& activity, double level, double background, float lift) noexcept;
     BandFlags protectUnvoicedBands(const std::array<double, kMaxBins>& prefix) noexcept;
     void adaptNoiseBands(const Bins& tone, float power, const BandFlags& protectedBands) noexcept;
-    float noiseFloorAt(int bin) const noexcept;
+    int protectedPitchBins() const noexcept;
+    float noiseFloorAt(int bin, int protectedBins) const noexcept;
     void suppressStationarySubBass(Bins& stationary) noexcept;
     void trackRumbleTone() noexcept;
     void removeRumbleTone() noexcept;
@@ -125,6 +152,7 @@ private:
     int localStepHops_;
     int unvoicedHoldHops_;
     int unvoicedMaxHops_;
+    int foregroundMemoryHops_;
     int transientSamples_;
     int popUnit_;
     int popCenter_ = 0;
@@ -142,6 +170,8 @@ private:
     int coherentDelay_;
     int numNoiseBands_ = 0;
     int detailRadius_;
+    int pitchProtectionBin_;
+    int bassProtectionBin_;
     float smoothStep_;
     float shortPowerStep_;
     float ambientStep_;
@@ -189,7 +219,7 @@ private:
     Bands bandBaseline_;
     std::array<int, kMaxBands + 1> noiseBandEdges_;
     std::array<int, kMaxBands> localRiseHops_;
-    std::array<UnvoicedBand, kMaxBands> unvoicedBands_;
+    std::array<BandActivity, kMaxBands> unvoicedBands_;
     std::array<float, kPitchSamples> pitchSignal_;
     std::array<float, kBassPitchSamples> bassPitchSignal_;
     std::array<float, kBassPitchSamples> rumbleWindow_;
