@@ -13,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,8 +24,10 @@ constexpr char kWarmKey[] = "frame-mic.capture-warm";
 constexpr char kProbeRetryKey[] = "frame-mic.capture-probe-retry";
 constexpr char kEpochKey[] = "frame-mic.capture-epoch";
 constexpr char kCaptureStatusKey[] = "frame-mic.capture-status";
+constexpr char kLiveInPath[] = "frame-mic.live-noise-in-path";
 constexpr char kCompatRequest[] = "frame-mic.compat-prepare";
 constexpr char kCompatSupport[] = "frame-mic.compat-prepare-supported";
+constexpr char kLivePrepareSupport[] = "frame-mic.live-prepare-supported";
 constexpr char kCompatProbe[] = "frame-mic-tuner-compat-health";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
@@ -165,6 +168,7 @@ struct CaptureProbe {
     unsigned dspStallChecks = 0;
     bool dspStalled = false;
     bool captureBypass = false;
+    std::optional<bool> liveInPath;
 
     explicit CaptureProbe(pw_core* connection)
         : core(connection), registry(pw_core_get_registry(core, PW_VERSION_REGISTRY, 0)) {
@@ -226,11 +230,15 @@ struct CaptureProbe {
                 }
                 if (!key || std::string_view(key) == kCaptureStatusKey)
                     probe.captureBypass = key && value && std::string_view(value) == "bypass";
+                if (!key || std::string_view(key) == kLiveInPath) {
+                    probe.liveInPath.reset();
+                    if (key && value) probe.liveInPath = std::string_view(value) == "true";
+                }
                 if (!key || std::string_view(key) == kCompatRequest) {
                     probe.compatRequested = {};
                     const std::string_view request = value ? value : "";
-                    if (request.size() >= 3 && request.size() < probe.compatRequested.size() &&
-                        request[0] >= '2' && request[0] <= '6' && request[1] == '/') {
+                    if (request.size() >= 3 && request.size() < probe.compatRequested.size() && request[1] == '/' &&
+                        ((request[0] >= '2' && request[0] <= '6') || request[0] == 'L')) {
                         request.copy(probe.compatRequested.data(), request.size());
                     }
                 }
@@ -249,6 +257,7 @@ struct CaptureProbe {
         };
         pw_metadata_add_listener(filters, &metadataListener, &events, this);
         pw_metadata_set_property(filters, PW_ID_CORE, kCompatSupport, "Spa:String", "1");
+        if (switchNoise) pw_metadata_set_property(filters, PW_ID_CORE, kLivePrepareSupport, "Spa:String", "1");
     }
 
     void releaseMetadata() {
@@ -262,6 +271,7 @@ struct CaptureProbe {
         requestedEpoch = {};
         compatRequested = {};
         captureBypass = false;
+        liveInPath.reset();
         liveRequest = {};
         livePublished = 0;
         if (switchNoise) switchNoise(0, nullptr);
@@ -275,7 +285,8 @@ struct CaptureProbe {
                 "ns_source", "frame_mic_denoise_source", "frame_mic_fft_v2_source", "frame_mic_xiphrnn_source", "frame_mic_fft_v3_source",
             };
             if (compatConnected[0]) {
-                connectHealthProbe(core, compatHealth, compatListener, true, targets[compatConnected[0] - '2'], kCompatProbe);
+                const char* target = compatConnected[0] == 'L' ? kLiveNoiseSource : targets[compatConnected[0] - '2'];
+                connectHealthProbe(core, compatHealth, compatListener, true, target, kCompatProbe);
             }
         }
         if (compatHealth.stream) {
@@ -290,7 +301,7 @@ struct CaptureProbe {
             // Once the DSP has run, probe replacement must not restart its timer.
             const bool established = lastDspFrames != 0 ||
                 (requestedEpoch[0] && requestedEpoch == health.publishedEpoch);
-            if (liveRequest.value && requestedWarm && !captureBypass && established &&
+            if (liveRequest.value && requestedWarm && liveInPath.value_or(!captureBypass) && established &&
                 LiveNoiseState{current}.available(1) && frames == lastDspFrames) {
                 ++dspStallChecks;
             } else {

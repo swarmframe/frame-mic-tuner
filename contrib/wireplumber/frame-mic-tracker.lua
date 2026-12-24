@@ -44,6 +44,7 @@ local LIVE_CAPTURE = "frame_mic_live_noise_capture"
 local LIVE_FILTER = "frame-mic-tuner-live-noise"
 local LIVE_REQUEST = "frame-mic.live-noise-request"
 local LIVE_STATE = "frame-mic.live-noise-state"
+local LIVE_IN_PATH = "frame-mic.live-noise-in-path"
 local SILENCE_SOURCE = "frame_mic_protected_silence"
 watched_nodes[LIVE_SOURCE], watched_nodes[LIVE_CAPTURE] = true, true
 for mode, filter in pairs (NS_FILTERS) do
@@ -62,6 +63,7 @@ local bypass_filters = false
 local COMPAT_REQUEST = "frame-mic.compat-prepare"
 local COMPAT_SUPPORT = "frame-mic.compat-prepare-supported"
 local COMPAT_PROBE = "frame-mic-tuner-compat-health"
+local LIVE_PREPARE_SUPPORT = "frame-mic.live-prepare-supported"
 local COMPAT_VALVE = { source = "ns_source", capture = "ns_capture" }
 local compat_stage, compat_route
 local compat_generation, compat_retry_at = 0, 0
@@ -108,11 +110,14 @@ SimpleEventHook {
         return
       end
     end
-    local public_target = compat_stage and not compat_stage.committed and compat_stage.previous_source or
+    local public_target = compat_stage and (not compat_stage.committed and compat_stage.previous_source or
+        compat_stage.live_pair and compat_stage.source) or
         compat_route and compat_route.source
-    if name == BUILTIN_CAPTURE_LOOPBACK and public_target and not bypass_filters then
+    local probe_target = name == COMPAT_PROBE and compat_stage and compat_stage.source
+    if probe_target or (name == BUILTIN_CAPTURE_LOOPBACK and public_target and
+        (not bypass_filters or (compat_stage and compat_stage.live_pair))) then
       local candidate = om:lookup {
-        type = "SiLinkable", Constraint { "node.name", "=", public_target },
+        type = "SiLinkable", Constraint { "node.name", "=", probe_target or public_target },
       }
       if candidate then
         flags.can_passthrough = false
@@ -120,7 +125,8 @@ SimpleEventHook {
         return
       end
     end
-    local prepared = compat_stage and (compat_stage.capture == name or compat_stage.previous_capture == name) and compat_stage or
+    local prepared = compat_stage and not compat_stage.live_pair and
+        (compat_stage.capture == name or compat_stage.previous_capture == name) and compat_stage or
         compat_route and compat_route.capture == name and compat_route
     if prepared then
       local input = om:lookup {
@@ -198,7 +204,7 @@ local route_plan = nil
 local route_failures = 0
 local ROUTE_CONFIRM_CHECKS = 4
 local paused_checks = 0
-local fallback_retry_checks = 0
+local fallback_retry_at = 0
 local fallback_retry_delay = 8
 local warm_stall_retried = false
 local warm_wait_checks, warm_retry_checks, warm_retry_delay = 0, 0, 8
@@ -303,7 +309,7 @@ local function managed_filter (name)
 end
 
 local function node_enabled (name, mode, fallback, passive_capture, processing)
-  if bypass_filters then return false end
+  if bypass_filters and not (compat_stage and compat_stage.live_pair) then return false end
   if not processing then
     return passive_capture[name] == true
   end
@@ -400,9 +406,16 @@ end
 local function restore_compat_target (route)
   restore_compat_filter (route)
   if route and route.defaults and has_features (route.defaults, Feature.Proxy.BOUND | Feature.Metadata.DATA) and
-      route.defaults:find (route.id, "target.object") == route.upstream then
+      route.defaults:find (route.id, "target.object") == route.target then
     route.defaults:set (route.id, "target.object", route.old_type or "Spa:String", route.old_target)
   end
+end
+
+local function pin_target (route, defaults, id, target)
+  if not defaults or not id then return end
+  route.defaults, route.id, route.target = defaults, id, target
+  route.old_target, route.old_type = defaults:find (id, "target.object")
+  defaults:set (id, "target.object", "Spa:String", target)
 end
 
 local function capture_for_source (name)
@@ -423,6 +436,8 @@ local function node_generation (live_nodes, names)
   end
   return table.concat (ids, ":")
 end
+
+local valve_echo = { echo_cancel_source = true, dsp_source = true }
 
 local function recording_routes (defaults)
   local nodes, by_name, by_serial, by_path, inputs = {}, {}, {}, {}, {}
@@ -603,15 +618,27 @@ local function recording_routes (defaults)
   local on_public = compat_stage and public_input == compat_stage.source
   local compat_input = compat_probe and inputs[compat_probe.id]
   local prepared = compat_stage and compat_probe and compat_probe.epoch == compat_stage.epoch and
-      compat_probe.status == "flowing" and active_source (compat_stage.capture) == compat_stage.upstream and
-      compat_input and connected_recordings (compat_stage.source, false, { compat_input })
+      compat_probe.status == "flowing" and compat_input and connected_recordings (compat_stage.source, true, { compat_input })
+  if prepared and compat_stage.live_pair then
+    local metadata = find_metadata ("filters")
+    local request = live_metadata_int (metadata, LIVE_REQUEST)
+    local live_state = live_metadata_int (metadata, LIVE_STATE)
+    local echo_stage = echo_enabled and not bypass_echo and (selected_ec and OWN_EC_SOURCE or valve_echo)
+    local active = (live_state >> 8) & 7
+    local applied = request > 0 and (request & 7) == requested_noise and (request >> 3) == (live_state >> 16) and
+        active == requested_noise and ((live_state >> 12) & 7) ~= requested_noise
+    prepared = (applied or (compat_stage.committed and active ~= 0)) and
+        (not echo_stage or ((not selected_ec or ec_playback_linked) and
+            connected_recordings (echo_stage, true, { compat_input })))
+  elseif prepared then
+    prepared = active_source (compat_stage.capture) == compat_stage.upstream
+  end
   return connected_recordings, ec_playback_linked or #monitored == 0, real_count, next (current) ~= nil,
       health, muted, #monitored, warm_input, pending, health_probe, upstream, prepared, on_public, public_input, old_capture
 end
 
 -- すべてのフィルターを今の状態に合わせる
 local apply_all
-local valve_echo = { echo_cancel_source = true, dsp_source = true }
 
 local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   if not state.keep_warm or not microphone_generation then return end
@@ -619,7 +646,7 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   local metadata = find_metadata ("filters")
   local live_state = live_metadata_int (metadata, LIVE_STATE)
   local request = live_metadata_int (metadata, LIVE_REQUEST)
-  local using_live = selected_ns == LIVE_SOURCE
+  local using_live = not bypass_filters and selected_ns == LIVE_SOURCE
   local active = (live_state >> 8) & 7
   local live_ack = request > 0 and (request & 7) == requested_noise and (live_state >> 16) == (request >> 3)
   local live_failed = using_live and live_ack and ((live_state >> 12) & 7) == requested_noise
@@ -629,7 +656,7 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
       and (not echo_active or not requested_echo or selected_ec or ec_fallback)
       and (not NS_FILTERS[mode] or selected_ns) then
     local path = { warm_input }
-    local noise = selected_ns or (mode == 2 and valve_noise)
+    local noise = not bypass_filters and (selected_ns or (mode == 2 and valve_noise))
     local excluded = {}
     for name in pairs (ns_modes) do excluded[name] = name ~= selected_ns end
     excluded[LIVE_SOURCE] = not using_live
@@ -708,10 +735,36 @@ local function watch_recording_route ()
     return false
   end
   route_tick = route_tick + 1
+  local defaults = read_defaults ()
   local routes, ec_playback_linked, real_count, recording, health, muted, monitored, warm_input, pending, probe,
       _, prepared, on_public =
-      recording_routes (read_defaults ())
-  if compat_stage then
+      recording_routes (defaults)
+  if compat_stage and compat_stage.live_pair then
+    local stage = compat_stage
+    if not stage.committed and prepared then
+      stage.committed, stage.deadline = true, route_tick + ROUTE_CONFIRM_CHECKS
+      bypass_filters = false
+      pin_target (stage, defaults, stage.loopback_id, stage.source)
+      apply_all (recording)
+      return true
+    end
+    local recovered = stage.committed and on_public and prepared
+    if recovered or route_tick >= stage.deadline then
+      local metadata = find_metadata ("filters")
+      if metadata then metadata:set (0, COMPAT_REQUEST, "Spa:String", "") end
+      compat_stage = nil
+      bypass_filters = not recovered
+      if recovered then
+        -- Keep the verified public target after removing the shadow consumer.
+        -- Another smart-filter rescan must not undo the handoff.
+        compat_route = stage
+      else
+        restore_compat_target (stage)
+      end
+      apply_all (recording)
+      return true
+    end
+  elseif compat_stage then
     if compat_stage.committed and (on_public or route_tick >= compat_stage.deadline) then
       local metadata = find_metadata ("filters")
       if metadata then metadata:set (0, COMPAT_REQUEST, "Spa:String", "") end
@@ -722,6 +775,9 @@ local function watch_recording_route ()
       if not on_public then
         compat_route, requested_noise = previous_route, completed.previous_mode
         compat_retry_at = route_tick + ROUTE_CONFIRM_CHECKS
+        if completed.recovery then
+          noise_fallback, stock_noise_failed, backup_noise_failed = table.unpack (completed.recovery)
+        end
         restore_compat_target (completed)
       end
       apply_all (recording)
@@ -790,14 +846,13 @@ local function watch_recording_route ()
     warm_wait_checks = 0
   end
   if monitored == 0 then
-    route_failures, stalled_checks, fallback_retry_checks = 0, 0, 0
+    route_failures, stalled_checks = 0, 0
     return true
   end
   local paths = state.keep_warm and warm_input and { warm_input } or nil
-  local echo_stage = selected_ec and OWN_EC_SOURCE or
-      (state.keep_warm and echo_enabled and not bypass_echo and not bypass_filters and
-       (not requested_echo or ec_fallback) and valve_echo)
-  local noise_stage = selected_ns or (state.keep_warm and policy_noise == 2 and not bypass_filters and valve_noise)
+  local echo_stage = not bypass_filters and (selected_ec and OWN_EC_SOURCE or
+      (state.keep_warm and echo_enabled and not bypass_echo and (not requested_echo or ec_fallback) and valve_echo))
+  local noise_stage = not bypass_filters and (selected_ns or (state.keep_warm and policy_noise == 2 and valve_noise))
   local ec_ok = not echo_stage or ((not selected_ec or ec_playback_linked) and routes (echo_stage, false, paths))
   local ns_ok = not noise_stage or routes (noise_stage, false, paths)
   local route_ready = ec_ok and ns_ok and routes (nil, false, paths)
@@ -832,27 +887,43 @@ local function watch_recording_route ()
   end
   stalled_checks = 0
   local preferred_noise_available = live_pair or not NS_FILTERS[requested_noise] or noise_pair
-  local retry_capture = route_ready and bypass_filters and live_pair and flow == "flowing"
+  local metadata = find_metadata ("filters")
+  local can_probe_live = live_pair and metadata and metadata:find (0, LIVE_PREPARE_SUPPORT) == "1"
+  local can_probe_compat = metadata and metadata:find (0, COMPAT_SUPPORT) == "1"
+  local retry_capture = route_ready and bypass_filters and can_probe_live and flow == "flowing"
   local retry_noise = not live_pair and not bypass_filters and requested_noise > 1 and preferred_noise_available and
-      (noise_fallback or stock_noise_failed)
+      (noise_fallback or stock_noise_failed) and (not state.keep_warm or
+          (route_ready and flow == "flowing" and (can_probe_compat or (not recording and not pending))))
   local retry_idle = route_ready and not recording and not pending and state.keep_warm and flow == "flowing" and
-      preferred_noise_available and (not requested_echo or ec_pair) and (bypass_filters or bypass_echo or ec_fallback)
-  if retry_noise or retry_idle or retry_capture then
-    fallback_retry_checks = fallback_retry_checks + 1
-    if fallback_retry_checks >= fallback_retry_delay then
+      preferred_noise_available and (not requested_echo or ec_pair) and
+      (bypass_echo or ec_fallback or (bypass_filters and not can_probe_live))
+  if not compat_stage and (retry_noise or retry_idle or retry_capture) then
+    if fallback_retry_at == 0 then fallback_retry_at = route_tick + fallback_retry_delay end
+    if route_tick >= fallback_retry_at then
+      fallback_retry_at = 0
       fallback_retry_delay = math.min (fallback_retry_delay * 2, 120)
-      if retry_noise then
+      if retry_capture then
+        Log.notice ("frame-mic-diag event=route.retry reason=shared_capture_recovery")
+        apply_all (recording, "live")
+        return true
+      elseif retry_noise and can_probe_compat and state.keep_warm then
+        Log.notice ("frame-mic-diag event=route.retry reason=noise_recovery")
+        apply_all (recording, "compat")
+        return true
+      elseif retry_noise then
         reset_noise_fallbacks ()
       else
         reset_fallbacks ()
       end
       Log.notice ("frame-mic-diag event=route.retry reason=" ..
-          (retry_capture and "shared_capture_recovery" or retry_noise and "noise_recovery" or "warm_capture_idle"))
+          (retry_noise and "noise_recovery" or "warm_capture_idle"))
       apply_all (recording)
       return true
     end
-  else
-    fallback_retry_checks = 0
+  elseif state.keep_warm and not can_probe_live and not can_probe_compat and (recording or pending) then
+    -- Older hosts cannot verify a candidate in parallel. Only retry after an
+    -- idle window while they still supply the working fallback.
+    fallback_retry_at = 0
   end
   if route_ready then
     route_failures = 0
@@ -861,7 +932,8 @@ local function watch_recording_route ()
         (noise_fallback and noise_pair) or (ec_fallback and ec_pair)
     -- The on-demand policy can recover during a system mute. A warm route
     -- must stay intact while a game can immediately resume its existing stream.
-    if not state.keep_warm and muted and not muted_retry and recoverable then
+    if not state.keep_warm and muted and not muted_retry and recoverable and not compat_stage and
+        not (bypass_filters and can_probe_live) then
       muted_checks = muted_checks + 1
       if muted_checks == 2 then
         muted_retry = true
@@ -876,8 +948,8 @@ local function watch_recording_route ()
     -- Only publish observations after inspecting at least one recording path.
     if real_count > 0 then
       -- Report the route of the actual recorders alongside the shared check.
-      local noise_stage = selected_ns or (policy_noise == 2 and valve_noise)
-      local echo_stage = selected_ec and OWN_EC_SOURCE or (echo_enabled and not bypass_echo and valve_echo)
+      local noise_stage = not bypass_filters and (selected_ns or (policy_noise == 2 and valve_noise))
+      local echo_stage = not bypass_filters and (selected_ec and OWN_EC_SOURCE or (echo_enabled and not bypass_echo and valve_echo))
       local function stage_status (stage)
         if not stage then return "off" end
         if routes (stage, true) then return "linked" end
@@ -951,7 +1023,7 @@ local function watch_recording_route ()
   return true
 end
 
-apply_all = function (recording)
+apply_all = function (recording, recovery)
   if not managers_ready then return end
   policy_generation = policy_generation + 1
   local metadata = find_metadata ("filters")
@@ -961,6 +1033,10 @@ apply_all = function (recording)
   end
   if not metadata then
     order_overrides = {}
+    if compat_stage ~= compat_route then restore_compat_target (compat_stage) end
+    restore_compat_target (compat_stage and compat_stage.previous_route)
+    restore_compat_target (compat_route)
+    compat_stage, compat_route, compat_retry_at = nil, nil, 0
     warm_signature, warm_epoch, warm_links = nil, nil, {}
     return
   end
@@ -979,7 +1055,6 @@ apply_all = function (recording)
   end
   recording = not not recording
   local capture_ended = was_recording and not recording
-  if recording ~= was_recording then fallback_retry_checks = 0 end
   state.frame_capture = recording
   state.keep_warm = keep_warm
   local expected = not tracker_ready and {} or nil
@@ -1010,7 +1085,15 @@ apply_all = function (recording)
       reset_fallbacks ()
     end
   end
-  if live_pair or (compat_stage and compat_stage.mode ~= mode) then
+  local loopback = live_nodes[BUILTIN_CAPTURE_LOOPBACK]
+  if compat_stage and compat_stage.live_pair and (compat_stage.live_pair ~= live_pair or
+      not loopback or loopback.generation ~= compat_stage.loopback_generation) then
+    metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
+    restore_compat_target (compat_stage)
+    compat_stage = nil
+  end
+  if (live_pair and not (compat_stage and compat_stage.live_pair)) or
+      (compat_stage and not compat_stage.live_pair and compat_stage.mode ~= mode) then
     if compat_stage then
       metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
       restore_compat_target (compat_stage.previous_route)
@@ -1027,7 +1110,13 @@ apply_all = function (recording)
   echo_deferred = speaker_output and keep_warm and (recording or pending) and echo_enabled ~= nil and
       (echo ~= echo_enabled or ec ~= requested_echo)
   if echo_deferred then echo, ec = echo_enabled, requested_echo end
-  if live_pair or echo ~= echo_enabled or ec ~= requested_echo then
+  if compat_route and compat_route.live_pair then
+    if bypass_filters or compat_route.live_pair ~= live_pair or not loopback or
+        compat_route.loopback_generation ~= loopback.generation then
+      restore_compat_target (compat_route)
+      compat_route = nil
+    end
+  elseif live_pair or echo ~= echo_enabled or ec ~= requested_echo then
     restore_compat_target (compat_route)
     compat_route = nil
   end
@@ -1035,12 +1124,15 @@ apply_all = function (recording)
   local candidate = not live_pair and (NS_FILTERS[mode] or mode == 2 and COMPAT_VALVE)
   local can_stage = compat_upstream and compat_upstream ~= SILENCE_SOURCE and
       (policy_noise == 1 or selected_ns or policy_noise == 2)
-  if candidate and mode ~= previous and not bypass_filters and (compat_stage or can_stage) and
-      metadata:find (0, COMPAT_SUPPORT) == "1" then
+  local can_probe_compat = metadata:find (0, COMPAT_SUPPORT) == "1"
+  local recover_compat = recovery == "compat" or (compat_stage and compat_stage.recovery)
+  if candidate and (mode ~= previous or recover_compat) and not bypass_filters and (compat_stage or can_stage) and
+      can_probe_compat and not (compat_stage and compat_stage.committed) then
     if compat_stage and compat_prepared then
       compat_stage.previous_route = compat_route
       compat_route = compat_stage
       compat_stage.committed, compat_stage.deadline = true, route_tick + ROUTE_CONFIRM_CHECKS
+      if recover_compat then reset_noise_fallbacks () end
     else
       if compat_stage and route_tick >= compat_stage.deadline then
         metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
@@ -1051,6 +1143,7 @@ apply_all = function (recording)
         compat_generation = compat_generation + 1
         compat_stage = { mode = mode, source = candidate.source, capture = candidate.capture, upstream = compat_upstream,
           previous_source = compat_previous_source, previous_capture = compat_previous_capture, previous_mode = previous,
+          recovery = recover_compat and { noise_fallback, stock_noise_failed, backup_noise_failed },
           epoch = ("%d/%d"):format (mode, compat_generation), deadline = route_tick + 12 }
         -- Keep the staged node out of WirePlumber's automatic filter order.
         -- The probe explicitly targets its output and its capture is pinned.
@@ -1060,17 +1153,15 @@ apply_all = function (recording)
           compat_stage.old_smart, compat_stage.old_smart_type = metadata:find (source_id, "filter.smart")
           metadata:set (source_id, "filter.smart", "Spa:String:JSON", "false")
         end
-        if defaults and live_nodes[candidate.capture].id then
-          compat_stage.defaults, compat_stage.id = defaults, live_nodes[candidate.capture].id
-          compat_stage.old_target, compat_stage.old_type = defaults:find (compat_stage.id, "target.object")
-          defaults:set (compat_stage.id, "target.object", "Spa:String", compat_upstream)
-        end
+        pin_target (compat_stage, defaults, live_nodes[candidate.capture].id, compat_upstream)
         metadata:set (0, COMPAT_REQUEST, "Spa:String", compat_stage.epoch)
       end
       deferred, mode = mode, previous
     end
   end
   if Settings.get_int (DEFERRED_KEY) ~= deferred then Settings.set (DEFERRED_KEY, Json.Int (deferred)) end
+  local keep_live_bypass = bypass_filters and live_pair and metadata:find (0, LIVE_PREPARE_SUPPORT) == "1" and
+      ((compat_stage and compat_stage.live_pair) or (compat_previous_source and compat_previous_source ~= SILENCE_SOURCE))
   local filter = not live_pair and NS_FILTERS[mode] or nil
   local selection_changed = live_changed or (not live_pair and mode ~= requested_noise)
       or echo ~= echo_enabled or ec ~= requested_echo
@@ -1082,7 +1173,7 @@ apply_all = function (recording)
   end
   if (capture_ended and not keep_warm) or (warmth_changed and not recording) or selection_changed then
     reset_fallbacks ()
-    fallback_retry_checks, fallback_retry_delay = 0, 8
+    fallback_retry_at, fallback_retry_delay = 0, 8
   end
   requested_noise, requested_echo, echo_enabled = mode, ec, echo
   missing_ec_node, missing_noise_node = nil, nil
@@ -1099,9 +1190,9 @@ apply_all = function (recording)
   if filter then
     noise_pair, missing_noise_node = node_generation (live_nodes, { filter.source, filter.capture })
   end
-  if noise_fallback and noise_pair and noise_pair ~= previous_noise then
+  if noise_fallback and noise_pair and noise_pair ~= previous_noise and not (keep_warm and can_probe_compat and can_stage) then
     reset_noise_fallbacks ()
-    fallback_retry_checks, fallback_retry_delay = 0, 8
+    fallback_retry_at, fallback_retry_delay = 0, 8
   end
   -- Keep a second denoising option available if the built-in RNN fails.
   -- A failed FFT-Legacy selection must not fall back to itself.
@@ -1115,9 +1206,10 @@ apply_all = function (recording)
     frame_recorders = {}
     diagnosed_route = nil
     paused_checks = 0
-    if not pending and ((ec_pair and ec_pair ~= previous_ec) or (noise_pair and noise_pair ~= previous_noise)) then
+    if not pending and ((ec_pair and ec_pair ~= previous_ec) or
+        (noise_pair and noise_pair ~= previous_noise and not (keep_warm and can_probe_compat and can_stage))) then
       reset_fallbacks ()
-      fallback_retry_checks, fallback_retry_delay = 0, 8
+      fallback_retry_at, fallback_retry_delay = 0, 8
     end
   end
   if keep_warm then
@@ -1127,10 +1219,22 @@ apply_all = function (recording)
     ec_fallback = ec_fallback or (ec and not ec_pair)
     noise_fallback = noise_fallback or (filter ~= nil and not noise_pair)
   end
+  if keep_live_bypass then bypass_filters = true end
+  if recovery == "live" and keep_live_bypass and defaults and loopback and compat_previous_source ~= LIVE_SOURCE then
+    -- Build the normal smart-filter chain with its own consumer. The game keeps
+    -- its current public input until PCM and the requested DSP are verified.
+    compat_generation = compat_generation + 1
+    compat_stage = { live_pair = live_pair, source = LIVE_SOURCE, previous_source = compat_previous_source,
+      loopback_id = loopback.id, loopback_generation = loopback.generation,
+      epoch = ("L/%d"):format (compat_generation), deadline = route_tick + 12 }
+    metadata:set (0, COMPAT_REQUEST, "Spa:String", compat_stage.epoch)
+  end
   -- Keep the device running while optional modules register. Verify the
   -- effective path separately, once all of its stages are linked.
   local can_warm = keep_warm and microphone
-  local processing = recording or can_warm
+  local preparing_live = compat_stage and compat_stage.live_pair
+  local filters_on = not bypass_filters or preparing_live
+  local processing = recording or can_warm or preparing_live
   if filter and (noise_fallback or (not keep_warm and not noise_pair)) then mode = 2 end
   local applied_pair = noise_pair
   if not live_pair and mode == 2 and stock_noise_failed then
@@ -1138,8 +1242,8 @@ apply_all = function (recording)
     applied_pair = backup_pair
   end
   policy_noise = mode
-  selected_ec = not bypass_filters and not bypass_echo and ec_pair and not ec_fallback
-  selected_ns = not bypass_filters and (live_pair and LIVE_SOURCE
+  selected_ec = filters_on and not bypass_echo and ec_pair and not ec_fallback
+  selected_ns = filters_on and (live_pair and LIVE_SOURCE
       or applied_pair and NS_FILTERS[mode] and NS_FILTERS[mode].source) or nil
   if compat_route and compat_route.source ~= selected_ns and
       not (policy_noise == 2 and compat_route.source == COMPAT_VALVE.source) then
@@ -1170,7 +1274,7 @@ apply_all = function (recording)
     route_plan, route_failures = plan, 0
     stalled_checks = 0
     bypass_checks = 0
-    fallback_retry_checks = 0
+    fallback_retry_at = 0
     warm_signature, warm_epoch, warm_links = nil, nil, {}
     set_warm_epoch (metadata, can_warm and "pending" or "disabled")
     set_capture_status (metadata, can_warm and "pending" or "disabled")
@@ -1218,6 +1322,10 @@ apply_all = function (recording)
     set_disabled (metadata, id, "false")
   end
   local warm_value = can_warm and "true" or "false"
+  local live_in_path = not bypass_filters and selected_ns == LIVE_SOURCE and "true" or "false"
+  if metadata:find (0, LIVE_IN_PATH) ~= live_in_path then
+    metadata:set (0, LIVE_IN_PATH, "Spa:String:JSON", live_in_path)
+  end
   local live_request = live_metadata_int (metadata, LIVE_REQUEST)
   if live_changed or metadata ~= live_request_metadata or (live_request >> 3) == 0
       or (live_request & 7) ~= requested_noise then

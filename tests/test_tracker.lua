@@ -817,10 +817,11 @@ local function target (name, protocol)
 end
 local silence = target ("frame_mic_protected_silence")
 local public = target (mic)
+local targets = { [mic] = public, frame_mic_protected_silence = silence }
 local function protected_target (name, initial, explicit)
   local event = {
     props = { ["node.name"] = name, ["media.class"] = "Stream/Input/Audio" },
-    om = { lookup = function (_, interest) return interest[1][3] == mic and public or silence end },
+    om = { lookup = function (_, interest) return targets[interest[1][3]] end },
     flags = { has_defined_target = explicit },
     target = initial,
     set_data = function (self, _, chosen) self.target = chosen end,
@@ -830,6 +831,7 @@ local function protected_target (name, initial, explicit)
 end
 local bare = target (raw)
 local live = target (live_source, "2")
+targets[raw], targets[live_source] = bare, live
 assert (protected_target (capture, live) == live, "the hot path must keep the standard link")
 assert (protected_target (capture, bare) == silence, "a missing DSP must mute the public input")
 assert (protected_target (capture, target (live_source)) == silence, "an older DSP can fail open")
@@ -839,21 +841,81 @@ local external = target ("external-mic")
 assert (protected_target ("external-game", external, true) == external, "preserve an explicit external target")
 audio.objects[ids["live-switch-game"]].state = "running"
 link (mic, "live-switch-game")
+stores.filters[0]["frame-mic.compat-prepare-supported"] = "1"
+stores.filters[0]["frame-mic.live-prepare-supported"] = "1"
+local prepare_key = "frame-mic.compat-prepare"
+local live_in_path = "frame-mic.live-noise-in-path"
 links:remove (live_capture)
 advance (5500)
 assert (not enabled (live_source) and protected_target (capture, bare) == bare,
     "a failed live link must restore capture even while the game stays open")
 link (raw, loopback)
 advance (2500)
-assert (enabled (live_source), "a live graph must retry while the game is using emergency capture")
+assert (enabled (live_source) and stores.filters[0][prepare_key]:match ("^L/") and
+    protected_target (capture, live) == bare and stores.filters[0][live_in_path] == "false",
+    "the probe may start the DSP while the game stays on emergency capture")
+advance (3000)
+assert (not enabled (live_source) and stores.filters[0][prepare_key] == "" and protected_target (capture, bare) == bare,
+    "an unsuccessful probe must leave the working public input in place")
+
+links:remove ("live-switch-game")
+streams:remove (ids["live-switch-game"])
+audio:remove (ids["live-switch-game"])
+for _ = 1, 10 do
+  add_node ("recovering-ptt", "Stream/Input/Audio", nil, false, mic)
+  link (mic, "recovering-ptt")
+  advance (250)
+  links:remove ("recovering-ptt")
+  streams:remove (ids["recovering-ptt"])
+  audio:remove (ids["recovering-ptt"])
+  advance (250)
+  assert (protected_target (capture, live) == bare or not enabled (live_source))
+end
+local live_recovery_epoch = stores.filters[0][prepare_key]
+assert (live_recovery_epoch:match ("^L/"), "short PTT cycles must not postpone the shared retry")
+local compat_probe = "frame-mic-tuner-compat-health"
+add_node (compat_probe, "Stream/Input/Audio", nil, false, live_source)
+local props = audio.objects[ids[compat_probe]].properties
+props["node.virtual"] = "true"
+props["frame-mic.capture-health"] = "flowing"
+props["frame-mic.capture-epoch"] = live_recovery_epoch
+add_node ("live-switch-game", "Stream/Input/Audio", nil, false, mic)
+link (mic, "live-switch-game")
 link (raw, live_capture)
+link (live_source, compat_probe)
+advance (250)
+assert (protected_target (capture, live) == bare, "PCM without the requested DSP must not replace the working input")
+live_active (6)
+advance (250)
+assert (protected_target (capture, bare) == live and stores.filters[0][live_in_path] == "true",
+    "the active game must be moved to the verified DSP with its public input intact")
 link (live_source, loopback)
+advance (250)
+assert (stores.filters[0][prepare_key] == "" and stores.default[ids[loopback]]["target.object"] == live_source,
+    "release the temporary probe and keep the verified public target across rescans")
+links:remove (compat_probe)
+streams:remove (ids[compat_probe])
+audio:remove (ids[compat_probe])
+
+set ("frame-mic.noise-mode", 1)
+live_active (1)
+links:remove (live_capture)
+advance (5750)
+link (raw, loopback)
+advance (250)
+probe_properties["frame-mic.capture-epoch"] = epoch ()
+advance (250)
+assert (status () == "fallback" and stores.filters[0][live_in_path] == "false",
+    "an explicit Off recovery must not watchdog the disconnected DSP")
+assert (not stores.default[ids[loopback]]["target.object"], "release the verified target when it no longer carries PCM")
+set ("frame-mic.noise-mode", 6)
 audio:remove (ids[live_capture])
 local compatible = target ("frame_mic_fft_v3_source")
 assert (enabled ("frame_mic_fft_v3_source") and protected_target (capture, compatible) == compatible,
     "the selected compatibility source must be admitted while the game still owns its stream")
 assert (protected_target (capture, target ("frame_mic_fft_v2_source")) == silence,
     "a spare compatibility source must not be mistaken for the selected one")
+stores.filters[0]["frame-mic.compat-prepare-supported"] = nil
 set ("frame-mic.noise-mode", 2)
 local stock = target ("ns_source")
 assert (enabled ("ns_source") and protected_target (capture, stock) == stock,
@@ -871,9 +933,8 @@ local compat_epoch = stores.filters[0]["frame-mic.compat-prepare"]
 assert (compat_epoch:match ("^6/") and enabled ("frame_mic_fft_v2_source") and
     settings["frame-mic.noise-deferred"] == 6,
     "the installed compatibility filter stays in use until its candidate has PCM")
-local compat_probe = "frame-mic-tuner-compat-health"
 add_node (compat_probe, "Stream/Input/Audio", nil, false, "frame_mic_fft_v3_source")
-local props = audio.objects[ids[compat_probe]].properties
+props = audio.objects[ids[compat_probe]].properties
 props["node.virtual"] = "true"
 props["frame-mic.capture-health"] = "flowing"
 props["frame-mic.capture-epoch"] = compat_epoch

@@ -175,6 +175,8 @@ private:
     std::atomic<bool> recordWriterActive_ {false};
     std::atomic<unsigned> captureBuffers_ {0};
     unsigned lastCaptureBuffers_ = 0;
+    unsigned captureMatchBuffers_ = 0;
+    std::optional<NoiseMode> captureMatchingMode_;
     double captureProgressAt_ = 0.0;
     bool captureOnDemand_ = false;
     std::string standbySourceName_;
@@ -197,6 +199,7 @@ private:
     std::atomic<size_t> tapPrerollFrames_ {0};
     size_t tapWarmEnd_ = 0;
     double nextEarlyPrepare_ = 0.0;
+    std::optional<NoiseMode> earlyPrepareMode_;
     std::unique_ptr<EarlyRecording> earlyRecording_;
     std::atomic<int> tapMute_ {-1};  // Unknown, unmuted, or muted on the public Frame source.
     std::vector<uint8_t> tapMuteMask_;
@@ -228,6 +231,7 @@ private:
     bool prepareEarlyCapture(const VoiceClip& clip, size_t historyEnd);
     bool processEarlyCapture(size_t frames, bool finish);
     bool captureReady(NoiseMode mode, double now);  // Control loop locked.
+    bool tapReady(const std::string& target, double now);  // Control loop locked.
 
     void finishRecording(const char* reason, bool failed);
     void finishPlayback(const char* reason, bool failed);
