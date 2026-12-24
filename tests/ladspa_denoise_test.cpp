@@ -160,28 +160,28 @@ void checkFft(const char* legacy, const char* v2) {
         breathMix[i] = ambience[i] + breath[i];
     }
     const auto tones = process(v2, input, 513);
-    require(level(tone, tones, 0, 0.5, true) > -5, "FFT-v2 suppressed a cold-start foreground tone");
-    require(level(tone, tones, 9.5, 10.5, true) > -6, "FFT-v2 learned a sustained foreground tone");
+    require(level(tone, tones, 0, 0.5, true) > -5, "filter suppressed a cold-start foreground tone");
+    require(level(tone, tones, 9.5, 10.5, true) > -6, "filter learned a sustained foreground tone");
 
     const auto fan = process(v2, stepped, 513);
     const auto previousFan = process(legacy, stepped, 513);
-    require(level(stepped, fan, 3.7, 4) > -6, "FFT-v2 accepted a broadband edge without corroboration");
+    require(level(stepped, fan, 3.7, 4) > -6, "filter accepted a broadband edge without corroboration");
     require(level(stepped, fan, 4.7, 5.4) < -14 &&
                 level(stepped, fan, 4.7, 5.4) < level(stepped, previousFan, 4.7, 5.4) - 8,
-            "FFT-v2 did not settle after a sustained, ambiguous broadband step");
-    require(level(stepped, fan, 9.5, 10.5) < -18, "FFT-v2 lost steady-state suppression");
+            "filter did not settle after a sustained, ambiguous broadband step");
+    require(level(stepped, fan, 9.5, 10.5) < -18, "filter lost steady-state suppression");
     const auto breathNew = process(v2, breathMix, 513);
     const auto breathOld = process(legacy, breathMix, 513);
     require(level(breath, breathNew, 2.5, 2.8, true) > level(breath, breathOld, 2.5, 2.8, true) + 2,
-            "FFT-v2 lost a low-level broadband attack");
+            "filter lost a low-level broadband attack");
 
     Audio low(2 * kRate);
     for (size_t i = 0; i < low.size(); ++i) low[i] = static_cast<float>(0.3 * std::sin(2 * kPi * i * 60 / kRate));
     const auto bypass = process(v2, low, 137, 0);
     const auto nearZero = process(v2, low, 137, 0.01f);
-    require(level(low, nearZero, 0.5, 1.5) > -0.02, "FFT-v2 strength control cut low frequencies near zero");
+    require(level(low, nearZero, 0.5, 1.5) > -0.02, "filter strength control cut low frequencies near zero");
     for (size_t i = 0; i + bypass.delay < low.size(); ++i) {
-        require(std::abs(bypass.audio[i + bypass.delay] - low[i]) < 1e-6, "FFT-v2 zero strength did not reconstruct input");
+        require(std::abs(bypass.audio[i + bypass.delay] - low[i]) < 1e-6, "filter zero strength did not reconstruct input");
     }
 }
 
@@ -195,7 +195,7 @@ void checkFftResume(const char* v2) {
         const auto output = process(v2, input, 137);
         const double start = static_cast<double>(resume) / kRate;
         require(level(input, output, start + 0.5, start + 0.7) < -15,
-                "FFT-v2 seeded its noise estimate from a partially silent frame");
+                "filter seeded its noise estimate from a partially silent frame");
     }
 }
 
@@ -216,9 +216,9 @@ void checkFftSustainedBreath(const char* v2) {
         const auto output = process(v2, mix, 513);
         require(level(breath, output, 3.24, 3.45, true) > -5 &&
                 level(breath, output, 3.55, 3.75, true) > -5,
-                "FFT-v2 mistook a sustained breath for a broadband noise step");
+                "filter mistook a sustained breath for a broadband noise step");
         require(level(breath, output, 3.75, 4.15, true) > -16,
-                "FFT-v2 lost the tail of a sustained breath");
+                "filter lost the tail of a sustained breath");
 
         // A louder breath with the same onset should still pass. A level
         // jump of the same size with a sharp edge is covered by checkFft.
@@ -231,9 +231,9 @@ void checkFftSustainedBreath(const char* v2) {
             }
             const auto loudOutput = process(v2, loudMix, 513);
             require(level(loudBreath, loudOutput, 3.28, 4.1, true) > -7,
-                    "FFT-v2 learned a loud breath as a sharp noise step");
+                    "filter learned a loud breath as a sharp noise step");
             require(level(loudMix, loudOutput, 4.55, 5.0) < -16,
-                    "FFT-v2 reopened steady noise after a loud breath");
+                    "filter reopened steady noise after a loud breath");
         }
     }
 }
@@ -257,13 +257,13 @@ void checkFftSustainedFricative(const char* v2) {
         }
         const auto output = process(v2, mix, 513);
         require(level(fricative, output, 3.0, 3.2, true) > -3,
-                "FFT-v2 suppressed the onset of a sustained fricative");
+                "filter suppressed the onset of a sustained fricative");
         require(level(fricative, output, 3.55, 3.75, true) > -5,
-                "FFT-v2 learned the middle of a fricative as background");
+                "filter learned the middle of a fricative as background");
         require(level(fricative, output, 3.95, 4.16, true) > -8,
-                "FFT-v2 lost the tail of a sustained fricative");
+                "filter lost the tail of a sustained fricative");
         require(level(mix, output, 4.55, 5.0) < -17,
-                "FFT-v2 left the prior noise floor open after a fricative");
+                "filter left the prior noise floor open after a fricative");
     }
 }
 
@@ -279,9 +279,9 @@ void checkFftMotorStep(const char* v2) {
         }
         const auto output = process(v2, mix, 513);
         require(level(broadband, output, 3.7, 4.0, true) < -14,
-                "FFT-v2 was slow to track a broadband step with a rising motor line");
+                "filter was slow to track a broadband step with a rising motor line");
         require(level(mix, output, 5.0, 5.8) < -17,
-                "FFT-v2 lost steady-state suppression after a motor step");
+                "filter lost steady-state suppression after a motor step");
     }
 }
 
@@ -305,7 +305,7 @@ void checkFftSharpBreath(const char* v2) {
         const auto output = process(v2, mix, 513);
         require(level(breath, output, 3.55, 3.75, true) > -5 &&
                 level(breath, output, 3.95, 4.16, true) > -8,
-                "FFT-v2 learned a sharp breath while an unchanged motor was running");
+                "filter learned a sharp breath while an unchanged motor was running");
     }
 }
 
@@ -327,13 +327,13 @@ void checkFftUnvoicedStart(const char* v2) {
         }
         const auto output = process(v2, mix, 137);
         require(level(fricative, output, resume + 0.25, resume + 0.45, true) > -6,
-                "FFT-v2 learned the first fricative as background");
+                "filter learned the first fricative as background");
         if (duration > 1.0) {
             require(level(fricative, output, 0.7, 1.0, true) > -9,
-                    "FFT-v2 lost a long first fricative while bringing in the noise floor");
+                    "filter lost a long first fricative while bringing in the noise floor");
         }
         require(level(noise, output, resume + duration + 0.4, resume + duration + 0.9) < -14,
-                "FFT-v2 did not return to background suppression after the first fricative");
+                "filter did not return to background suppression after the first fricative");
     }
 }
 
@@ -354,9 +354,9 @@ void checkFftNoiseDrop(const char* v2) {
         }
         const auto output = process(v2, mix, 137);
         require(level(fricative, output, 3.03, 3.08, true) > -8,
-                "FFT-v2 kept suppressing a fricative after the noise floor dropped");
+                "filter kept suppressing a fricative after the noise floor dropped");
         require(level(noise, process(v2, noise, 137), 3.04, 3.2) < -15,
-                "FFT-v2 reopened background after a noise drop with no foreground");
+                "filter reopened background after a noise drop with no foreground");
     }
 }
 
@@ -375,9 +375,9 @@ void checkFftSubBassVoice(const char* v2) {
         for (int h = 1; h <= 6; ++h) mix[i] += static_cast<float>(0.0018 * std::sin(h * phase) / h);
     }
     const auto output = process(v2, mix, 137);
-    require(level(rumble, output, 2.5, 3.8, true) < -12, "FFT-v2 retained stationary sub-bass");
+    require(level(rumble, output, 2.5, 3.8, true) < -12, "filter retained stationary sub-bass");
     require(level(fundamental, output, 4.12, 5.4, true) > -7,
-            "FFT-v2 removed the fundamental of a low voice over stationary sub-bass");
+            "filter removed the fundamental of a low voice over stationary sub-bass");
 }
 
 void checkFftRumblingAirflow(const char* v2) {
@@ -416,14 +416,14 @@ void checkFftRumblingAirflow(const char* v2) {
         }
         std::fill(mix.begin() + stop, mix.end(), 0.0f);
         const auto output = process(v2, mix, 137);
-        require(level(noise, output, 2.0, 3.1) < -12, "FFT-v2 retained rumbling airflow");
-        require(level(voice, output, 3.4, 4.4, true) > -7, "FFT-v2 suppressed a quiet low voice above a rumbling bed");
+        require(level(noise, output, 2.0, 3.1) < -12, "filter retained rumbling airflow");
+        require(level(voice, output, 3.4, 4.4, true) > -7, "filter suppressed a quiet low voice above a rumbling bed");
         require(level(suction, output, 4.95, 5.23, true) > -6,
-                "FFT-v2 suppressed a low-level mouth sound above a rumbling bed");
-        require(level(noise, output, 5.42, 5.85) < -12, "FFT-v2 reopened rumbling airflow after foreground");
+                "filter suppressed a low-level mouth sound above a rumbling bed");
+        require(level(noise, output, 5.42, 5.85) < -12, "filter reopened rumbling airflow after foreground");
         require(std::all_of(output.audio.begin() + stop + kRate / 5 + output.delay, output.audio.end(),
                            [](float sample) { return std::abs(sample) <= 1e-12f; }),
-                "FFT-v2 rumble removal rang after the source muted");
+                "filter rumble removal rang after the source muted");
     }
 }
 
@@ -442,9 +442,9 @@ void checkFftImpulseRecovery(const char* v2) {
             const auto output = process(v2, mix, 137);
             const double time = static_cast<double>(start) / kRate;
             require(level(transient, output, time, time + static_cast<double>(samples + 1) / kRate, true) > -4,
-                    "FFT-v2 suppressed a short isolated transient");
+                    "filter suppressed a short isolated transient");
             require(level(noise, output, time + 0.05, time + 0.20) < -16,
-                    "FFT-v2 reopened background after a short isolated transient");
+                    "filter reopened background after a short isolated transient");
         }
     }
 }
@@ -474,19 +474,19 @@ void checkFftIsolatedPop(const char* v2) {
         const double time = static_cast<double>(start) / kRate;
         const double reduction = level(input, output, time, time + 0.002);
         require(reduction < -35 && reduction > -45,
-                "FFT-v2 missed or double-attenuated a loud isolated ringing pop");
+                "filter missed or double-attenuated a loud isolated ringing pop");
         require(level(input, output, time + 0.125, time + 0.128, true) > -3,
-                "FFT-v2 suppressed an aspirated onset after a pop");
+                "filter suppressed an aspirated onset after a pop");
         auto quiet = input;
         for (int i = start; i < start + 192; ++i) quiet[i] *= 0.1f;
         const auto soft = process(v2, quiet, 137);
         require(level(quiet, soft, time, time + 0.002, true) > -4,
-                "FFT-v2 suppressed a quiet mouth click with a ringing tail");
+                "filter suppressed a quiet mouth click with a ringing tail");
         const auto inPlace = process(v2, input, 512, 20, kRate, true);
-        require(inPlace.audio == output.audio, "FFT-v2 pop reduction depends on host buffers");
+        require(inPlace.audio == output.audio, "filter pop reduction depends on host buffers");
         const auto bypass = process(v2, input, 137, 0);
         require(std::abs(bypass.audio[start + bypass.delay] - input[start]) < 1e-6f,
-                "FFT-v2 changed an isolated pop at zero strength");
+                "filter changed an isolated pop at zero strength");
     }
 }
 
@@ -510,14 +510,14 @@ void checkFftPopOverVoice(const char* v2) {
                 double power = 0;
                 for (int i = start; i < start + rate / 500; ++i) power += error(i) * error(i);
                 require(std::sqrt(power / (rate / 500)) < 0.021,
-                        "FFT-v2 missed a masked pop or cut a hole in the overlapping vowel");
+                        "filter missed a masked pop or cut a hole in the overlapping vowel");
                 require(std::abs(error(start + 1) - error(start)) < (rate == 8000 ? 0.05f : 0.02f),
-                        "FFT-v2 retained the sharp edge of a masked pop");
+                        "filter retained the sharp edge of a masked pop");
                 if (offset == hop - 1) {
                     // Reactivate with the second half of a repair pending.
                     const Audio prefix(input.begin(), input.begin() + 16 * hop);
                     const auto restarted = process(v2, input, 513, 20, rate, true, &prefix);
-                    require(restarted.audio == output.audio, "FFT-v2 pop repair depends on activation or host buffers");
+                    require(restarted.audio == output.audio, "filter pop repair depends on activation or host buffers");
                 }
             }
         }
@@ -535,7 +535,7 @@ void checkFftPopOverHarmonics(const char* v2) {
     const auto voice = process(v2, clean, 137);
     for (int i = 0; i < kRate / 4; ++i) {
         require(std::abs(voice.audio[i + voice.delay] - clean[i]) < 1e-5f,
-                "FFT-v2 mistook a vocal harmonic for an impact");
+                "filter mistook a vocal harmonic for an impact");
     }
     constexpr int start = 14 * 512;
     auto mix = clean;
@@ -544,7 +544,7 @@ void checkFftPopOverHarmonics(const char* v2) {
     for (int i = start - 2; i < start + 96; ++i) {
         const float delta = output.audio[i + output.delay] - output.audio[i + output.delay - 1];
         require(std::abs(delta - (clean[i] - clean[i - 1])) < 0.025f,
-                "FFT-v2 retained a pop or distorted a strong overlapping harmonic");
+                "filter retained a pop or distorted a strong overlapping harmonic");
     }
 }
 
@@ -565,7 +565,7 @@ void checkFftResonanceContinuity(const char* v2) {
             const auto& y = output.audio;
             for (std::size_t i = output.delay + 2; i < y.size(); ++i) {
                 require(std::abs(y[i] - 2 * y[i - 1] + y[i - 2]) < 0.00065f,
-                        "FFT-v2 introduced a click while subtracting hum or rumble");
+                        "filter introduced a click while subtracting hum or rumble");
             }
         }
     }
@@ -612,16 +612,16 @@ void checkFftDriftingFanWithMouthClick(const char* v2) {
             mix[i] = noise[i] + click[i];
         }
         const auto output = process(v2, mix, 137);
-        require(level(noise, output, 2.5, 3.8) < -14, "FFT-v2 retained a slightly drifting fan");
+        require(level(noise, output, 2.5, 3.8) < -14, "filter retained a slightly drifting fan");
         const double onset = static_cast<double>(start) / kRate;
         require(level(click, output, onset, onset + 0.007, true) > -6,
-                "FFT-v2 lost a faint mouth click over a fan");
+                "filter lost a faint mouth click over a fan");
         require(level(noise, output, onset - 0.010, onset + 0.025, true) < -10,
-                "FFT-v2 let a faint mouth click reopen the fan");
-        require(level(noise, output, 4.15, 4.5) < -14, "FFT-v2 stopped tracking a fan after a mouth click");
+                "filter let a faint mouth click reopen the fan");
+        require(level(noise, output, 4.15, 4.5) < -14, "filter stopped tracking a fan after a mouth click");
 
         const auto restarted = process(v2, mix, 513, 20, kRate, true, &mix);
-        require(restarted.audio == output.audio, "FFT-v2 motor tracking depends on activation history or host buffers");
+        require(restarted.audio == output.audio, "filter motor tracking depends on activation history or host buffers");
     }
 }
 
@@ -656,11 +656,11 @@ void checkFftQuietBreathBesideFan(const char* v2) {
         }
         const auto output = process(v2, mix, 137);
         require(level(breath, output, 3.0, 3.39, true) > -10,
-                "FFT-v2 obscured a quiet breath next to a fan");
+                "filter obscured a quiet breath next to a fan");
         require(level(noise, output, 3.0, 3.39, true) < -15,
-                "FFT-v2 opened the fan band during a quiet breath");
+                "filter opened the fan band during a quiet breath");
         require(level(noise, output, 3.65, 4.75) < -17,
-                "FFT-v2 left the floor open after a quiet breath");
+                "filter left the floor open after a quiet breath");
     }
 }
 
@@ -682,9 +682,9 @@ void checkFftWhisperOverWhiteNoise(const char* v2) {
         // Evaluate the source and the noise in the same window. Good pause
         // suppression alone cannot tell us whether an onset opened every bin.
         require(level(whisper, y, 3.01, 3.06, true) > -2.3 && level(whisper, y, 3, 3.45, true) > -1.6,
-                "FFT-v2 thinned a soft unvoiced onset");
-        require(level(noise, y, 3, 3.45, true) < -6.6, "FFT-v2 passed unrelated noise under a whisper");
-        require(level(noise, y, 3.50, 3.60) < -16, "FFT-v2 left a noise tail after a whisper");
+                "filter thinned a soft unvoiced onset");
+        require(level(noise, y, 3, 3.45, true) < -6.6, "filter passed unrelated noise under a whisper");
+        require(level(noise, y, 3.50, 3.60) < -16, "filter left a noise tail after a whisper");
     }
 }
 
@@ -714,10 +714,10 @@ void checkFftFanRamp(const char* v2) {
             mix[i] = fan[i] + breath[i];
         }
         const auto y = process(v2, mix, 513);
-        require(level(fan, y, 2.8, 3.2) < -7, "FFT-v2 lost a learned fan as it accelerated");
-        require(level(breath, y, 3.2, 3.55, true) > -4, "FFT-v2 suppressed breath during fan acceleration");
-        require(level(fan, y, 3.2, 3.55, true) < -9, "FFT-v2 reopened a rising fan under a breath");
-        require(level(fan, y, 3.6, 4.1) < -6, "FFT-v2 lost the fan after a breath");
+        require(level(fan, y, 2.8, 3.2) < -7, "filter lost a learned fan as it accelerated");
+        require(level(breath, y, 3.2, 3.55, true) > -4, "filter suppressed breath during fan acceleration");
+        require(level(fan, y, 3.2, 3.55, true) < -9, "filter reopened a rising fan under a breath");
+        require(level(fan, y, 3.6, 4.1) < -6, "filter lost the fan after a breath");
     }
 }
 
@@ -731,8 +731,8 @@ void checkFftStationaryPeaks(const char* v2) {
             mix[i] += tone[i];
         }
         const auto output = process(v2, mix, 513);
-        require(level(tone, output, 1.0, 1.3, true) > -5, "FFT-v2 suppressed a new tonal attack");
-        require(level(tone, output, 4.5, 5.5, true) < -16, "FFT-v2 retained an isolated stationary peak");
+        require(level(tone, output, 1.0, 1.3, true) > -5, "filter suppressed a new tonal attack");
+        require(level(tone, output, 4.5, 5.5, true) < -16, "filter retained an isolated stationary peak");
     }
 
     for (double frequency : {120.0, 170.0, 240.0}) {
@@ -755,11 +755,11 @@ void checkFftStationaryPeaks(const char* v2) {
             mix[i] += fan[i] + voice[i];
         }
         const auto output = process(v2, mix, 513);
-        require(level(fan, output, 1.0, 1.3, true) > -5, "FFT-v2 suppressed the attack of a harmonic sound");
-        require(level(fan, output, 3.2, 3.8, true) < -15, "FFT-v2 retained stationary fan harmonics");
-        require(level(voice, output, 4.1, 5.9, true) > -6, "FFT-v2 suppressed a moving voice over fan harmonics");
+        require(level(fan, output, 1.0, 1.3, true) > -5, "filter suppressed the attack of a harmonic sound");
+        require(level(fan, output, 3.2, 3.8, true) < -15, "filter retained stationary fan harmonics");
+        require(level(voice, output, 4.1, 5.9, true) > -6, "filter suppressed a moving voice over fan harmonics");
         require(level(fan, output, 6.65, 6.95, true) < -15,
-                "FFT-v2 did not resume fan suppression promptly after speech");
+                "filter did not resume fan suppression promptly after speech");
     }
 
     Audio mix = whiteNoise(9 * kRate, 0.0013f, 403);
@@ -779,9 +779,9 @@ void checkFftStationaryPeaks(const char* v2) {
     }
     const auto output = process(v2, mix, 513);
     require(level(hum, output, 2, 3, true) < -16 && level(hum, output, 8, 8.9, true) < -16,
-            "FFT-v2 retained hum during speech gaps");
+            "filter retained hum during speech gaps");
     require(level(voice, output, 3.3, 6.2, true) > -5,
-            "FFT-v2 suppressed a moving harmonic voice near an established hum");
+            "filter suppressed a moving harmonic voice near an established hum");
 }
 
 void checkFftHarmonicHum(const char* v2) {
@@ -804,17 +804,17 @@ void checkFftHarmonicHum(const char* v2) {
         }
         std::fill(mix.begin() + 33 * kRate / 5, mix.end(), 0.0f);
         const auto output = process(v2, mix, 513);
-        require(level(hum, output, 1.0, 1.3, true) > -5, "FFT-v2 suppressed the start of a harmonic sound");
+        require(level(hum, output, 1.0, 1.3, true) > -5, "filter suppressed the start of a harmonic sound");
         require(level(hum, output, 2.0, 3.0, true) < -15 && level(hum, output, 5.7, 6.5, true) < -15,
-                "FFT-v2 retained harmonic mains hum");
+                "filter retained harmonic mains hum");
         require(level(voice, output, 3.15, 4.9, true) > -5,
-                "FFT-v2 suppressed a moving voice near the mains harmonics");
+                "filter suppressed a moving voice near the mains harmonics");
         require(std::all_of(output.audio.begin() + 34 * kRate / 5 + output.delay, output.audio.end(),
                            [](float sample) { return std::abs(sample) <= 1e-12f; }),
-                "FFT-v2 introduced ringing after the source muted");
+                "filter introduced ringing after the source muted");
         if (frequency == 60.0) {
             require(process(v2, mix, 513, 20, kRate, false, &mix).audio == output.audio,
-                    "FFT-v2 kept mains or noise tracking state after activation");
+                    "filter kept mains or noise tracking state after activation");
         }
     }
 }
@@ -831,7 +831,7 @@ void checkFftColoredNoiseStep(const char* v2) {
             for (std::size_t i = 3 * kRate; i < mix.size(); ++i) mix[i] += change[i];
             const auto output = process(v2, mix, 513);
             require(level(mix, output, 3.65, 4.25) < -7,
-                    "FFT-v2 did not track a change confined to part of the spectrum");
+                    "filter did not track a change confined to part of the spectrum");
             if (cutoff != 250) continue;
             for (double pitch : {82.0, 120.0, 180.0}) {
                 auto withVoice = mix;
@@ -846,9 +846,9 @@ void checkFftColoredNoiseStep(const char* v2) {
                 }
                 const auto voiced = process(v2, withVoice, 513);
                 require(level(voice, voiced, 3.45, 4.25, true) > -6,
-                        "FFT-v2 learned a low voice while tracking a noise increase");
+                        "filter learned a low voice while tracking a noise increase");
                 require(level(mix, voiced, 5.8, 6.5) < -7,
-                        "FFT-v2 did not resume noise tracking after speech ended");
+                        "filter did not resume noise tracking after speech ended");
             }
         }
     }
@@ -866,13 +866,13 @@ void checkFftWeakOnset(const char* v2) {
         mix[i] += fricative[i];
     }
     const auto output = process(v2, mix, 511);
-    require(level(fricative, output, 3, 3.03, true) > -15, "FFT-v2 lost a weak fricative onset");
-    require(level(fricative, output, 3, 3.12, true) > -15, "FFT-v2 lost a weak sustained fricative");
-    require(level(mix, output, 2, 3) < -17, "FFT-v2 opened repeatedly on steady noise");
+    require(level(fricative, output, 3, 3.03, true) > -15, "filter lost a weak fricative onset");
+    require(level(fricative, output, 3, 3.12, true) > -15, "filter lost a weak sustained fricative");
+    require(level(mix, output, 2, 3) < -17, "filter opened repeatedly on steady noise");
 
     const auto lowRateNoise = whiteNoise(4 * kRate, 0.002f, 128);
     const auto lowRate = process(v2, lowRateNoise, 511, 20, 16000);
-    require(level(lowRateNoise, lowRate, 1, 3) < -17, "FFT-v2 opened repeatedly on low-rate steady noise");
+    require(level(lowRateNoise, lowRate, 1, 3) < -17, "filter opened repeatedly on low-rate steady noise");
 }
 
 void checkFftWhineBesideFricative(const char* v2) {
@@ -922,22 +922,23 @@ void checkFftStrength(const char* v2) {
     for (float strength : {-1.0f, -2.0f, std::numeric_limits<float>::quiet_NaN(),
                            std::numeric_limits<float>::infinity()}) {
         require(process(v2, noise, 137, strength).audio == bypass.audio,
-                "FFT-v2 failed to normalize an out-of-range strength to zero");
+                "filter failed to normalize an out-of-range strength to zero");
     }
     require(process(v2, noise, 137, 41).audio == process(v2, noise, 137, 40).audio,
-            "FFT-v2 failed to clamp strength at 40 dB");
+            "filter failed to clamp strength at 40 dB");
 
     const auto quiet = whiteNoise(3 * kRate, 0.000009f, 225);
     require(level(quiet, process(v2, quiet, 137), 1.0, 2.5) < -15,
-            "FFT-v2 treated very quiet audio as a digital mute");
+            "filter treated very quiet audio as a digital mute");
     const auto invalidRate = process(v2, noise, 137, 20, 0);
     require(std::all_of(invalidRate.audio.begin(), invalidRate.audio.end(), [](float sample) { return std::isfinite(sample); }),
-            "FFT-v2 produced invalid audio for an invalid host sample rate");
+            "filter produced invalid audio for an invalid host sample rate");
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc != 3 && argc != 4) return 2;
+    const char* pluginUnderTest = argv[2];
     try {
         checkFft(argv[1], argv[2]);
         checkFftResume(argv[2]);
@@ -972,13 +973,14 @@ int main(int argc, char** argv) {
         checkStreaming(argv[2], 44100, 1024, 0, fftV3);
         checkStreaming(argv[2], 96000, 2048, 0, fftV3);
         if (argc == 4) {
+            pluginUnderTest = argv[3];
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);
             checkStreaming(argv[3], 96000, 2927, 2);
             checkXiphActivation(argv[3]);
         }
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "%s\n", error.what());
+        std::fprintf(stderr, "%s: %s\n", pluginUnderTest, error.what());
         return 1;
     }
     return 0;

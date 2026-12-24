@@ -924,7 +924,11 @@ MicState fakeState(const Options& options) {
     state.echo = options.fakeEchoGiven ? options.fakeEcho : !earphones;
     state.nsKnown = true;
     state.hasNoiseSelector = !options.fakeSteadyMissing;
+    state.hasNoiseTrial = state.hasNoiseSelector;
     state.hasNoiseDeferral = state.hasNoiseSelector;
+    if (state.hasNoiseSelector) {
+        state.noiseModeMax = state.noiseTrialMax = static_cast<int>(NoiseMode::FftV3);
+    }
     state.ns = options.fakeNs && !options.fakeSteady;  // パネルと同じく、2 つはどちらか 1 つ
     // 自動音量調整の設定が無い（0.4.0 からの再起動前）なら、一定の雑音を消すも無い扱い（parseSettingsList と同じ）
     state.steadyMissing = options.fakeSteadyMissing || options.fakeGainMissing;
@@ -1392,10 +1396,11 @@ int runSelfTest() {
             nameList.replace(at, 6, "- Name: ");
         }
         MicState selectedNoise;
-        parseSettingsList(nameList + "\n- Name: frame-mic.noise-mode\n  Value: 5\t[Saved: 5]\n", selectedNoise);
+        parseSettingsList(nameList + "\n- Name: frame-mic.noise-mode\n  Default: 0\t[Min: 0, Max: 5]\n"
+                                      "  Value: 5\t[Saved: 5]\n", selectedNoise);
         expect("Noise mode: read current value from older wpctl list format",
                selectedNoise.echoKnown && selectedNoise.nsKnown && selectedNoise.hasNoiseSelector &&
-                   selectedNoise.noiseMode() == NoiseMode::XiphRnn);
+                   selectedNoise.noiseMode() == NoiseMode::XiphRnn && selectedNoise.noiseModeMax == 5);
         parseSettingsList(list + "\n- Id: frame-mic.noise-mode\n  Value: 6\t[Saved: 6]\n"
                                "\n- Id: frame-mic.noise-trial\n  Value: 6\n", selectedNoise);
         expect("Noise mode and trial recognize FFT-v3",
@@ -2150,18 +2155,24 @@ int runSelfTest() {
         PanelModel model = loadedModel(false);
         model.state.steadyKnown = true;
         model.state.hasNoiseSelector = true;
+        model.state.hasNoiseTrial = true;
         model.state.hasNoiseDeferral = true;
+        model.state.noiseModeMax = model.state.noiseTrialMax = 6;
         model.state.steadyParams.nodeKnown = model.state.steadyParams.dbKnown = true;
         model.state.steadyParams.nodeId = 88;
         model.state.steadyParams.db = kSteadyDbDefault;
         panel.render(config, model);
         double x = 0.0;
         double y = 0.0;
-        const auto openModes = [&](MicPanel& subject, const PanelModel& current) {
-            const auto selector = subject.buttonRect(PanelAction::NoiseModeMenu);
-            subject.pointerDown(selector.x + selector.w / 2, selector.y + selector.h / 2, 0.0);
+        const auto click = [&](MicPanel& subject, const PanelModel& current, PanelAction action) {
+            const auto button = subject.buttonRect(action);
+            const PanelHit hit = subject.pointerDown(button.x + button.w / 2, button.y + button.h / 2, 0.0);
             subject.pointerUp();
             subject.render(config, current);
+            return hit;
+        };
+        const auto openModes = [&](MicPanel& subject, const PanelModel& current) {
+            click(subject, current, PanelAction::NoiseModeMenu);
         };
         expect("Off shows a collapsed noise selector and the muted RNN controls",
                panel.buttonCenter(PanelAction::NoiseModeMenu, x, y) && !panel.buttonCenter(PanelAction::NoiseModePick, x, y) &&
@@ -2191,6 +2202,17 @@ int runSelfTest() {
         panel.render(config, model);
         expect("Clicking outside dismisses the selector and consumes the click",
                outside.action == PanelAction::None && panel.buttonRect(PanelAction::NoiseModePick).w == 0);
+        click(panel, model, PanelAction::LanguageMenu);
+        const bool languageOpened = panel.buttonRect(PanelAction::LanguagePick).w > 0;
+        const PanelHit noiseWhileLanguageOpen = click(panel, model, PanelAction::NoiseModeMenu);
+        expect("The noise selector closes the language menu without opening a second menu",
+               languageOpened && noiseWhileLanguageOpen.action == PanelAction::None &&
+                   panel.buttonRect(PanelAction::LanguagePick).w == 0 && panel.buttonRect(PanelAction::NoiseModePick).w == 0);
+        openModes(panel, model);
+        const PanelHit languageWhileNoiseOpen = click(panel, model, PanelAction::LanguageMenu);
+        expect("The language selector closes the noise menu without opening a second menu",
+               languageWhileNoiseOpen.action == PanelAction::None &&
+                   panel.buttonRect(PanelAction::LanguagePick).w == 0 && panel.buttonRect(PanelAction::NoiseModePick).w == 0);
 
         model.state.steady = true;
         panel.render(config, model);
@@ -2226,32 +2248,42 @@ int runSelfTest() {
                    !fresh.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
                    fresh.buttonCenter(PanelAction::NoiseModePick, x, y, "steamos-rnn") &&
                    fresh.buttonCenter(PanelAction::NoiseModePick, x, y, "off"));
-        const auto noiseSchema = [](const std::string& schema) {
-            return parseAudioDevices(R"json([{"id":1,"type":"PipeWire:Interface:Metadata", "props":
-                {"metadata.name":"schema-sm-settings"},"metadata":[{"subject":0,"key":"frame-mic.noise-mode","value":)json" +
-                schema + "}]}]").noiseModeMax;
+        const auto noiseSettings = [&](const std::string& modeMax, const std::string& trialMax, bool canDefer) {
+            return list + "\n- Id: frame-mic.steady-noise\n  Value: false\n- Id: frame-mic.auto-gain\n  Value: true\n"
+                "- Id: frame-mic.noise-mode\n  Default: 0\t[Min: 0, Max: " + modeMax + "]\n  Value: 1\n"
+                "- Id: frame-mic.noise-trial\n  Default: 0\t[Min: 0, Max: " + trialMax + "]\n  Value: 0\n" +
+                (canDefer ? "- Id: frame-mic.noise-deferred\n  Value: 0\n" : "");
         };
         MicPanel upgrade(fonts);
         PanelModel beforeRestart = model;
-        beforeRestart.state.devices.noiseModeMax = noiseSchema(R"json({"type":"int","max":5})json");
+        parseSettingsList(noiseSettings("5", "5", false), beforeRestart.state);
         upgrade.render(config, beforeRestart);
         openModes(upgrade, beforeRestart);
         expect("An older numeric schema keeps FFT-v2 and XiphRNN selectable while waiting for FFT-v3 support",
-               beforeRestart.state.devices.noiseModeMax == 5 &&
+               beforeRestart.state.noiseModeMax == 5 && beforeRestart.state.noiseTrialMax == 5 &&
                    upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v2") &&
                    upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "xiphrnn") &&
                    !upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
                    writeNoiseMode(NoiseMode::FftV3, beforeRestart.state) == MicError::WriteNoiseNeedsRestart);
-        beforeRestart.state.devices.noiseModeMax = noiseSchema(R"json("{\"type\":\"int\",\"max\":6}")json");
-        beforeRestart.state.hasNoiseDeferral = false;
+        parseSettingsList(noiseSettings("6", "6", false), beforeRestart.state);
         upgrade.render(config, beforeRestart);
         expect("A tracker that supports mode 6 still needs the new policy to switch without interrupting recordings",
                !upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
                    writeNoiseMode(NoiseMode::FftV3, beforeRestart.state) == MicError::WriteNoiseNeedsRestart);
-        beforeRestart.state.hasNoiseDeferral = true;
+        parseSettingsList(noiseSettings("6", "5", true), beforeRestart.state);
+        upgrade.render(config, beforeRestart);
+        expect("An outdated trial limit prevents selecting FFT-v3",
+               !upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
+                   writeNoiseMode(NoiseMode::FftV3, beforeRestart.state) == MicError::WriteNoiseNeedsRestart);
+        parseSettingsList(noiseSettings("6", "?", true), beforeRestart.state);
+        upgrade.render(config, beforeRestart);
+        expect("An unreadable trial limit keeps FFT-v3 unavailable until settings can be read again",
+               !beforeRestart.state.noiseTrialMax && !upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
+                   writeNoiseMode(NoiseMode::FftV3, beforeRestart.state) == MicError::WriteNoiseSchemaUnavailable);
+        parseSettingsList(noiseSettings("6", "6", true), beforeRestart.state);
         upgrade.render(config, beforeRestart);
         expect("FFT-v3 becomes selectable once the running schema supports it",
-               beforeRestart.state.devices.noiseModeMax == 6 &&
+               beforeRestart.state.noiseModeMax == 6 && beforeRestart.state.noiseTrialMax == 6 &&
                    upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3"));
         bool advancedModesFit = true;
         for (const Language language : kLanguages) {

@@ -55,6 +55,7 @@ void logNoiseSelection(const char* source, NoiseMode requested, const MicState& 
         case MicError::WriteXiphRnnUnavailable:
         case MicError::WriteFftUnavailable: result = "filter_unavailable"; break;
         case MicError::WriteNoiseNeedsRestart: result = "noise_schema_outdated"; break;
+        case MicError::WriteNoiseSchemaUnavailable: result = "noise_schema_unavailable"; break;
         case MicError::WriteXiphRnn: result = "filter_activation_failed"; break;
         case MicError::WriteSteady: result = "steady_filter_failed"; break;
         default: break;
@@ -1063,13 +1064,14 @@ void MicWorker::run() {
                                    isSteadyOutput(state_.devices) && !steadyNodeChanged &&
                                    (monitor.hasNode(mode) || !monitor.connected());
         const bool applyPending = nsPending || steadyPending;
-        const bool noiseUnavailable = pendingNoiseError == MicError::WriteXiphRnnUnavailable ||
-                                      pendingNoiseError == MicError::WriteFftUnavailable ||
-                                      pendingNoiseError == MicError::WriteNoiseNeedsRestart;
-        const bool retryNoise = noiseUnavailable && !pendingNoiseOutput.empty() &&
-                               pendingNoiseOutput == state_.devices.defaultOutputKey &&
-                                !state_.noiseModeRequiresNewSchema(pendingNoiseMode) &&
-                                (monitor.hasNode(pendingNoiseMode) || !monitor.connected());
+        const bool waitingForSchema = pendingNoiseError == MicError::WriteNoiseNeedsRestart ||
+                                      pendingNoiseError == MicError::WriteNoiseSchemaUnavailable;
+        const bool waitingForFilter = pendingNoiseError == MicError::WriteXiphRnnUnavailable ||
+                                      pendingNoiseError == MicError::WriteFftUnavailable;
+        // A settings reload can leave the filter nodes and default devices unchanged.
+        const bool retryNoise = !pendingNoiseOutput.empty() && pendingNoiseOutput == state_.devices.defaultOutputKey &&
+                                (waitingForSchema || (waitingForFilter &&
+                                 (monitor.hasNode(pendingNoiseMode) || !monitor.connected())));
         if (retryNoise && now >= nextNoiseTry) {
             const MicState before = state_;
             MicState fresh = before;
@@ -1078,8 +1080,8 @@ void MicWorker::run() {
             lock.unlock();
             const bool sameOutput = isLiveOutput(pendingNoiseOutput, before.devices);
             if (sameOutput) {
-                if (!before.hasNoiseSelector) fresh = readMicState(false);
-                const MicError error = writeNoiseMode(pendingNoiseMode, fresh, true, strength);
+                const MicState settings = waitingForSchema || !before.hasNoiseSelector ? readMicSettings() : before;
+                const MicError error = writeNoiseMode(pendingNoiseMode, settings, true, strength);
                 if (error != pendingNoiseError) {
                     fresh = readMicState(false);
                     logNoiseSelection("retry", pendingNoiseMode, fresh, error);

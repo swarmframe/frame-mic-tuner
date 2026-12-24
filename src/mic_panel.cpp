@@ -953,7 +953,8 @@ std::string errorText(MicError error, const UiText& text) {
         case MicError::WriteNs: return text.errWriteNs;
         case MicError::WriteXiphRnn:
         case MicError::WriteXiphRnnUnavailable: return text.xiphRouteFailed;
-        case MicError::WriteFftUnavailable: return text.steadyStopped;
+        case MicError::WriteFftUnavailable:
+        case MicError::WriteNoiseSchemaUnavailable: return text.steadyStopped;
         case MicError::WriteNoiseNeedsRestart: return text.steadyNeedsReboot;
         case MicError::WriteSteady: return text.errWriteSteady;
         case MicError::WriteGain: return text.errWriteGain;
@@ -1131,26 +1132,23 @@ PanelHit MicPanel::pointerDown(double x, double y, double now) {
     bool inList = false;
     PanelHit hit = hitTest(x, y, &inList);
     hover_ = hit;
-    if (noiseMenuOpen_ || hit.action == PanelAction::NoiseModeMenu) {
+    // An open menu consumes outside clicks, including clicks on the other selector.
+    if (noiseMenuOpen_ || languageOpen_) {
         quitArmed_ = false;
         updateArmed_ = false;
-        noiseMenuOpen_ = !noiseMenuOpen_;
-        return hit.action == PanelAction::NoiseModePick ? hit : PanelHit{};
-    }
-    // 言語の一覧: 選ぶか、もう一度押すか、隣を押すと閉じる。隣を押したときはそのボタンは動かさない
-    if (languageOpen_ || hit.action == PanelAction::LanguageMenu) {
-        quitArmed_ = false;
-        updateArmed_ = false;
-    }
-    if (languageOpen_) {
-        const bool pick = hit.action == PanelAction::LanguagePick;
+        const bool pick = noiseMenuOpen_ ? hit.action == PanelAction::NoiseModePick
+                                         : hit.action == PanelAction::LanguagePick;
+        noiseMenuOpen_ = false;
         languageOpen_ = false;
         if (!pick) return {};
         applyLocal(hit);
         return hit;
     }
-    if (hit.action == PanelAction::LanguageMenu) {
-        languageOpen_ = true;
+    if (hit.action == PanelAction::NoiseModeMenu || hit.action == PanelAction::LanguageMenu) {
+        quitArmed_ = false;
+        updateArmed_ = false;
+        noiseMenuOpen_ = hit.action == PanelAction::NoiseModeMenu;
+        languageOpen_ = hit.action == PanelAction::LanguageMenu;
         return {};
     }
     if (inList || (overlay_ != PanelOverlay::None && listRect_.contains(x, y) && hit.action == PanelAction::None)) {
@@ -1764,6 +1762,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
     // 一定の雑音を消すは、設定がまだ無い（入れたあと Frame を再起動していない）間は押せない
     const bool steadyDisabled = state.steadyMissing;
     const bool advancedDisabled = !state.hasNoiseSelector;
+    const NoiseSchema fftV3Schema = state.noiseSchemaFor(NoiseMode::FftV3);
     const bool pluginStopped = viewingActive_ && state.loaded &&
         ((isFft(mode) && !state.steadyParams.nodeKnown) ||
          (checksNoiseRoute(mode) && state.noiseRoute == NoiseRoute::Unavailable));
@@ -1792,8 +1791,8 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
                    (state.noiseRoute == NoiseRoute::Unfiltered || state.noiseRoute == NoiseRoute::Unknown)) {
             note = t.steadyStopped;
             noteColor = kDangerText;
-        } else if (noiseMenuOpen_ && state.noiseModeRequiresNewSchema(NoiseMode::FftV3)) {
-            note = t.steadyNeedsReboot;
+        } else if (noiseMenuOpen_ && fftV3Schema != NoiseSchema::Supported) {
+            note = fftV3Schema == NoiseSchema::Outdated ? t.steadyNeedsReboot : t.loading;
         } else if (mode == NoiseMode::Valve) {
             note = t.nsHint;
         }
@@ -2462,7 +2461,7 @@ void MicPanel::drawNoiseModeMenu(const frame_ui::Canvas& ui, const UiText& t, co
         y += rowH;
         const bool enabled = (choice != NoiseMode::FftLegacy || !state.steadyMissing) &&
                              (!checksNoiseRoute(choice) ||
-                              (state.hasNoiseSelector && !state.noiseModeRequiresNewSchema(choice)));
+                              (state.hasNoiseSelector && state.noiseSchemaFor(choice) == NoiseSchema::Supported));
         const bool selected = known && mode == choice;
         const int hover = enabled ? look(row) : 0;
         if (selected) fillRounded(ui.cr, row, 10, kAccentTint);

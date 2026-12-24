@@ -113,6 +113,7 @@ enum class MicError {
     WriteXiphRnnUnavailable, ///< The XiphRNN filter is not ready for a switch yet.
     WriteFftUnavailable,   ///< The selected FFT filter is not ready for a switch yet.
     WriteNoiseNeedsRestart, ///< The running WirePlumber tracker needs reloading for the selected mode.
+    WriteNoiseSchemaUnavailable, ///< The running settings did not confirm support for this mode yet.
     WriteSteady,     ///< 一定の雑音を消すの切り替えに失敗（wpctl）
     WriteGain,       ///< 自動音量調整の切り替えに失敗（wpctl）
     WriteSteadyDb,   ///< 一定の雑音を消す強さを変えられない（pw-cli）
@@ -123,6 +124,7 @@ enum class MicError {
 };
 
 enum class NoiseRoute { Unknown, Unavailable, Idle, Active, Unfiltered, Deferred };
+enum class NoiseSchema { Supported, Outdated, Unknown };
 NoiseRoute parseNoiseRoute(NoiseMode mode, const std::string& dump);
 std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32_t recorderId);
 
@@ -167,6 +169,8 @@ struct MicState {
     bool hasNoiseSelector = false;   ///< The running tracker exposes the numeric noise mode setting.
     bool hasNoiseTrial = false;      ///< The tracker can expire an uncommitted filter switch
     bool hasNoiseDeferral = false;   ///< The tracker can wait for recordings to finish before changing the route.
+    std::optional<int> noiseModeMax;
+    std::optional<int> noiseTrialMax;
     int noiseSelection = 0;
     NoiseRoute noiseRoute = NoiseRoute::Unknown;
     std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.
@@ -192,9 +196,13 @@ struct MicState {
     bool ownEchoKnown = false;
     bool steadyApplied = true;  ///< 一定の雑音を消す強さの「かけたい値」を今のノードにかけ終えている（かけたい値が無いときも true）
     AudioDevices devices;       ///< 音の出口とマイクの一覧と、今の既定
-    bool noiseModeRequiresNewSchema(NoiseMode mode) const {
-        return (devices.noiseModeMax && static_cast<int>(mode) > *devices.noiseModeMax) ||
-               (mode == NoiseMode::FftV3 && hasNoiseSelector && !hasNoiseDeferral);
+    NoiseSchema noiseSchemaFor(NoiseMode mode) const {
+        const int selection = static_cast<int>(mode);
+        if ((noiseModeMax && selection > *noiseModeMax) || (noiseTrialMax && selection > *noiseTrialMax) ||
+            (mode == NoiseMode::FftV3 && hasNoiseSelector && !hasNoiseDeferral)) return NoiseSchema::Outdated;
+        if (mode == NoiseMode::FftV3 && (!hasNoiseSelector || !hasNoiseTrial || !noiseModeMax || !noiseTrialMax))
+            return NoiseSchema::Unknown;
+        return NoiseSchema::Supported;
     }
     MicError readError = MicError::None;   ///< 直近の読み取りの失敗
     MicError writeError = MicError::None;  ///< 直近の書き込みの失敗（次に成功するまで残す）
@@ -394,6 +402,9 @@ bool needSteadyWrite(const SteadyParams& now, double db, bool onlyIfChanged, con
  * @param state echoKnown・echo・nsKnown・ns・steadyKnown・steady・steadyMissing・readError を書き込む
  */
 void parseSettingsList(const std::string& text, MicState& state);
+
+/** Read the WirePlumber settings without inspecting the PipeWire graph or autostart. */
+MicState readMicSettings();
 
 /**
  * 設定・つながり・ミュート・自動起動・ノイズ除去の強さをまとめて読む（外部コマンドを最大 7 回呼ぶ。1 回 10〜40ms 程度）。

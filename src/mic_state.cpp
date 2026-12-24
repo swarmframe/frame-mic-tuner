@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -167,6 +168,21 @@ bool parseNoiseSelection(const std::string& text, int& selection) {
         (start + 1 < text.size() && !std::isspace(static_cast<unsigned char>(text[start + 1])))) return false;
     selection = value - '0';
     return true;
+}
+
+std::optional<int> parseNoiseMax(std::string_view entry) {
+    const size_t start = entry.find("\n  Default: ");
+    if (start == std::string_view::npos) return std::nullopt;
+    entry.remove_prefix(start + 1);
+    const std::string_view spec = entry.substr(0, entry.find('\n'));
+    constexpr std::string_view marker = ", Max: ";
+    const size_t max = spec.find(marker);
+    if (max == std::string_view::npos || spec.back() != ']') return std::nullopt;
+    const auto* end = spec.data() + spec.size() - 1;
+    int limit = 0;
+    const auto result = std::from_chars(spec.data() + max + marker.size(), end, limit);
+    if (result.ec != std::errc{} || result.ptr != end || limit < 0) return std::nullopt;
+    return limit;
 }
 }  // namespace
 
@@ -545,10 +561,14 @@ Autostart parseAutostart(const std::string& text) {
 }
 
 void parseSettingsList(const std::string& text, MicState& state) {
+    const std::string mode = settingEntry(text, kNoiseModeKey);
+    const std::string trial = settingEntry(text, kNoiseTrialKey);
     state.noiseSelection = 0;
-    state.hasNoiseSelector = parseNoiseSelection(settingEntry(text, kNoiseModeKey), state.noiseSelection);
-    int trial = 0;
-    state.hasNoiseTrial = parseNoiseSelection(settingEntry(text, kNoiseTrialKey), trial);
+    state.hasNoiseSelector = parseNoiseSelection(mode, state.noiseSelection);
+    state.noiseModeMax = parseNoiseMax(mode);
+    int trialSelection = 0;
+    state.hasNoiseTrial = parseNoiseSelection(trial, trialSelection);
+    state.noiseTrialMax = parseNoiseMax(trial);
     state.echoKnown = parseSettingFromList(text, kEchoCancelKey, state.echo);
     state.nsKnown = parseSettingFromList(text, kNoiseSuppressionKey, state.ns);
     state.steadyKnown = parseSettingFromList(text, kSteadyNoiseKey, state.steady);
@@ -618,7 +638,7 @@ bool panelUpdateNeedsRestart() {
     return markerMatchesBoot(marker);
 }
 
-MicState readMicState(bool withAutostart) {
+MicState readMicSettings() {
     MicState state;
     state.loaded = true;
     // 3 つの設定は、一覧表示 1 回でまとめて読む（wpctl の起動 1 回ぶん、キーごとに呼ぶのと同じ重さ）
@@ -652,7 +672,11 @@ MicState readMicState(bool withAutostart) {
                       retry && !settings.ok() ? " | retry: " : "",
                       settings.ok() ? "" : describeCommand(settingsArgv, settings).c_str());
     }
+    return state;
+}
 
+MicState readMicState(bool withAutostart) {
+    MicState state = readMicSettings();
     const std::vector<std::string> linkArgv = {"pw-link", "-l"};
     const CommandResult links = runCommand(linkArgv);
     if (links.ok()) {
@@ -723,6 +747,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
     return a.loaded == b.loaded && a.echoKnown == b.echoKnown && a.echo == b.echo && a.nsKnown == b.nsKnown &&
            a.ns == b.ns && a.hasNoiseSelector == b.hasNoiseSelector && a.hasNoiseTrial == b.hasNoiseTrial &&
            a.noiseSelection == b.noiseSelection && a.hasNoiseDeferral == b.hasNoiseDeferral &&
+           a.noiseModeMax == b.noiseModeMax && a.noiseTrialMax == b.noiseTrialMax &&
            a.noiseRoute == b.noiseRoute && a.pendingNoiseOutput == b.pendingNoiseOutput &&
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
@@ -1149,7 +1174,11 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
 }  // namespace
 
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::optional<double> strengthDb) {
-    if (checksNoiseRoute(mode) && before.noiseModeRequiresNewSchema(mode)) return MicError::WriteNoiseNeedsRestart;
+    if (checksNoiseRoute(mode)) {
+        const NoiseSchema schema = before.noiseSchemaFor(mode);
+        if (schema == NoiseSchema::Outdated) return MicError::WriteNoiseNeedsRestart;
+        if (schema == NoiseSchema::Unknown) return MicError::WriteNoiseSchemaUnavailable;
+    }
     if (before.hasNoiseSelector) {
         const bool changing = before.noiseMode() != mode;
         const bool v3Switch = changing && (before.noiseMode() == NoiseMode::FftV3 || mode == NoiseMode::FftV3);

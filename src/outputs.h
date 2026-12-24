@@ -3,7 +3,6 @@
 // 外部コマンドは固定の引数だけで呼ぶ。PipeWire・WirePlumber の再起動はしない。
 #pragma once
 
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,7 +25,6 @@ struct AudioEndpoint {
 struct AudioDevices {
     bool known = false;                  ///< 一覧を読めた（pw-dump）
     bool defaultsKnown = false;          ///< 既定を読めた（pw-metadata か pw-dump の default メタデータ）
-    std::optional<int> noiseModeMax;     ///< Upper bound in the running WirePlumber settings schema.
     std::vector<AudioEndpoint> outputs;  ///< つながっている音の出口（Frame のスピーカーが先頭）
     std::vector<AudioEndpoint> inputs;   ///< つながっているマイク（Frame 内蔵が先頭）
     std::string defaultSinkName;         ///< default.audio.sink のノード名
