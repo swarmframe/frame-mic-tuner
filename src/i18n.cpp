@@ -74,7 +74,7 @@ const UiText kEnglish = {
     "Strictness", "Lower lets more through", "Hold", "Sound kept after speech", "No effect while off", "Default",
     "Default: 23% · 500 ms (SteamOS)",
     // Fine-tune: noise filter type
-    "Built-in RNN", "FFT-Legacy", "FFT-v2", "XiphRNN", "XiphRNN (experimental)",
+    "Built-in RNN", "FFT-Legacy", "FFT-v2", "FFT-v3", "XiphRNN", "XiphRNN (experimental)",
     "XiphRNN is not active on the recording path", "Strength", "Too high muffles the voice",
     "Keeps breath and whispers; only lowers steady sounds like air purifiers and fans", "Default: 20 dB",
     "Restart Frame to load noise filters",
@@ -159,7 +159,7 @@ const UiText kSimplifiedChinese = {
     "人声门槛", "越低越容易收进轻声", "延长收音", "说完后还收音多久", "降噪已关闭", "恢复默认",
     "SteamOS 默认 23% · 500 ms",
     // 精细调整：噪声抑制的类型
-    "系统RNN", "FFT-Legacy", "FFT-v2", "XiphRNN", "XiphRNN（实验）",
+    "系统RNN", "FFT-Legacy", "FFT-v2", "FFT-v3", "XiphRNN", "XiphRNN（实验）",
     "XiphRNN 未接入录音链路", "降噪强度", "过高时声音会发闷",
     "压低风扇声等底噪，保留呼吸声和耳语", "默认 20 dB",
     "重启 Frame 后可用更多降噪模式",

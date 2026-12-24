@@ -297,7 +297,8 @@ def collect_installation(bundle, roots, state):
     bundle.copy("app/pending-activation.json", store / "pending-activation.json")
     library = HOME / ".local/lib" / APP
     installed = (INSTALL, HOME / ".local/bin" / f"{APP}-uninstall",
-                 *(library / name for name in ("frame-mic-denoise.so", "frame-mic-fft-v2.so", "frame-mic-xiphrnn.so")))
+                 *(library / name for name in ("frame-mic-denoise.so", "frame-mic-fft-v2.so", "frame-mic-xiphrnn.so",
+                                               "frame-mic-fft-v3.so")))
     bundle.command("app/installed-paths.txt", ("ls", "-ld", store / "current", store / "previous", *installed))
     bundle.command("app/installed-checksums.txt", ("sha256sum", *installed), timeout=20)
     bundle.command("app/version.txt", (INSTALL, "--version"))

@@ -111,7 +111,8 @@ enum class MicError {
     WriteNs,         ///< プリセットのうち、ノイズ除去の切り替えに失敗（wpctl）
     WriteXiphRnn,    ///< The XiphRNN filter or recording route could not be activated.
     WriteXiphRnnUnavailable, ///< The XiphRNN filter is not ready for a switch yet.
-    WriteFftV2Unavailable,   ///< The FFT-v2 filter is not ready for a switch yet.
+    WriteFftUnavailable,   ///< The selected FFT filter is not ready for a switch yet.
+    WriteNoiseNeedsRestart, ///< The running WirePlumber schema does not support the selected mode.
     WriteSteady,     ///< 一定の雑音を消すの切り替えに失敗（wpctl）
     WriteGain,       ///< 自動音量調整の切り替えに失敗（wpctl）
     WriteSteadyDb,   ///< 一定の雑音を消す強さを変えられない（pw-cli）
@@ -126,7 +127,7 @@ NoiseRoute parseNoiseRoute(NoiseMode mode, const std::string& dump);
 std::optional<NoiseMode> parseRecordingNoiseMode(const std::string& dump, uint32_t recorderId);
 
 inline bool checksNoiseRoute(NoiseMode mode) {
-    return mode == NoiseMode::FftV2 || mode == NoiseMode::XiphRnn;
+    return mode == NoiseMode::FftV2 || mode == NoiseMode::FftV3 || mode == NoiseMode::XiphRnn;
 }
 
 /** ノイズ除去の段の今の値（pw-dump ns_capture から読む）。 */
@@ -163,7 +164,7 @@ struct MicState {
     bool steadyMissing = false; ///< ほかの設定は読めたのに frame-mic.steady-noise が無い（入れたあと Frame をまだ再起動していない）
     /// 0.4.0 から更新して再起動する前（steadyMissing の扱い）だが、WirePlumber には frame-mic.steady-noise が true で残っている
     bool steadyLeftOn = false;
-    bool hasNoiseSelector = false;   ///< The running tracker supports all five modes
+    bool hasNoiseSelector = false;   ///< The running tracker exposes the numeric noise mode setting.
     bool hasNoiseTrial = false;      ///< The tracker can expire an uncommitted filter switch
     int noiseSelection = 0;
     NoiseRoute noiseRoute = NoiseRoute::Unknown;
@@ -190,6 +191,9 @@ struct MicState {
     bool ownEchoKnown = false;
     bool steadyApplied = true;  ///< 一定の雑音を消す強さの「かけたい値」を今のノードにかけ終えている（かけたい値が無いときも true）
     AudioDevices devices;       ///< 音の出口とマイクの一覧と、今の既定
+    bool noiseModeRequiresNewSchema(NoiseMode mode) const {
+        return devices.noiseModeMax && static_cast<int>(mode) > *devices.noiseModeMax;
+    }
     MicError readError = MicError::None;   ///< 直近の読み取りの失敗
     MicError writeError = MicError::None;  ///< 直近の書き込みの失敗（次に成功するまで残す）
     uint64_t writesDone = 0;    ///< Ticket of the last completed write in this snapshot.
@@ -330,6 +334,7 @@ bool parseNodePresent(const std::string& text, const char* nodeName);
  * @return 読めた値
  */
 const char* noisePluginNode(NoiseMode mode);
+NoiseMode customNoiseStageMode(const std::string& stage);
 SteadyParams readSteadyParams(NoiseMode mode = NoiseMode::FftLegacy);
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool onlyIfChanged = false);
 

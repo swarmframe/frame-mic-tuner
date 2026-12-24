@@ -39,11 +39,8 @@ enum class PanelAction {
     EchoOff,
     GainOn,           ///< エコー除去の自動音量調整: オン（エコー除去がオフの間は押せない）
     GainOff,          ///< エコー除去の自動音量調整: オフ
-    NsOn,             ///< ノイズ除去の種類: Valve のノイズ除去（声以外を消す）
-    NsOff,            ///< ノイズ除去の種類: オフ
-    FftV2On,
-    XiphRnnOn,
-    SteadyOn,         ///< ノイズ除去の種類: 一定の雑音を消す（Frame Mic Tuner のもの）
+    NoiseModeMenu,
+    NoiseModePick,    ///< index is the selected NoiseMode value.
     NsVadSlider,      ///< 判定の厳しさのバー（押したところへ飛び、そのままドラッグ）
     NsGraceSlider,    ///< 余韻のバー
     NsReset,          ///< 標準（SteamOS の既定 23% / 500ms）に戻す
@@ -370,10 +367,12 @@ private:
         std::string selectedOutput;
         std::string viewedOutput;
         bool languageOpen;
+        bool noiseMenuOpen;
 
         bool operator==(const InputLayout& other) const {
             return view == other.view && overlay == other.overlay && selectedOutput == other.selectedOutput &&
-                   viewedOutput == other.viewedOutput && languageOpen == other.languageOpen && buttons == other.buttons;
+                   viewedOutput == other.viewedOutput && languageOpen == other.languageOpen &&
+                   noiseMenuOpen == other.noiseMenuOpen && buttons == other.buttons;
         }
     };
 
@@ -398,6 +397,7 @@ private:
     bool quitArmed_ = false;
     double quitArmedUntil_ = 0.0;
     bool languageOpen_ = false;    ///< 言語の一覧が開いている
+    bool noiseMenuOpen_ = false;
     bool updateArmed_ = false;     ///< 「更新する」の 1 回目が押された（確認の表示）
     double updateArmedUntil_ = 0.0;
     double now_ = 0.0;             ///< tick() で知らされた時刻
@@ -502,6 +502,7 @@ private:
     void drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     /** 言語の一覧（足のドロップダウンの上に出す。開いているときだけ）。 */
     void drawLanguageMenu(const frame_ui::Canvas& ui, Language current);
+    void drawNoiseModeMenu(const frame_ui::Canvas& ui, const UiText& t, const MicState& state, NoiseMode mode, bool known);
     void drawOutputPicker(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawMicPicker(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model);
     /**

@@ -3,6 +3,7 @@
 // 外部コマンドは固定の引数だけで呼ぶ。PipeWire・WirePlumber の再起動はしない。
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@ struct AudioEndpoint {
 struct AudioDevices {
     bool known = false;                  ///< 一覧を読めた（pw-dump）
     bool defaultsKnown = false;          ///< 既定を読めた（pw-metadata か pw-dump の default メタデータ）
+    std::optional<int> noiseModeMax;     ///< Upper bound in the running WirePlumber settings schema.
     std::vector<AudioEndpoint> outputs;  ///< つながっている音の出口（Frame のスピーカーが先頭）
     std::vector<AudioEndpoint> inputs;   ///< つながっているマイク（Frame 内蔵が先頭）
     std::string defaultSinkName;         ///< default.audio.sink のノード名
@@ -141,8 +143,13 @@ enum class OutputKind {
 };
 
 // Values match frame-mic.noise-mode. Zero delegates to older boolean settings.
-enum class NoiseMode { Off = 1, Valve, FftLegacy, FftV2, XiphRnn };
-constexpr bool isFft(NoiseMode mode) { return mode == NoiseMode::FftLegacy || mode == NoiseMode::FftV2; }
+enum class NoiseMode { Off = 1, Valve = 2, FftLegacy = 3, FftV2 = 4, XiphRnn = 5, FftV3 = 6 };
+inline constexpr NoiseMode kNoiseModes[] = {
+    NoiseMode::Off, NoiseMode::Valve, NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::FftV3, NoiseMode::XiphRnn,
+};
+constexpr bool isFft(NoiseMode mode) {
+    return mode == NoiseMode::FftLegacy || mode == NoiseMode::FftV2 || mode == NoiseMode::FftV3;
+}
 const char* noiseModeName(NoiseMode mode);
 
 /**

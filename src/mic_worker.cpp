@@ -53,7 +53,8 @@ void logNoiseSelection(const char* source, NoiseMode requested, const MicState& 
     switch (error) {
         case MicError::None: result = "accepted"; break;
         case MicError::WriteXiphRnnUnavailable:
-        case MicError::WriteFftV2Unavailable: result = "filter_unavailable"; break;
+        case MicError::WriteFftUnavailable: result = "filter_unavailable"; break;
+        case MicError::WriteNoiseNeedsRestart: result = "noise_schema_outdated"; break;
         case MicError::WriteXiphRnn: result = "filter_activation_failed"; break;
         case MicError::WriteSteady: result = "steady_filter_failed"; break;
         default: break;
@@ -243,8 +244,9 @@ public:
         return core_ ? std::min(nextDefaultRead_, defaultReadDeadline_) : retryAt_;
     }
     bool hasNode(NoiseMode mode) const {
-        const size_t index = mode == NoiseMode::FftV2 ? 1 : (mode == NoiseMode::XiphRnn ? 2 : 0);
-        return nodes_[index] != SPA_ID_INVALID;
+        if (!checksNoiseRoute(mode)) mode = NoiseMode::FftLegacy;
+        const auto selected = std::find(kPlugins.begin(), kPlugins.end(), mode);
+        return selected != kPlugins.end() && nodes_[selected - kPlugins.begin()] != SPA_ID_INVALID;
     }
     bool connected() const { return registry_ != nullptr; }
 
@@ -386,8 +388,10 @@ private:
     bool defaultsUpdated_ = false;
     bool nsChanged_ = false;
     std::chrono::steady_clock::time_point retryAt_ {};
-    static constexpr std::array<NoiseMode, 3> kPlugins = {NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::XiphRnn};
-    std::array<uint32_t, kPlugins.size()> nodes_ = {SPA_ID_INVALID, SPA_ID_INVALID, SPA_ID_INVALID};
+    static constexpr std::array<NoiseMode, 4> kPlugins = {
+        NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::XiphRnn, NoiseMode::FftV3,
+    };
+    std::array<uint32_t, kPlugins.size()> nodes_ = {SPA_ID_INVALID, SPA_ID_INVALID, SPA_ID_INVALID, SPA_ID_INVALID};
     bool disconnected_ = false;
     bool changed_ = false;
 };
@@ -1054,9 +1058,11 @@ void MicWorker::run() {
                                    (monitor.hasNode(mode) || !monitor.connected());
         const bool applyPending = nsPending || steadyPending;
         const bool noiseUnavailable = pendingNoiseError == MicError::WriteXiphRnnUnavailable ||
-                                      pendingNoiseError == MicError::WriteFftV2Unavailable;
+                                      pendingNoiseError == MicError::WriteFftUnavailable ||
+                                      pendingNoiseError == MicError::WriteNoiseNeedsRestart;
         const bool retryNoise = noiseUnavailable && !pendingNoiseOutput.empty() &&
                                pendingNoiseOutput == state_.devices.defaultOutputKey &&
+                                !state_.noiseModeRequiresNewSchema(pendingNoiseMode) &&
                                 (monitor.hasNode(pendingNoiseMode) || !monitor.connected());
         if (retryNoise && now >= nextNoiseTry) {
             const MicState before = state_;

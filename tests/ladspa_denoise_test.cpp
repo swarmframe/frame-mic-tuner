@@ -934,7 +934,7 @@ void checkFftStrength(const char* v2) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) return 2;
+    if (argc != 3 && argc != 4) return 2;
     try {
         checkFft(argv[1], argv[2]);
         checkFftResume(argv[2]);
@@ -967,10 +967,12 @@ int main(int argc, char** argv) {
         checkStreaming(argv[2], 16000, 256);
         checkStreaming(argv[2], 44100, 1024);
         checkStreaming(argv[2], 96000, 2048);
-        checkStreaming(argv[3], kRate, 1440);
-        checkStreaming(argv[3], 44100, 1353, 2);
-        checkStreaming(argv[3], 96000, 2927, 2);
-        checkXiphActivation(argv[3]);
+        if (argc == 4) {
+            checkStreaming(argv[3], kRate, 1440);
+            checkStreaming(argv[3], 44100, 1353, 2);
+            checkStreaming(argv[3], 96000, 2927, 2);
+            checkXiphActivation(argv[3]);
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -31,6 +31,9 @@ constexpr const char* kXiphRnnCapture = "frame_mic_xiphrnn_capture";
 constexpr const char* kXiphRnnSource = "frame_mic_xiphrnn_source";
 constexpr const char* kFftV2Capture = "frame_mic_fft_v2_capture";
 constexpr const char* kFftV2Source = "frame_mic_fft_v2_source";
+constexpr const char* kFftV3Capture = "frame_mic_fft_v3_capture";
+constexpr const char* kFftV3Source = "frame_mic_fft_v3_source";
+constexpr char kMaxNoiseSelection = '0' + static_cast<int>(NoiseMode::FftV3);
 constexpr const char* kNoiseTrialKey = "frame-mic.noise-trial";
 constexpr const char* kSerialIdentityPrefix = "serial:";
 /** 通り道の終点（ここから既定のマイク alsa_loopback_device... になってアプリに届く）。 */
@@ -82,7 +85,7 @@ ChainStage stageOf(const std::string& prefix) {
     stage.name = prefix;
     if (prefix == "eq") {
         stage.kind = ChainStage::Kind::Eq;
-    } else if ((startsWith(prefix, kSteadyStagePrefix) || prefix == "frame_mic_fft_v2" || prefix == "frame_mic_xiphrnn")) {
+    } else if (customNoiseStageMode(prefix) != NoiseMode::Off) {
         stage.kind = ChainStage::Kind::SteadyNoise;
     } else if (startsWith(prefix, "echo_cancel") || startsWith(prefix, kOwnEchoStagePrefix)) {
         // Valve のエコー除去と、自動音量調整なしの方（どちらか 1 つだけが入る）
@@ -159,7 +162,7 @@ bool parseNoiseSelection(const std::string& text, int& selection) {
     if (pos == std::string::npos || pos + 7 >= text.size()) return false;
     const size_t start = pos + 7;
     const char value = text[start];
-    if (value < '0' || value > '5' ||
+    if (value < '0' || value > kMaxNoiseSelection ||
         (start + 1 < text.size() && !std::isspace(static_cast<unsigned char>(text[start + 1])))) return false;
     selection = value - '0';
     return true;
@@ -261,6 +264,7 @@ bool frameRouteSource(const std::string& name) {
 
 NoiseMode filterMode(const std::string& name) {
     if (name == kFftV2Source) return NoiseMode::FftV2;
+    if (name == kFftV3Source) return NoiseMode::FftV3;
     if (name == kXiphRnnSource) return NoiseMode::XiphRnn;
     if (name == "frame_mic_denoise_source") return NoiseMode::FftLegacy;
     if (startsWith(name, "ns_") || startsWith(name, "dsp_")) return NoiseMode::Valve;
@@ -780,8 +784,16 @@ NsParams parseNsDump(const std::string& text) {
 
 const char* noisePluginNode(NoiseMode mode) {
     if (mode == NoiseMode::FftV2) return kFftV2Capture;
+    if (mode == NoiseMode::FftV3) return kFftV3Capture;
     if (mode == NoiseMode::XiphRnn) return kXiphRnnCapture;
     return kSteadyNodeName;
+}
+
+NoiseMode customNoiseStageMode(const std::string& stage) {
+    if (stage == "frame_mic_fft_v2") return NoiseMode::FftV2;
+    if (stage == "frame_mic_fft_v3") return NoiseMode::FftV3;
+    if (stage == "frame_mic_xiphrnn") return NoiseMode::XiphRnn;
+    return startsWith(stage, kSteadyStagePrefix) ? NoiseMode::FftLegacy : NoiseMode::Off;
 }
 
 SteadyParams parseSteadyDump(const std::string& text, NoiseMode mode) {
@@ -1012,7 +1024,7 @@ std::optional<NoiseSelection> readNoiseSelection(const char* key = kNoiseModeKey
     const size_t pos = result.out.find("Saved: ");
     if (pos == std::string::npos) return NoiseSelection{current, std::nullopt};
     const size_t start = pos + 7;
-    if (start >= result.out.size() || result.out[start] < '0' || result.out[start] > '5') return std::nullopt;
+    if (start >= result.out.size() || result.out[start] < '0' || result.out[start] > kMaxNoiseSelection) return std::nullopt;
     if (start + 1 < result.out.size() && result.out[start + 1] != ')' && result.out[start + 1] != ']' &&
         !std::isspace(static_cast<unsigned char>(result.out[start + 1]))) return std::nullopt;
     return NoiseSelection{current, result.out[start] - '0'};
@@ -1047,7 +1059,7 @@ NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before) {
 
 MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTrial) {
     const bool xiph = mode == NoiseMode::XiphRnn;
-    const auto unavailable = xiph ? MicError::WriteXiphRnnUnavailable : MicError::WriteFftV2Unavailable;
+    const auto unavailable = xiph ? MicError::WriteXiphRnnUnavailable : MicError::WriteFftUnavailable;
     const int selection = static_cast<int>(mode);
     const NoiseGraph before = readNoiseGraph(mode);
     if (before.route == NoiseRoute::Unavailable || before.route == NoiseRoute::Unknown) {
@@ -1112,6 +1124,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
 }  // namespace
 
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip) {
+    if (checksNoiseRoute(mode) && before.noiseModeRequiresNewSchema(mode)) return MicError::WriteNoiseNeedsRestart;
     if (before.hasNoiseSelector) {
         if (checksNoiseRoute(mode)) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial);
         const int selection = static_cast<int>(mode);
@@ -1126,7 +1139,7 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip) {
     // During an upgrade the old tracker can keep handling its three modes until
     // WirePlumber reloads. Turn the old filter off before enabling another one.
     if (mode == NoiseMode::XiphRnn) return MicError::WriteXiphRnnUnavailable;
-    if (mode == NoiseMode::FftV2) return MicError::WriteFftV2Unavailable;
+    if (checksNoiseRoute(mode)) return MicError::WriteFftUnavailable;
     const bool ns = mode == NoiseMode::Valve;
     const bool steady = mode == NoiseMode::FftLegacy;
     const bool writeNs = !skip || !before.nsKnown || before.ns != ns;
@@ -1174,8 +1187,7 @@ std::string describeChain(const MicState& state) {
             case ChainStage::Kind::NoiseSuppression: text += " → ノイズ除去"; break;
             case ChainStage::Kind::SteadyNoise:
                 text += " → ";
-                text += noiseModeName(stage.name == "frame_mic_fft_v2" ? NoiseMode::FftV2 :
-                                      stage.name == "frame_mic_xiphrnn" ? NoiseMode::XiphRnn : NoiseMode::FftLegacy);
+                text += noiseModeName(customNoiseStageMode(stage.name));
                 break;
             case ChainStage::Kind::Other: text += " → " + stage.name; break;
         }

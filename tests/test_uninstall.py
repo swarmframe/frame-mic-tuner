@@ -1759,7 +1759,7 @@ with open(sys.argv[1], "r+b") as source:
                    for name in shared.DENOISE_PLUGINS]
         unit = self.write(self.paths["config"] / "systemd/user" / shared.FILTER, "filter unit")
         settings = self.write(self.paths["wp_state"] / "sm-settings",
-                              f"[sm-settings]\n{shared.NOISE_MODE_KEY}=5\n")
+                              f"[sm-settings]\n{shared.NOISE_MODE_KEY}=6\n")
 
         with patch.object(shared, "wait_for_graph", self.check_graph), \
                 patch.object(shared, "graph", return_value=objects):

@@ -1350,6 +1350,10 @@ int runSelfTest() {
         expect("Noise mode: read current value from older wpctl list format",
                selectedNoise.echoKnown && selectedNoise.nsKnown && selectedNoise.hasNoiseSelector &&
                    selectedNoise.noiseMode() == NoiseMode::XiphRnn);
+        parseSettingsList(list + "\n- Id: frame-mic.noise-mode\n  Value: 6\t[Saved: 6]\n"
+                               "\n- Id: frame-mic.noise-trial\n  Value: 6\n", selectedNoise);
+        expect("Noise mode and trial recognize FFT-v3",
+               selectedNoise.hasNoiseSelector && selectedNoise.hasNoiseTrial && selectedNoise.noiseMode() == NoiseMode::FftV3);
         const std::string steadyLine = "\n- Id: frame-mic.steady-noise\n  Default: false\n  Value: true\t[Saved: true]\n";
         const std::string gainOnLine = "\n- Id: frame-mic.auto-gain\n  Default: true\n  Value: true\t[Saved: true]\n";
         MicState withSteady;
@@ -1546,6 +1550,17 @@ int runSelfTest() {
                parseNoiseRoute(NoiseMode::FftV2, filteredFrame + link(8, 4) + "]") == NoiseRoute::Unfiltered);
         expect("FFT-v2: a recorder directly using the raw mic leaves the shared filter idle",
                parseNoiseRoute(NoiseMode::FftV2, graph + fftFilter + link(1, 4) + "]") == NoiseRoute::Idle);
+        const std::string fftV3Filter = R"json(,
+            {"id":18,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_fft_v3_capture"}}},
+            {"id":19,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_fft_v3_source"}}})json";
+        const std::string fftV3Route = graph + fftFilter + fftV3Filter + link(1, 18) + link(19, 2) + link(3, 4) + "]";
+        const std::string stackedFft = graph + fftFilter + fftV3Filter + link(1, 11) + link(12, 18) + link(19, 2) + link(3, 4) + "]";
+        expect("FFT-v3 verifies its own route, with exactly one noise filter",
+               parseNoiseRoute(NoiseMode::FftV3, filteredFrame + "]") == NoiseRoute::Unavailable &&
+                   parseNoiseRoute(NoiseMode::FftV3, fftV3Route) == NoiseRoute::Active &&
+                   parseNoiseRoute(NoiseMode::FftV2, fftV3Route) == NoiseRoute::Unfiltered &&
+                   parseNoiseRoute(NoiseMode::FftV3, stackedFft) == NoiseRoute::Unfiltered &&
+                   parseRecordingNoiseMode(fftV3Route, 4) == NoiseMode::FftV3);
         const std::string builtinRnn = R"json(,
             {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_capture"}}},
             {"id":14,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"ns_source"}}})json";
@@ -2077,33 +2092,50 @@ int runSelfTest() {
         panel.render(config, model);
         double x = 0.0;
         double y = 0.0;
-        const bool fiveShown = panel.buttonCenter(PanelAction::NsOff, x, y) && panel.buttonCenter(PanelAction::NsOn, x, y) &&
-                                panel.buttonCenter(PanelAction::SteadyOn, x, y) && panel.buttonCenter(PanelAction::FftV2On, x, y) &&
-                                panel.buttonCenter(PanelAction::XiphRnnOn, x, y);
-        expect("Off shows five mode buttons and the muted RNN controls",
-               fiveShown && panel.trackCenter(PanelAction::NsVadSlider, x, y) &&
-                   !panel.trackCenter(PanelAction::SteadySlider, x, y) && panel.buttonRect(PanelAction::NsReset).y == 514);
-        panel.buttonCenter(PanelAction::SteadyOn, x, y);
+        const auto openModes = [&](MicPanel& subject, const PanelModel& current) {
+            const auto selector = subject.buttonRect(PanelAction::NoiseModeMenu);
+            subject.pointerDown(selector.x + selector.w / 2, selector.y + selector.h / 2, 0.0);
+            subject.pointerUp();
+            subject.render(config, current);
+        };
+        expect("Off shows a collapsed noise selector and the muted RNN controls",
+               panel.buttonCenter(PanelAction::NoiseModeMenu, x, y) && !panel.buttonCenter(PanelAction::NoiseModePick, x, y) &&
+                   panel.trackCenter(PanelAction::NsVadSlider, x, y) && !panel.trackCenter(PanelAction::SteadySlider, x, y) &&
+                   panel.buttonRect(PanelAction::NsReset).y == 514);
+        openModes(panel, model);
+        bool allModesShown = true;
+        double bottom = panel.buttonRect(PanelAction::NoiseModeMenu).bottom();
+        for (NoiseMode choice : kNoiseModes) {
+            const auto row = panel.buttonRect(PanelAction::NoiseModePick, noiseModeName(choice));
+            allModesShown &= row.w > 0 && row.y >= bottom && row.x >= 50 && row.right() <= 666 && row.bottom() <= 674;
+            bottom = row.bottom();
+        }
+        expect("Noise selector lists six modes in separate rows above the footer", allModesShown);
+        panel.buttonCenter(PanelAction::NoiseModePick, x, y, noiseModeName(NoiseMode::FftV3));
         const PanelHit picked = panel.pointerDown(x, y, 0.0);
         panel.pointerUp();
-        expect("ノイズ除去の種類: 「一定の雑音を消す」を押すと SteadyOn を返す", picked.action == PanelAction::SteadyOn);
+        expect("Noise selector returns FFT-v3 when its row is picked",
+               picked.action == PanelAction::NoiseModePick && picked.index == static_cast<int>(NoiseMode::FftV3));
+        panel.render(config, model);
+        expect("Noise selector closes after picking a mode", panel.buttonRect(PanelAction::NoiseModePick).w == 0);
+        openModes(panel, model);
+        panel.buttonCenter(PanelAction::TabQuick, x, y);
+        const PanelHit outside = panel.pointerDown(x, y, 0.0);
+        panel.pointerUp();
+        panel.render(config, model);
+        expect("Clicking outside dismisses the selector and consumes the click",
+               outside.action == PanelAction::None && panel.buttonRect(PanelAction::NoiseModePick).w == 0);
 
-        // 一定の雑音を消すにした: 消す強さのバー 1 本と、標準に戻す（20 dB）
         model.state.steady = true;
         panel.render(config, model);
-        const frame_ui::Rect steadyOption = panel.buttonRect(PanelAction::SteadyOn);
-        const frame_ui::Rect valveOption = panel.buttonRect(PanelAction::NsOn);
+        const frame_ui::Rect select = panel.buttonRect(PanelAction::NoiseModeMenu);
         const frame_ui::Rect reset = panel.buttonRect(PanelAction::SteadyReset);
         double sx = 0.0;
         double sy = 0.0;
         const bool steadyBar = panel.trackCenter(PanelAction::SteadySlider, sx, sy);
-        expect("一定の雑音を消す: 消す強さのバーと標準に戻す（y 514）を出し、Valve のバーは出さない",
+        expect("FFT-Legacy shows its strength slider and reset beneath the selector",
                steadyBar && !panel.trackCenter(PanelAction::NsVadSlider, x, y) && reset.y == 514 &&
-                   !panel.buttonCenter(PanelAction::NsReset, x, y));
-        expect("一定の雑音を消す: 3 つの切り替えは横に並び、バーより上で、左のカードの中に収まる",
-               valveOption.right() <= steadyOption.x + 0.5 && steadyOption.bottom() <= sy - 24 &&
-                   steadyOption.right() <= 666.5 && panel.buttonRect(PanelAction::NsOff).x >= 50 - 0.5 &&
-                   reset.bottom() <= 568);
+                   !panel.buttonCenter(PanelAction::NsReset, x, y) && select.bottom() <= sy - 24 && reset.bottom() <= 568);
         // バーをドラッグして離す: 消す強さだけが返り、ノイズ除去のバーとしては終わらない
         panel.pointerDown(sx, sy, 1.0);  // 真ん中 → 20 dB 前後
         panel.pointerMove(sx + 400, sy);  // 右端まで → 40 dB
@@ -2122,34 +2154,49 @@ int runSelfTest() {
         PanelModel old = loadedModel(false);
         old.state.steadyMissing = true;
         fresh.render(config, old);
-        expect("設定がまだ無い: 「一定の雑音を消す」は押せず、オフ・Valve のノイズ除去は押せる",
-               !fresh.buttonCenter(PanelAction::SteadyOn, x, y) && fresh.buttonCenter(PanelAction::NsOn, x, y) &&
-                   fresh.buttonCenter(PanelAction::NsOff, x, y));
-        // どの言語でも、細かく調整の部品が左のカードの中に収まり、つながりの枠（y 568）に届かない
-        bool fits = true;
-        for (const Language language : kLanguages) {
-            config.language = language;
-            panel.render(config, model);
-            const frame_ui::Rect r = panel.buttonRect(PanelAction::SteadyReset);
-            const frame_ui::Rect on = panel.buttonRect(PanelAction::SteadyOn);
-            fits = fits && r.w > 0 && r.x >= 50 && r.right() <= 666.5 && r.bottom() <= 568 && on.right() <= 666.5;
-        }
-        expect("一定の雑音を消す: どの言語でも標準に戻すと切り替えが左のカードの中に収まる", fits);
+        openModes(fresh, old);
+        expect("A legacy tracker leaves only Off and Built-in RNN selectable before restart",
+               !fresh.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-legacy") &&
+                   !fresh.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
+                   fresh.buttonCenter(PanelAction::NoiseModePick, x, y, "steamos-rnn") &&
+                   fresh.buttonCenter(PanelAction::NoiseModePick, x, y, "off"));
+        const auto noiseSchema = [](const std::string& schema) {
+            return parseAudioDevices(R"json([{"id":1,"type":"PipeWire:Interface:Metadata", "props":
+                {"metadata.name":"schema-sm-settings"},"metadata":[{"subject":0,"key":"frame-mic.noise-mode","value":)json" +
+                schema + "}]}]").noiseModeMax;
+        };
+        MicPanel upgrade(fonts);
+        PanelModel beforeRestart = model;
+        beforeRestart.state.devices.noiseModeMax = noiseSchema(R"json({"type":"int","max":5})json");
+        upgrade.render(config, beforeRestart);
+        openModes(upgrade, beforeRestart);
+        expect("An older numeric schema keeps FFT-v2 and XiphRNN selectable while waiting for FFT-v3 support",
+               beforeRestart.state.devices.noiseModeMax == 5 &&
+                   upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v2") &&
+                   upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "xiphrnn") &&
+                   !upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3") &&
+                   writeNoiseMode(NoiseMode::FftV3, beforeRestart.state) == MicError::WriteNoiseNeedsRestart);
+        beforeRestart.state.devices.noiseModeMax = noiseSchema(R"json("{\"type\":\"int\",\"max\":6}")json");
+        upgrade.render(config, beforeRestart);
+        expect("FFT-v3 becomes selectable once the running schema supports it",
+               beforeRestart.state.devices.noiseModeMax == 6 &&
+                   upgrade.buttonCenter(PanelAction::NoiseModePick, x, y, "fft-v3"));
         bool advancedModesFit = true;
         for (const Language language : kLanguages) {
             config.language = language;
-            model.state.noiseSelection = static_cast<int>(NoiseMode::FftV2);
-            panel.render(config, model);
-            advancedModesFit &= panel.trackCenter(PanelAction::SteadySlider, x, y);
-            const auto v2 = panel.buttonRect(PanelAction::FftV2On);
-            const auto xiph = panel.buttonRect(PanelAction::XiphRnnOn);
-            advancedModesFit &= v2.w > 0 && xiph.w > 0 && v2.right() <= xiph.x + 0.5 && xiph.right() <= 666.5;
+            for (const NoiseMode fft : {NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::FftV3}) {
+                model.state.noiseSelection = static_cast<int>(fft);
+                panel.render(config, model);
+                const auto r = panel.buttonRect(PanelAction::SteadyReset);
+                advancedModesFit &= panel.trackCenter(PanelAction::SteadySlider, x, y) &&
+                                    r.w > 0 && r.x >= 50 && r.right() <= 666.5 && r.bottom() <= 568;
+            }
             model.state.noiseSelection = static_cast<int>(NoiseMode::XiphRnn);
             panel.render(config, model);
             advancedModesFit &= !panel.trackCenter(PanelAction::SteadySlider, x, y) &&
                                 !panel.trackCenter(PanelAction::NsVadSlider, x, y);
         }
-        expect("Advanced noise modes fit both languages and show their own controls", advancedModesFit);
+        expect("FFT modes and XiphRNN show their own controls in both languages", advancedModesFit);
         expect("ノイズ除去の種類: 2 つの設定から決める（両方オンなら一定の雑音を消す）",
                noiseModeOf(true, true) == NoiseMode::FftLegacy && noiseModeOf(true, false) == NoiseMode::Valve &&
                    noiseModeOf(false, true) == NoiseMode::FftLegacy && noiseModeOf(false, false) == NoiseMode::Off);
@@ -2461,10 +2508,7 @@ int runOverlay(const Options& options) {
             p.setNoiseMode(NoiseMode::Off);
         });
     };
-    /**
-     * エコー除去・自動音量調整を切り替えるか、ノイズ除去の種類を選ぶ（表示している出口の設定として覚え、今の出口なら書く）。
-     * @param action EchoOn / EchoOff / GainOn / GainOff / NsOff（オフ）/ NsOn（Valve のノイズ除去）/ SteadyOn（一定の雑音を消す）
-     */
+    // Apply echo or gain to the viewed output and update the live route when it is active.
     const auto applyToggle = [&](PanelAction action) {
         if (action == PanelAction::EchoOn || action == PanelAction::EchoOff) {
             const bool on = action == PanelAction::EchoOn;
@@ -2490,14 +2534,8 @@ int runOverlay(const Options& options) {
             changeViewedProfile([on](OutputProfile& p) { p.autoGain = on; });
             return;
         }
-        NoiseMode mode = NoiseMode::Off;
-        switch (action) {
-            case PanelAction::NsOn: mode = NoiseMode::Valve; break;
-            case PanelAction::SteadyOn: mode = NoiseMode::FftLegacy; break;
-            case PanelAction::FftV2On: mode = NoiseMode::FftV2; break;
-            case PanelAction::XiphRnnOn: mode = NoiseMode::XiphRnn; break;
-            default: break;
-        }
+    };
+    const auto selectNoiseMode = [&](NoiseMode mode) {
         std::fprintf(stderr, "[操作] ノイズ除去: %s（%s）\n", noiseModeName(mode),
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
         if (checksNoiseRoute(mode) && viewingLive()) {
@@ -2642,6 +2680,7 @@ int runOverlay(const Options& options) {
             case PanelAction::ShowUpdates:
             case PanelAction::ShowSettings:      // 画面・重ねた画面の切り替えはパネルの中だけ
             case PanelAction::CloseOverlay:
+            case PanelAction::NoiseModeMenu:
             case PanelAction::UpdateInstall:     // 1 回目は確認の表示（パネルの中）
             case PanelAction::UpdateConfirmNo:
             case PanelAction::NsVadSlider:       // バーはドラッグのたびに下で送る
@@ -2669,12 +2708,8 @@ int runOverlay(const Options& options) {
             case PanelAction::EchoOn:
             case PanelAction::EchoOff:
             case PanelAction::GainOn:
-            case PanelAction::GainOff:
-            case PanelAction::NsOn:
-            case PanelAction::NsOff:
-            case PanelAction::FftV2On:
-            case PanelAction::XiphRnnOn:
-            case PanelAction::SteadyOn: applyToggle(action); break;
+            case PanelAction::GainOff: applyToggle(action); break;
+            case PanelAction::NoiseModePick: selectNoiseMode(static_cast<NoiseMode>(hit.index)); break;
             case PanelAction::NsReset:
                 std::fprintf(stderr, "[操作] ノイズ除去の強さを標準に戻す\n");
                 sendNsParams(kNsVadDefault, kNsGraceDefault, true);

@@ -79,7 +79,7 @@ OutputProfile liveProfile(const MicState& state, const OutputProfile& base) {
     // 自動音量調整: 設定が無い（Frame をまだ再起動していない）ときは覚えた値のまま
     if (state.gainKnown) live.autoGain = state.gain;
     if (state.nsKnown && (state.hasNoiseSelector ||
-                          (base.noiseMode() != NoiseMode::FftV2 && base.noiseMode() != NoiseMode::XiphRnn &&
+                          (!checksNoiseRoute(base.noiseMode()) &&
                            (!state.steadyMissing || base.noiseMode() != NoiseMode::FftLegacy)))) {
         live.setNoiseMode(state.noiseMode());
     }

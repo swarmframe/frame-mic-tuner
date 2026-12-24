@@ -546,6 +546,12 @@ void outputSelfTests(const Expect& expect) {
                saveConfig(path, saved, error) && loadConfig(path, loaded, warnings, error) &&
                    loaded.outputs[kAb13xKey].noiseMode() == NoiseMode::FftV2 &&
                    loaded.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::XiphRnn);
+        saved.outputs[kBuiltinSpeakerKey].setNoiseMode(NoiseMode::FftV3);
+        expect("Config keeps FFT-v2 and FFT-v3 distinct and saves the FFT strength",
+               saveConfig(path, saved, error) && loadConfig(path, loaded, warnings, error) &&
+                   loaded.outputs[kAb13xKey].noiseMode() == NoiseMode::FftV2 &&
+                   loaded.outputs[kBuiltinSpeakerKey].noiseMode() == NoiseMode::FftV3 &&
+                   loaded.outputs[kBuiltinSpeakerKey].steadyDb == saved.outputs[kBuiltinSpeakerKey].steadyDb);
         Config empty;
         empty.outputsSaved = true;
         Config reloaded;

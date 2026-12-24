@@ -51,6 +51,7 @@ constexpr double kInnerX = kPadX + 22;               ///< 左のカードの中�
 constexpr double kInnerRight = kPadX + kLeftW - 22;  ///< 左のカードの中身の右端（666）
 constexpr double kInnerW = kInnerRight - kInnerX;
 constexpr Rect kTabsRect {kInnerX, 188, kInnerW, 56};
+constexpr Rect kNoiseSelect {kInnerX, 356, kInnerW, 56};
 constexpr Rect kPipelineRect {kInnerX, 564, kInnerW, 82};
 constexpr double kFineToggleX = 200;   ///< 細かく調整: エコー除去のオン / オフの切り替えの左端（左は見出し、右は自動音量調整）
 constexpr double kFineToggleW = 170;   ///< オン / オフの切り替えの幅（エコー除去・自動音量調整とも。「✓ Oui」が縮まない幅）
@@ -831,6 +832,45 @@ std::string monthDay(const std::string& date) {
     return std::to_string(month) + "/" + std::to_string(day);
 }
 
+void drawSelect(const frame_ui::Canvas& ui, Rect drop, const std::string& label, int dropLook, bool open) {
+    cairo_t* cr = ui.cr;
+    const Color dropFill = dropLook == 2 ? kControlDown : (dropLook == 1 || open ? kControlHover : kControl);
+    fillRounded(cr, drop, 16, dropFill);
+    strokeRounded(cr, drop, 16, open ? kAccent : kBorder, 2);
+    const double nameSize = ui.fit(label, 18, 13, drop.w - 18 - 38, true);
+    ui.text(drop.x + 18, frame_ui::centerBaseline(drop.y, drop.h, nameSize), label, nameSize, rgb(kText), true);
+    cairo_save(cr);
+    setColor(cr, kTextMuted);
+    cairo_set_line_width(cr, 2);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    const double chevronX = drop.right() - 26;
+    const double chevronY = drop.y + drop.h / 2 - 3;
+    if (open) {
+        cairo_move_to(cr, chevronX, chevronY + 5);
+        cairo_line_to(cr, chevronX + 5, chevronY);
+        cairo_line_to(cr, chevronX + 10, chevronY + 5);
+    } else {
+        cairo_move_to(cr, chevronX, chevronY);
+        cairo_line_to(cr, chevronX + 5, chevronY + 5);
+        cairo_line_to(cr, chevronX + 10, chevronY);
+    }
+    cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+const char* noiseModeLabel(NoiseMode mode, const UiText& t) {
+    switch (mode) {
+        case NoiseMode::Valve: return t.nsModeValve;
+        case NoiseMode::FftLegacy: return t.nsModeSteady;
+        case NoiseMode::FftV2: return t.nsModeFftV2;
+        case NoiseMode::FftV3: return t.nsModeFftV3;
+        case NoiseMode::XiphRnn: return t.nsModeXiphRnn;
+        case NoiseMode::Off: return t.off;
+    }
+    return t.clipNoiseUnknown;
+}
+
 /**
  * 設定のまとめ（「エコー除去オン・ノイズ除去オン」「エコー除去オン・自動音量オフ」「エコー除去オフ・一定の雑音を消す」）。
  * @param echo エコー除去
@@ -844,20 +884,12 @@ std::string summaryText(bool echo, bool gain, NoiseMode mode, const UiText& t) {
     if (echo && !gain) text += t.sumGainOff;
     if (mode == NoiseMode::Valve) text += t.sumNsOn;
     if (mode == NoiseMode::FftLegacy) text += t.sumSteadyOn;
-    if (mode == NoiseMode::FftV2) text += std::string(t.labelSeparator) + t.nsModeFftV2;
-    if (mode == NoiseMode::XiphRnn) text += std::string(t.labelSeparator) + t.nsModeXiphRnn;
+    if (checksNoiseRoute(mode)) text += std::string(t.labelSeparator) + noiseModeLabel(mode, t);
     return text;
 }
 
-std::string clipNoiseLabel(NoiseMode mode, const UiText& t) {
-    switch (mode) {
-        case NoiseMode::Valve: return t.nsModeValve;
-        case NoiseMode::FftLegacy: return t.nsModeSteady;
-        case NoiseMode::FftV2: return t.nsModeFftV2;
-        case NoiseMode::XiphRnn: return t.nsModeXiphRnn;
-        case NoiseMode::Off: return t.chipNsOff;
-    }
-    return t.clipNoiseUnknown;
+const char* clipNoiseLabel(NoiseMode mode, const UiText& t) {
+    return mode == NoiseMode::Off ? t.chipNsOff : noiseModeLabel(mode, t);
 }
 
 /** 音の出口の一覧の 1 行（つながっている出口と、覚えているがつながっていない出口）。 */
@@ -920,7 +952,8 @@ std::string errorText(MicError error, const UiText& text) {
         case MicError::WriteNs: return text.errWriteNs;
         case MicError::WriteXiphRnn:
         case MicError::WriteXiphRnnUnavailable: return text.xiphRouteFailed;
-        case MicError::WriteFftV2Unavailable: return text.steadyStopped;
+        case MicError::WriteFftUnavailable: return text.steadyStopped;
+        case MicError::WriteNoiseNeedsRestart: return text.steadyNeedsReboot;
         case MicError::WriteSteady: return text.errWriteSteady;
         case MicError::WriteGain: return text.errWriteGain;
         case MicError::WriteSteadyDb: return text.errWriteSteadyDb;
@@ -1013,6 +1046,8 @@ int MicPanel::look(Rect rect) const {
 
 PanelHit MicPanel::hitTest(double x, double y, bool* inList) const {
     for (auto it = buttons_.rbegin(); it != buttons_.rend(); ++it) {
+        if (noiseMenuOpen_ && it->hit.action != PanelAction::NoiseModePick && it->hit.action != PanelAction::NoiseModeMenu)
+            continue;
         if (!it->rect.contains(x, y)) continue;
         if (inList != nullptr) *inList = it->inList;
         return it->hit;
@@ -1095,6 +1130,12 @@ PanelHit MicPanel::pointerDown(double x, double y, double now) {
     bool inList = false;
     PanelHit hit = hitTest(x, y, &inList);
     hover_ = hit;
+    if (noiseMenuOpen_ || hit.action == PanelAction::NoiseModeMenu) {
+        quitArmed_ = false;
+        updateArmed_ = false;
+        noiseMenuOpen_ = !noiseMenuOpen_;
+        return hit.action == PanelAction::NoiseModePick ? hit : PanelHit{};
+    }
     // 言語の一覧: 選ぶか、もう一度押すか、隣を押すと閉じる。隣を押したときはそのボタンは動かさない
     if (languageOpen_ || hit.action == PanelAction::LanguageMenu) {
         quitArmed_ = false;
@@ -1215,10 +1256,12 @@ void MicPanel::resetView() {
     updateArmed_ = false;
     quitArmed_ = false;
     languageOpen_ = false;
+    noiseMenuOpen_ = false;
 }
 
 void MicPanel::followActiveOutput() {
     viewKey_.clear();
+    noiseMenuOpen_ = false;
     pointerLeave();
     holdUntil_ = -1.0;
     holdSteadyUntil_ = -1.0;
@@ -1482,7 +1525,9 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
     // 設定を表示する出口: 選んだ出口（まだあれば）、無ければ今の出口
     const std::string activeKey = model.activeOutputKey.empty() ? devices.defaultOutputKey : model.activeOutputKey;
     const bool viewKnown = !viewKey_.empty() && (devices.findOutput(viewKey_) != nullptr || config.outputs.count(viewKey_) != 0);
-    viewedKey_ = viewKnown ? viewKey_ : activeKey;
+    const auto& outputKey = viewKnown ? viewKey_ : activeKey;
+    if (viewedKey_ != outputKey) noiseMenuOpen_ = false;
+    viewedKey_ = outputKey;
     viewingActive_ = viewedKey_ == activeKey;
     const AudioEndpoint* endpoint = devices.findOutput(viewedKey_);
     const auto saved = config.outputs.find(viewedKey_);
@@ -1523,6 +1568,7 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
     drawSelectors(ui, t, config, model);
     frame_ui::drawCard(ui, kSettingsCard);
     const bool external = !devices.defaultInputKey.empty() && !isBuiltinMic(devices.defaultInputKey);
+    if (external || config.tab != PanelTab::Fine) noiseMenuOpen_ = false;
     const std::vector<Rect> tabs = frame_ui::drawSegmented(ui, kTabsRect, {t.tabQuick, t.fineTune},
                                                            config.tab == PanelTab::Quick ? 0 : 1, !external);
     addButton({PanelAction::TabQuick}, tabs[0]);
@@ -1536,6 +1582,7 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
     }
     drawPipeline(ui, t, state, external);
     drawVoice(ui, t, model.voice);
+    if (noiseMenuOpen_) drawNoiseModeMenu(ui, t, state, mode, known);
 }
 
 void MicPanel::drawQuick(const frame_ui::Canvas& ui, const UiText& t, const Config& /*config*/, const PanelModel& model,
@@ -1666,7 +1713,6 @@ void MicPanel::drawSlider(const frame_ui::Canvas& ui, double top, PanelAction ac
 
 void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const PanelModel& model, bool echo, bool gain,
                         bool gainEnabled, NoiseMode mode, bool known, bool nsParamsKnown, bool steadyParamsKnown) {
-    cairo_t* cr = ui.cr;
     const MicState& state = model.state;
 
     // エコー除去のオン / オフと、その右に自動音量調整のオン / オフ。下に、自動音量調整がエコー除去の中にある説明
@@ -1718,7 +1764,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         ui.text(kInnerX, top + 56 + 15, ui.ellipsize(t.gainHint, hintSize, kInnerW), hintSize, rgb(kTextMuted));
     }
 
-    // ノイズ除去: 見出しの行（右に、使えない理由か今の種類の説明）と、5 つから選ぶ切り替え（横いっぱい）。
+    // Noise filter title, availability and selector.
     // 一定の雑音を消すは、設定がまだ無い（入れたあと Frame を再起動していない）間は押せない
     const bool steadyDisabled = state.steadyMissing;
     const bool advancedDisabled = !state.hasNoiseSelector;
@@ -1743,10 +1789,12 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
                    (state.noiseRoute == NoiseRoute::Unfiltered || state.noiseRoute == NoiseRoute::Unknown)) {
             note = t.xiphRouteFailed;
             noteColor = kDangerText;
-        } else if (viewingActive_ && mode == NoiseMode::FftV2 &&
+        } else if (viewingActive_ && isFft(mode) && checksNoiseRoute(mode) &&
                    (state.noiseRoute == NoiseRoute::Unfiltered || state.noiseRoute == NoiseRoute::Unknown)) {
             note = t.steadyStopped;
             noteColor = kDangerText;
+        } else if (noiseMenuOpen_ && state.noiseModeRequiresNewSchema(NoiseMode::FftV3)) {
+            note = t.steadyNeedsReboot;
         } else if (mode == NoiseMode::Valve) {
             note = t.nsHint;
         }
@@ -1757,32 +1805,8 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
                     rgb(noteColor), false, true);
         }
     }
-    const Rect modeRect {kInnerX, 356, kInnerW, 56};
-    const int selected = known ? static_cast<int>(mode) - 1 : -1;
-    const std::array<PanelAction, 5> actions = {PanelAction::NsOff, PanelAction::NsOn, PanelAction::SteadyOn,
-                                                PanelAction::FftV2On, PanelAction::XiphRnnOn};
-    const std::array<bool, 5> disabled = {false, false, steadyDisabled, advancedDisabled, advancedDisabled};
-    frame_ui::Canvas modeUi = ui;
-    const double slice = modeRect.w / actions.size();
-    for (size_t i = 0; i < actions.size(); ++i) {
-        const Rect part {modeRect.x + slice * i, modeRect.y, slice, modeRect.h};
-        if (disabled[i] && part.contains(ui.pointer.x, ui.pointer.y)) modeUi.pointer = {};
-    }
-    const auto modeHits = frame_ui::drawSegmented(modeUi, modeRect,
-        {t.off, t.nsModeValve, t.nsModeSteady, t.nsModeFftV2, t.nsModeXiphRnn}, selected, true,
-        frame_ui::SegmentedStyle::Compact);
-    for (size_t i = 0; i < actions.size(); ++i) {
-        if (!disabled[i]) {
-            addButton({actions[i]}, modeHits[i]);
-            continue;
-        }
-        const double inset = 2 + frame_ui::kSegInset;
-        const double optionW = (modeRect.w - 2 * inset - 4 * (actions.size() - 1)) / actions.size();
-        const Rect option {modeRect.x + inset + (optionW + 4) * i, modeRect.y + inset, optionW, modeRect.h - 2 * inset};
-        setColor(cr, kCard, 1.0 - frame_ui::kDisabledAlpha);
-        frame_ui::roundedRect(cr, option, 24);
-        cairo_fill(cr);
-    }
+    drawSelect(ui, kNoiseSelect, known ? noiseModeLabel(mode, t) : t.loading, look(kNoiseSelect), noiseMenuOpen_);
+    addButton({PanelAction::NoiseModeMenu}, kNoiseSelect);
 
     if (mode == NoiseMode::XiphRnn) {
         ui.text(kInnerX, 445, t.xiphExperimental, 16, rgb(kTextSoft));
@@ -1896,11 +1920,9 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
             }
             if (stage.kind == ChainStage::Kind::NoiseSuppression) nsOn = true;
             if (stage.kind == ChainStage::Kind::SteadyNoise) {
-                steadyOn = (stage.name != "frame_mic_xiphrnn" && stage.name != "frame_mic_fft_v2") ||
-                           state.noiseRoute == NoiseRoute::Active;
-                if (stage.name == "frame_mic_fft_v2") chainNoiseMode = NoiseMode::FftV2;
-                else if (stage.name == "frame_mic_xiphrnn") chainNoiseMode = NoiseMode::XiphRnn;
-                else chainNoiseMode = NoiseMode::FftLegacy;
+                chainNoiseMode = customNoiseStageMode(stage.name);
+                steadyOn = !checksNoiseRoute(chainNoiseMode) ||
+                           (state.noiseMode() == chainNoiseMode && state.noiseRoute == NoiseRoute::Active);
             }
         }
     }
@@ -1913,8 +1935,7 @@ void MicPanel::drawPipeline(const frame_ui::Canvas& ui, const UiText& t, const M
         active.push_back(nsOn);
     }
     if (steadyOn || (!nsOn && steadyChosen)) {
-        labels.push_back(chainNoiseMode == NoiseMode::FftV2 ? t.nsModeFftV2 :
-                         chainNoiseMode == NoiseMode::XiphRnn ? t.nsModeXiphRnn : t.stageSteady);
+        labels.push_back(chainNoiseMode == NoiseMode::FftLegacy ? t.stageSteady : noiseModeLabel(chainNoiseMode, t));
         active.push_back(steadyOn);
     }
     labels.push_back(t.stageOut);
@@ -2340,32 +2361,7 @@ void MicPanel::drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Con
     // 言語の絵は足の文字色。ドロップダウンはその右。frame-ui の drawFooter は 3 言語の切り替えなので、ここでは使わない。
     drawLanguageIcon(cr, r.x, controlY + (frame_ui::kControlH - icon) / 2, icon, kLabelSoft);
     const Rect drop {r.x + icon + 10, controlY, 220, frame_ui::kControlH};
-    const int dropLook = look(drop);
-    const Color dropFill = dropLook == 2 ? kControlDown : (dropLook == 1 || languageOpen_ ? kControlHover : kControl);
-    fillRounded(cr, drop, 16, dropFill);
-    strokeRounded(cr, drop, 16, languageOpen_ ? kAccent : kBorder, 2);
-    // 言語の名前は左から 18、右の ▾ との間は 12 空ける
-    const std::string current = languageEndonym(config.language);
-    const double nameSize = ui.fit(current, 18, 13, drop.w - 18 - 38, true);
-    ui.text(drop.x + 18, frame_ui::centerBaseline(drop.y, drop.h, nameSize), current, nameSize, rgb(kText), true);
-    cairo_save(cr);
-    setColor(cr, kTextMuted);
-    cairo_set_line_width(cr, 2);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    const double chevronX = drop.right() - 26;
-    const double chevronY = drop.y + drop.h / 2 - 3;
-    if (languageOpen_) {
-        cairo_move_to(cr, chevronX, chevronY + 5);
-        cairo_line_to(cr, chevronX + 5, chevronY);
-        cairo_line_to(cr, chevronX + 10, chevronY + 5);
-    } else {
-        cairo_move_to(cr, chevronX, chevronY);
-        cairo_line_to(cr, chevronX + 5, chevronY + 5);
-        cairo_line_to(cr, chevronX + 10, chevronY);
-    }
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    drawSelect(ui, drop, languageEndonym(config.language), look(drop), languageOpen_);
     addButton({PanelAction::LanguageMenu}, drop);
 
     const bool autoEnabled = state.autostart == Autostart::Enabled || state.autostart == Autostart::Disabled;
@@ -2449,6 +2445,32 @@ void MicPanel::drawLanguageMenu(const frame_ui::Canvas& ui, Language current) {
                      rgb(selected ? kAccentText : kText), true);
         if (selected) frame_ui::drawCheck(cr, row.right() - 16, row.y + row.h / 2, 14, frame_ui::kAccent);
         addButton({PanelAction::LanguagePick, static_cast<int>(language), languageCode(language)}, row);
+    }
+}
+
+void MicPanel::drawNoiseModeMenu(const frame_ui::Canvas& ui, const UiText& t, const MicState& state,
+                                 NoiseMode mode, bool known) {
+    constexpr double rowH = 40;
+    constexpr double pad = 6;
+    const Rect box {kNoiseSelect.x, kNoiseSelect.bottom() + 8, kNoiseSelect.w,
+                    2 * pad + std::size(kNoiseModes) * rowH};
+    fillRounded(ui.cr, box, 16, kCard);
+    strokeRounded(ui.cr, box, 16, kBorder, 2);
+    double y = box.y + pad;
+    for (const NoiseMode choice : kNoiseModes) {
+        const Rect row {box.x + 4, y, box.w - 8, rowH};
+        y += rowH;
+        const bool enabled = (choice != NoiseMode::FftLegacy || !state.steadyMissing) &&
+                             (!checksNoiseRoute(choice) ||
+                              (state.hasNoiseSelector && !state.noiseModeRequiresNewSchema(choice)));
+        const bool selected = known && mode == choice;
+        const int hover = enabled ? look(row) : 0;
+        if (selected) fillRounded(ui.cr, row, 10, kAccentTint);
+        else if (hover > 0) fillRounded(ui.cr, row, 10, hover == 2 ? kControlDown : kControlHover);
+        const Color label = !enabled ? kTextMuted : selected ? kAccentText : kText;
+        ui.text(row.x + 14, frame_ui::centerBaseline(row.y, row.h, 18), noiseModeLabel(choice, t), 18, rgb(label), true);
+        if (selected) frame_ui::drawCheck(ui.cr, row.right() - 22, row.y + row.h / 2, 14, frame_ui::kAccent);
+        if (enabled) addButton({PanelAction::NoiseModePick, static_cast<int>(choice), noiseModeName(choice)}, row);
     }
 }
 
@@ -2776,7 +2798,7 @@ const std::vector<uint8_t>& MicPanel::toRgba() {
 }
 
 void MicPanel::submitInputLayout() {
-    submittedInput_ = InputLayout{buttons_, view_, overlay_, viewKey_, viewedKey_, languageOpen_};
+    submittedInput_ = InputLayout{buttons_, view_, overlay_, viewKey_, viewedKey_, languageOpen_, noiseMenuOpen_};
 }
 
 void MicPanel::presentInputLayout(double now) {
@@ -2794,7 +2816,8 @@ bool MicPanel::inputMatchesPresented(double occurredAt) const {
     return presentedInput_ && occurredAt >= presentedInputSince_ &&
            view_ == presentedInput_->view && overlay_ == presentedInput_->overlay &&
            viewKey_ == presentedInput_->selectedOutput && viewedKey_ == presentedInput_->viewedOutput &&
-           languageOpen_ == presentedInput_->languageOpen && buttons_ == presentedInput_->buttons;
+           languageOpen_ == presentedInput_->languageOpen && noiseMenuOpen_ == presentedInput_->noiseMenuOpen &&
+           buttons_ == presentedInput_->buttons;
 }
 
 bool MicPanel::writePng(const std::string& path) const {

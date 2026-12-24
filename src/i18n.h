@@ -78,10 +78,11 @@ struct UiText {
     const char* nsInactive;        ///< ノイズ除去がオフの間の説明
     const char* nsReset;           ///< 「標準に戻す」
     const char* nsDefaultNote;     ///< 「標準に戻す」の左の説明（標準の値）
-    // ---- 細かく調整: ノイズ除去の種類（オフ / Valve のノイズ除去 / 一定の雑音を消す） ----
-    const char* nsModeValve;       ///< 切り替えの真ん中（Valve のノイズ除去。声以外を消す）
-    const char* nsModeSteady;      ///< 切り替えの右（Frame Mic Tuner の、一定の雑音を消す）
+    // ---- Fine-tune: noise filter choices ----
+    const char* nsModeValve;
+    const char* nsModeSteady;
     const char* nsModeFftV2;
+    const char* nsModeFftV3;
     const char* nsModeXiphRnn;
     const char* xiphExperimental;
     const char* xiphRouteFailed;

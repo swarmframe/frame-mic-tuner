@@ -97,6 +97,10 @@ add_library(frame-mic-fft-v2 MODULE src/denoise/fft-v2/ladspa_denoise.cpp src/de
 set_target_properties(frame-mic-fft-v2 PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_compile_options(frame-mic-fft-v2 PRIVATE -Wall -Wextra)
 
+add_library(frame-mic-fft-v3 MODULE src/denoise/fft-v3/ladspa_denoise.cpp src/denoise/fft-v3/spectral_denoiser.cpp)
+set_target_properties(frame-mic-fft-v3 PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+target_compile_options(frame-mic-fft-v3 PRIVATE -Wall -Wextra)
+
 set(rnnoise "${CMAKE_CURRENT_SOURCE_DIR}/src/denoise/xiphrnn/rnnoise")
 set(RNNOISE_MODEL "${rnnoise}/model/weights_blob.bin")
 file(SIZE "${RNNOISE_MODEL}" rnnoise_model_size)
@@ -150,6 +154,8 @@ if(BUILD_TESTING)
   target_link_libraries(ladspa-denoise-test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME ladspa-denoise COMMAND ladspa-denoise-test
     $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v2> $<TARGET_FILE:frame-mic-xiphrnn>)
+  add_test(NAME ladspa-denoise-fft-v3 COMMAND ladspa-denoise-test
+    $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v3>)
   # 試し聞き・測定用に wav を通す道具（リリースには入れない）
   add_executable(denoise-wav tests/denoise_wav.cpp src/denoise/fft-legacy/spectral_denoiser.cpp)
   target_include_directories(denoise-wav PRIVATE src)

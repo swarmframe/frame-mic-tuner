@@ -200,6 +200,21 @@ audio:remove (ids.frame_mic_fft_v2_capture)
 assert (enabled ("ns_source") and settings["frame-mic.noise-mode"] == 4)
 add_node ("frame_mic_fft_v2_capture", "Audio/Sink", "fft")
 
+add_node ("frame_mic_fft_v3_source", "Audio/Source", "fft", true)
+add_node ("frame_mic_fft_v3_capture", "Audio/Sink", "fft")
+assert (enabled ("frame_mic_fft_v2_source") and not enabled ("frame_mic_fft_v3_source"))
+set ("frame-mic.noise-trial", 6)
+assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source") and
+    not enabled ("frame_mic_xiphrnn_source") and not enabled ("ns_source"))
+assert (settings["frame-mic.noise-mode"] == 4)
+set ("frame-mic.noise-mode", 6)
+set ("frame-mic.noise-trial", 0)
+assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source"))
+audio:remove (ids.frame_mic_fft_v3_capture)
+assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-mode"] == 6)
+set ("frame-mic.noise-mode", 4)
+assert (enabled ("frame_mic_fft_v2_source") and not enabled ("ns_source"))
+
 links:remove (loopback)
 advance (2000)
 assert (not enabled ("echo_cancel_source") and not enabled ("eq_source") and not enabled ("ns_source"),

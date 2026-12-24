@@ -33,6 +33,7 @@ local NS_FILTERS = {
   [3] = { source = "frame_mic_denoise_source", capture = "frame_mic_denoise_capture", name = "frame-mic-tuner-denoise" },
   [4] = { source = "frame_mic_fft_v2_source", capture = "frame_mic_fft_v2_capture", name = "frame-mic-tuner-fft-v2" },
   [5] = { source = "frame_mic_xiphrnn_source", capture = "frame_mic_xiphrnn_capture", name = "frame-mic-tuner-xiphrnn" },
+  [6] = { source = "frame_mic_fft_v3_source", capture = "frame_mic_fft_v3_capture", name = "frame-mic-tuner-fft-v3" },
 }
 local ns_modes = {}
 local watched_nodes = {}

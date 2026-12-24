@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <thread>
@@ -125,7 +126,8 @@ const AudioEndpoint* AudioDevices::findInput(const std::string& key) const {
 }
 
 bool AudioDevices::operator==(const AudioDevices& other) const {
-    return known == other.known && defaultsKnown == other.defaultsKnown && outputs == other.outputs &&
+    return known == other.known && defaultsKnown == other.defaultsKnown && noiseModeMax == other.noiseModeMax &&
+           outputs == other.outputs &&
            inputs == other.inputs && defaultSinkName == other.defaultSinkName &&
            defaultSourceName == other.defaultSourceName && defaultOutputKey == other.defaultOutputKey &&
            defaultInputKey == other.defaultInputKey;
@@ -222,7 +224,24 @@ AudioDevices parseAudioDevices(const std::string& text) {
         if (type->text == "PipeWire:Interface:Metadata") {
             const JsonValue* props = object.get("props");
             const JsonValue* entries = object.get("metadata");
-            if (propText(props, "metadata.name") != "default" || entries == nullptr) continue;
+            if (entries == nullptr) continue;
+            const std::string name = propText(props, "metadata.name");
+            if (name == "schema-sm-settings") {
+                for (const JsonValue& entry : entries->items) {
+                    const JsonValue* subject = entry.get("subject");
+                    if (propText(&entry, "key") != kNoiseModeKey || !subject || !subject->isNumber() || subject->number != 0)
+                        continue;
+                    const JsonValue* schema = entry.get("value");
+                    JsonValue decoded;
+                    if (schema && schema->isString() && parseJson(schema->text, decoded, error)) schema = &decoded;
+                    const JsonValue* max = schema ? schema->get("max") : nullptr;
+                    if (max && max->isNumber() && max->number >= 0 && max->number <= std::numeric_limits<int>::max())
+                        devices.noiseModeMax = static_cast<int>(max->number);
+                    break;
+                }
+                continue;
+            }
+            if (name != "default") continue;
             for (const JsonValue& entry : entries->items) {
                 const JsonValue* key = entry.get("key");
                 const JsonValue* value = entry.get("value");
@@ -389,6 +408,7 @@ const char* noiseModeName(NoiseMode mode) {
         case NoiseMode::Valve: return "steamos-rnn";
         case NoiseMode::FftLegacy: return "fft-legacy";
         case NoiseMode::FftV2: return "fft-v2";
+        case NoiseMode::FftV3: return "fft-v3";
         case NoiseMode::XiphRnn: return "xiphrnn";
     }
     return "off";

@@ -61,7 +61,7 @@ The build links dynamically against these libraries, which are already installed
 
 cairo is only linked dynamically, which keeps its LGPL option satisfied.
 
-The FFT-Legacy and FFT-v2 LADSPA plugins use project code. FFT-Legacy preserves the three original source files from tag `v0.4.1`. The LADSPA 1.1 ABI declarations are written in the repository.
+The FFT-Legacy, FFT-v2, and FFT-v3 LADSPA plugins use project code. FFT-Legacy preserves the three original source files from tag `v0.4.1`. FFT-v3 is based on the FFT-v2 code at `6123471`. The LADSPA 1.1 ABI declarations are written in the repository.
 
 ## Bundled Xiph RNNoise
 

@@ -29,6 +29,7 @@ DENOISE_PLUGINS = {
     "frame-mic-denoise.so": ("@PLUGIN_PATH@", "frame_mic_denoise_capture"),
     "frame-mic-fft-v2.so": ("@FFT_V2_PATH@", "frame_mic_fft_v2_capture"),
     "frame-mic-xiphrnn.so": ("@XIPHRNN_PATH@", "frame_mic_xiphrnn_capture"),
+    "frame-mic-fft-v3.so": ("@FFT_V3_PATH@", "frame_mic_fft_v3_capture"),
 }
 UPDATE = f"{APP}-update.service"
 WIREPLUMBER = "wireplumber.service"

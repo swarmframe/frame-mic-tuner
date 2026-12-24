@@ -82,7 +82,7 @@ OutputProfile readProfile(const JsonValue& object, const std::string& key, std::
     const JsonValue* steady = object.get("steady_noise");
     profile.setNoiseMode(noiseModeOf(ns && ns->isBool() && ns->boolean, steady && steady->isBool() && steady->boolean));
     if (const JsonValue* mode = object.get("noise_mode"); mode && mode->isString()) {
-        for (const NoiseMode value : {NoiseMode::Off, NoiseMode::Valve, NoiseMode::FftLegacy, NoiseMode::FftV2, NoiseMode::XiphRnn}) {
+        for (const NoiseMode value : kNoiseModes) {
             if (mode->text == noiseModeName(value)) profile.setNoiseMode(value);
         }
     }
