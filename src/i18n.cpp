@@ -74,11 +74,13 @@ const UiText kEnglish = {
     "Strictness", "Lower lets more through", "Hold", "Sound kept after speech", "No effect while off", "Default",
     "Default: 23% · 500 ms (SteamOS)",
     // Fine-tune: noise filter type
-    "Built-in RNN", "FFT-Legacy", "FFT-v2", "FFT-v3", "XiphRNN", "XiphRNN (experimental)",
+    "Built-in RNN", "FFT-Legacy", "FFT-v2", "FFT-v3", "XiphRNN",
+    "XiphRNN cuts more noise than Built-in RNN. Try it in noisy environments.",
     "XiphRNN is not active on the recording path", "Strength", "Too high muffles the voice",
     "Keeps breath and whispers; only lowers steady sounds like air purifiers and fans", "Default: 20 dB",
     "Restart Frame to load noise filters",
     "Noise filter unavailable",
+    "Switches after recording ends",
     "FFT-Legacy", ", FFT-Legacy", "Noise filter switch failed (wpctl)",
     "Can't change the steady noise filter (pw-cli)",
     // Fine-tune: echo cancel auto gain
@@ -159,11 +161,13 @@ const UiText kSimplifiedChinese = {
     "人声门槛", "越低越容易收进轻声", "延长收音", "说完后还收音多久", "降噪已关闭", "恢复默认",
     "SteamOS 默认 23% · 500 ms",
     // 精细调整：噪声抑制的类型
-    "系统RNN", "FFT-Legacy", "FFT-v2", "FFT-v3", "XiphRNN", "XiphRNN（实验）",
+    "系统RNN", "FFT-Legacy", "FFT-v2", "FFT-v3", "XiphRNN",
+    "XiphRNN是一款比系统RNN更强力的降噪算法，环境噪声大时可尝试。",
     "XiphRNN 未接入录音链路", "降噪强度", "过高时声音会发闷",
     "压低风扇声等底噪，保留呼吸声和耳语", "默认 20 dB",
     "重启 Frame 后可用更多降噪模式",
     "降噪暂不可用",
+    "录音结束后切换",
     "FFT-Legacy", "・FFT-Legacy", "无法切换降噪模式",
     "无法调整降噪强度",
     // 精细调整：回声消除的自动增益

@@ -84,7 +84,7 @@ struct UiText {
     const char* nsModeFftV2;
     const char* nsModeFftV3;
     const char* nsModeXiphRnn;
-    const char* xiphExperimental;
+    const char* xiphDescription;
     const char* xiphRouteFailed;
     const char* steadyDb;          ///< 消す強さ（バーの見出し）
     const char* steadyDbHint;      ///< 消す強さの説明（バーの見出しの下の 1 行。上げすぎたときのこと）
@@ -92,6 +92,7 @@ struct UiText {
     const char* steadyDefaultNote; ///< 「標準に戻す」の左の説明（標準は 20 dB）
     const char* steadyNeedsReboot; ///< 設定がまだ無い（入れたあと Frame を再起動していない）ときの説明
     const char* steadyStopped;     ///< ノードが無い（frame-mic-tuner-denoise.service が動いていない）ときの説明
+    const char* noiseDeferred;     ///< The requested noise mode will apply when the microphone is idle.
     const char* stageSteady;       ///< つながりの段（一定の雑音を消す）
     const char* sumSteadyOn;       ///< 設定のまとめの後ろに足す「・一定の雑音を消す」
     const char* errWriteSteady;    ///< 一定の雑音を消すの切り替えに失敗（wpctl）
