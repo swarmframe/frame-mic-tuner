@@ -89,6 +89,7 @@ struct UiText {
     const char* steadyDb;          ///< 消す強さ（バーの見出し）
     const char* steadyDbHint;      ///< 消す強さの説明（バーの見出しの下の 1 行。上げすぎたときのこと）
     const char* steadyNote;        ///< 息・ささやき声は残し、一定の音だけ下げる旨（バーの下）
+    const char* fftExperimentalNote;
     const char* steadyDefaultNote; ///< 「標準に戻す」の左の説明（標準は 20 dB）
     const char* steadyNeedsReboot; ///< 設定がまだ無い（入れたあと Frame を再起動していない）ときの説明
     const char* steadyStopped;     ///< ノードが無い（frame-mic-tuner-denoise.service が動いていない）ときの説明

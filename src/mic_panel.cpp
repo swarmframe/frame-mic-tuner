@@ -1818,7 +1818,8 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         std::snprintf(text, sizeof(text), "%.0f dB", db);
         drawSlider(ui, 416, PanelAction::SteadySlider, kSteadyDbMin, kSteadyDbMax, db, t.steadyDb, t.steadyDbHint, text, true,
                    steadyParamsKnown);
-        drawLines(ui, kInnerX, 470 + 15, 20, wrapText(ui, t.steadyNote, 14, false, kInnerW, 2), 14, kTextSoft);
+        const char* description = mode == NoiseMode::FftV3 ? t.fftExperimentalNote : t.steadyNote;
+        drawLines(ui, kInnerX, 470 + 15, 20, wrapText(ui, description, 14, false, kInnerW, 2), 14, kTextSoft);
 
         // 標準に戻す（20 dB）と、標準の値の説明
         const double resetW = std::clamp(ui.measure(t.nsReset, frame_ui::kControlSize, true) + 40, 158.0, 240.0);

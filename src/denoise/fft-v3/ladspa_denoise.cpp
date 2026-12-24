@@ -63,7 +63,7 @@ const LADSPA_Descriptor kDescriptor = {
     0x46ad04,  // UniqueID（公開の ID 登録はしていない。ラベルで探されるので重なっても困らない）
     "frame_mic_fft_v3",
     kHardRtCapable,
-    "Frame Mic Tuner FFT-v3",
+    "Frame Mic Tuner FFT-Experimental",
     "Swarmframe",
     "MIT",
     kPortCount,

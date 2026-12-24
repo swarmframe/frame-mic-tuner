@@ -156,6 +156,24 @@ if(BUILD_TESTING)
     $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v2> $<TARGET_FILE:frame-mic-xiphrnn>)
   add_test(NAME ladspa-denoise-fft-v3 COMMAND ladspa-denoise-test
     $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v3>)
+  add_test(NAME fft-v3-cold-modulation COMMAND ladspa-denoise-test
+    --cold-modulation $<TARGET_FILE:frame-mic-fft-v3>)
+  add_test(NAME fft-v3-motor-airflow COMMAND ladspa-denoise-test
+    --motor-airflow $<TARGET_FILE:frame-mic-fft-v3>)
+  add_test(NAME fft-v3-fan-reentry COMMAND ladspa-denoise-test
+    --fan-reentry $<TARGET_FILE:frame-mic-fft-v3>)
+  add_test(NAME fft-v3-noise-memory COMMAND ladspa-denoise-test
+    --noise-memory $<TARGET_FILE:frame-mic-fft-v3>)
+
+  add_executable(fft-v3-benchmark tests/fft_v3_benchmark.cpp)
+  target_include_directories(fft-v3-benchmark PRIVATE src)
+  target_compile_options(fft-v3-benchmark PRIVATE -Wall -Wextra)
+  target_link_libraries(fft-v3-benchmark PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(fft-v3-benchmark frame-mic-fft-v3 frame-mic-fft-v2)
+  add_executable(fft-v3-wav tests/denoise_wav.cpp src/denoise/fft-v3/spectral_denoiser.cpp)
+  target_compile_definitions(fft-v3-wav PRIVATE FRAME_MIC_FFT_V3)
+  target_include_directories(fft-v3-wav PRIVATE src)
+  target_compile_options(fft-v3-wav PRIVATE -Wall -Wextra)
   # 試し聞き・測定用に wav を通す道具（リリースには入れない）
   add_executable(denoise-wav tests/denoise_wav.cpp src/denoise/fft-legacy/spectral_denoiser.cpp)
   target_include_directories(denoise-wav PRIVATE src)

@@ -1829,6 +1829,9 @@ int runSelfTest() {
         }
         const std::string what = std::string("文言の表: ") + languageCode(language) + " のどのフィールドも空でない";
         expect(what.c_str(), filled);
+        expect("FFT-Experimental keeps the saved fft-v3 mode",
+               t.nsModeFftV3 && std::string(t.nsModeFftV3) == "FFT-Experimental" &&
+                   std::string(noiseModeName(NoiseMode::FftV3)) == "fft-v3");
         Language parsed = Language::En;
         expect((std::string("言語: ") + languageCode(language) + " を読み直すと同じ").c_str(),
                parseLanguage(languageCode(language), parsed) && parsed == language && languageEndonym(language)[0] != '\0');

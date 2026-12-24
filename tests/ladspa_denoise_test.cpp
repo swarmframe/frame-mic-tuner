@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -197,6 +198,191 @@ void checkFftResume(const char* v2) {
         require(level(input, output, start + 0.5, start + 0.7) < -15,
                 "filter seeded its noise estimate from a partially silent frame");
     }
+}
+
+void checkColdModulation(const char* plugin) {
+    // Same spectral shape in both cases. Only the first signal has an
+    // evolving envelope across bands before settling to a steady floor.
+    auto steady = whiteNoise(5 * kRate, 1.0f, 831);
+    shapeNoise(steady, 180, true);
+    shapeNoise(steady, 2400);
+    setRms(steady, 0.002f);
+    auto varying = steady;
+    for (int i = 0; i < 2 * kRate; ++i) {
+        const double phase = static_cast<double>(i % (kRate / 2)) / (kRate / 2);
+        varying[i] *= 0.55 + 1.8 * std::abs(phase - 0.5);
+    }
+    const auto result = process(plugin, varying, 137);
+    require(level(varying, result, 0.75, 1.95, true) >= -2.5,
+            "cold estimator absorbed sustained modulation into the floor");
+    require(level(steady, process(plugin, steady, 513), 1.2, 1.95) <= -18,
+            "cold estimator opened on stationary colored noise");
+    require(level(steady, result, 3.8, 4.7) <= -18,
+            "cold modulation protection did not release on a stable bed");
+}
+
+void checkMotorAirflow(const char* plugin) {
+    // A burst of low-frequency airflow begins with the foreground.
+    // The motor stays at the same speed. A low voice is a separate
+    // counterexample to classifying every rise below 135 Hz as wind.
+    constexpr int start = 3 * kRate;
+    constexpr int end = 5 * kRate;
+    for (unsigned seed : {244u, 373u, 695u}) {
+        auto noise = whiteNoise(6 * kRate, 0.0006f, seed);
+        auto breath = whiteNoise(noise.size(), 1.0f, seed + 1);
+        shapeNoise(breath, 400, true);
+        shapeNoise(breath, 2100);
+        auto wind = whiteNoise(noise.size(), 1.0f, seed + 2);
+        shapeNoise(wind, 32, true);
+        shapeNoise(wind, 83);
+        shapeNoise(wind, 83);
+        setRms(wind, 0.0017f);
+        Audio voice(noise.size());
+        double phase = 0.0;
+        for (int i = 0; i < static_cast<int>(noise.size()); ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            const double motor = 2 * kPi * 188 * time;
+            noise[i] += 0.004f * std::sin(motor) + 0.002f * std::sin(2 * motor);
+            phase += 2 * kPi * (109 + 6 * std::sin(2 * kPi * 2.7 * time)) / kRate;
+            if (i >= start && i < end) {
+                const double envelope = 0.7 + 0.3 * std::cos(2 * kPi * 3 * time);
+                for (int h = 1; h <= 6; ++h) voice[i] += envelope * std::sin(phase * h) / h;
+                noise[i] += wind[i];
+            } else breath[i] = 0;
+        }
+        for (auto* foreground : {&breath, &voice}) {
+            double signalPower = 0;
+            double noisePower = 0;
+            for (int i = start; i < end; ++i) {
+                signalPower += (*foreground)[i] * (*foreground)[i];
+                noisePower += noise[i] * noise[i];
+            }
+            const float scale = std::sqrt(noisePower / signalPower) * std::pow(10.0, -6.0 / 20.0);
+            auto mix = noise;
+            for (int i = start; i < end; ++i) {
+                (*foreground)[i] *= scale;
+                mix[i] += (*foreground)[i];
+            }
+            const auto result = process(plugin, mix, 137);
+            const double gain = level(*foreground, result, 3, 5, true);
+            // A small projection onto the original noise can still
+            // conceal a large residual or a polarity error.
+            double errorPower = 0.0;
+            for (int i = start; i < end; ++i) {
+                const double error = result.audio[i + result.delay] - (*foreground)[i];
+                errorPower += error * error;
+            }
+            require(errorPower < signalPower * scale * scale, "motor residual overwhelmed foreground");
+            require(level(noise, result, 5.65, 5.97) <= -18, "motor noise returned after foreground");
+            if (foreground == &breath) {
+                require(std::abs(gain) <= 2.5, "motor airflow removed breath");
+                require(level(noise, result, 3, 5, true) <= -18, "airflow leaked under breath");
+            } else {
+                require(std::abs(gain) <= 2.5, "motor airflow distorted a low fundamental");
+                require(level(noise, result, 3, 5, true) <= -18, "airflow leaked under a low voice");
+            }
+        }
+    }
+}
+
+void checkFanReentry(const char* plugin, int observedSamples) {
+    // Match the same fan after a discontinuity in rotor phase. The weak
+    // foreground starts with the fan, without a noise-only adaptation gap.
+    constexpr int start = 8 * kRate;
+    constexpr int length = 3 * kRate / 2;
+    for (unsigned seed : {531u, 843u, 1140u}) {
+        auto fan = whiteNoise(11 * kRate, 0.0007f, seed);
+        auto air = whiteNoise(fan.size(), 1.0f, seed + 1);
+        shapeNoise(air, 290, true);
+        shapeNoise(air, 1600);
+        std::fill_n(air.begin(), start, 0.0f);
+        std::fill(air.begin() + start + length, air.end(), 0.0f);
+        double airPower = 0;
+        double fanPower = 0;
+        for (int i = 0; i < static_cast<int>(fan.size()); ++i) {
+            const double phase = 2 * kPi * 154 * i / kRate + (i >= start ? 2.4 : 0);
+            fan[i] += 0.004f * std::sin(phase) + 0.001f * std::sin(2 * phase);
+            if (i >= observedSamples && i < start) fan[i] = 0;
+            if (i >= start && i < start + length) {
+                airPower += air[i] * air[i];
+                fanPower += fan[i] * fan[i];
+            }
+        }
+        auto mix = fan;
+        const float scale = std::sqrt(fanPower / airPower) * std::pow(10.0, -6.0 / 20.0);
+        for (int i = start; i < start + length; ++i) {
+            air[i] *= scale;
+            mix[i] += air[i];
+        }
+        const auto result = process(plugin, mix, 137);
+        require(std::abs(level(air, result, 8.0, 9.5, true)) <= 2.5,
+                "filter absorbed breath on simultaneous fan and breath reentry");
+        require(level(fan, result, 8.0, 9.5, true) <= -18,
+                "filter leaked a known motor under the first breath");
+        require(level(air, result, 8.0, 8.05, true) >= -2.5,
+                "filter lost the first 50 ms of breath after a long mute");
+        require(level(fan, result, 9.9, 10.8) <= -18,
+                "filter opened the noise floor after breath reentry");
+    }
+}
+
+void checkProfileSwitch(const char* plugin) {
+    // Two devices at similar overall level. Verify that the second
+    // spectrum does not inherit the first device's mask, then return.
+    auto a = whiteNoise(18 * kRate, 1.0f, 993);
+    shapeNoise(a, 1200);
+    setRms(a, 0.002f);
+    const auto b = whiteNoise(a.size(), 0.002f, 1320);
+    auto mix = a;
+    std::fill(mix.begin() + 4 * kRate, mix.begin() + 16 * kRate, 0.0f);
+    std::copy(b.begin() + 8 * kRate, b.begin() + 12 * kRate, mix.begin() + 8 * kRate);
+    const auto result = process(plugin, mix, 137);
+    require(level(b, result, 8.12, 8.30) > -1,
+            "old profile suppressed a new spectrum at the same input level");
+    require(level(b, result, 11.0, 11.8) <= -18,
+            "filter did not learn the second device");
+    require(level(a, result, 16.12, 16.30) <= -18,
+            "filter failed to recall an earlier device after a second mute");
+}
+
+void checkBriefProfile(const char* plugin) {
+    // Only 1.5 s precede the mute, too little to commit a full profile.
+    // Check both outcomes of verifying that short observation.
+    for (unsigned seed : {651u, 1031u, 2999u}) {
+        auto input = whiteNoise(7 * kRate, 0.002f, seed);
+        std::fill(input.begin() + 3 * kRate / 2, input.begin() + 6 * kRate, 0.0f);
+        const auto result = process(plugin, input, 137);
+        require(level(input, result, 6.12, 6.30) <= -18,
+                "missed stable background after a short observation");
+        auto changed = input;
+        shapeNoise(changed, 850);
+        setRms(changed, 0.002f);
+        std::copy(changed.begin() + 6 * kRate, changed.end(), input.begin() + 6 * kRate);
+        require(level(input, process(plugin, input, 137), 6.12, 6.30) > -1,
+                "short observation suppressed a different source");
+    }
+}
+
+void checkNoiseMemory(const char* plugin) {
+    // Four seconds of digital mute exceed the short estimator's reset time.
+    // Compare identical post-mute data with and without a learned profile.
+    auto warm = whiteNoise(11 * kRate, 0.002f, 350);
+    std::fill(warm.begin() + 5 * kRate, warm.begin() + 9 * kRate, 0.0f);
+    auto cold = warm;
+    std::fill_n(cold.begin(), 5 * kRate, 0.0f);
+    const auto remembered = process(plugin, warm, 137);
+    const auto fresh = process(plugin, cold, 513);
+    require(level(warm, remembered, 9.12, 9.30) < level(cold, fresh, 9.12, 9.30) - 4,
+            "noise memory did not accelerate recovery after a long mute");
+    require(process(plugin, cold, 137, 20, kRate, true, &warm).audio == fresh.audio,
+            "host activation retained a previous session's profile");
+    require(process(plugin, warm, 513, 20, kRate, true).audio == remembered.audio,
+            "profile matching changed with host buffer size or in-place processing");
+
+    // A different, much quieter source must get a fresh start.
+    for (int i = 9 * kRate; i < 11 * kRate; ++i) warm[i] *= 0.1f;
+    require(level(warm, process(plugin, warm, 317), 9.06, 9.20) > -1,
+            "stale profile suppressed a new source");
 }
 
 void checkFftSustainedBreath(const char* v2) {
@@ -940,6 +1126,25 @@ int main(int argc, char** argv) {
     if (argc != 3 && argc != 4) return 2;
     const char* pluginUnderTest = argv[2];
     try {
+        if (argc == 3 && std::strcmp(argv[1], "--cold-modulation") == 0) {
+            checkColdModulation(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::strcmp(argv[1], "--motor-airflow") == 0) {
+            checkMotorAirflow(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::strcmp(argv[1], "--fan-reentry") == 0) {
+            checkFanReentry(argv[2], 4 * kRate);
+            checkFanReentry(argv[2], 3 * kRate / 2);
+            checkProfileSwitch(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::strcmp(argv[1], "--noise-memory") == 0) {
+            checkBriefProfile(argv[2]);
+            checkNoiseMemory(argv[2]);
+            return 0;
+        }
         checkFft(argv[1], argv[2]);
         checkFftResume(argv[2]);
         checkFftSustainedBreath(argv[2]);
