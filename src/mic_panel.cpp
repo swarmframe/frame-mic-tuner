@@ -2399,7 +2399,7 @@ void MicPanel::drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Con
     const MicError error = state.writeError != MicError::None ? state.writeError : state.readError;
     if (error != MicError::None) {
         note = errorText(error, t);
-        noteIsError = error != MicError::FirstInstallNeedsRestart;
+        noteIsError = true;
     } else if (gainNote_ != nullptr) {
         note = gainNote_;
         noteIsError = gainNoteDanger_;
