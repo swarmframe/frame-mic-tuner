@@ -71,11 +71,21 @@ private:
         float applied = 0;
     };
 
+    struct Whine {
+        int bin = 0;
+        std::complex<float> previous = {};
+        std::complex<float> rotation = {};
+        std::complex<float> fast = {};
+    };
+
     void processFrame() noexcept;
     void reduceCoherentNoise(bool transient) noexcept;
+    void removeWhine() noexcept;
     void applyTransientGains() noexcept;
     bool ringingPop(int center) const noexcept;
     void attenuatePop(int center) noexcept;
+    void analyze() noexcept;
+    void synthesize() noexcept;
     void fft(bool inverse) noexcept;
     void resetNoiseEstimator() noexcept;
     void updateGains(bool completeLevelDrop) noexcept;
@@ -156,13 +166,14 @@ private:
 
     float strengthDb_ = 20.0f;
     float floorGain_ = 0.1f;
-    std::array<float, kMaxFrame> window_;
+    std::array<float, kMaxBins> window_;
     std::array<float, kMaxFrame> input_;
     std::array<float, kMaxFrame / 2> accum_;
     std::array<float, kMaxFrame / 2> ready_;
     std::array<std::complex<float>, kMaxFrame> spectrum_;
-    std::array<std::complex<float>, kMaxFrame / 2> twiddle_;
-    std::array<int, kMaxFrame> bitReverse_;
+    std::array<std::complex<float>, kMaxFrame> twiddle_;
+    std::array<unsigned short, kMaxFrame / 2> bitReverse_;
+    std::array<unsigned char, kMaxBins> bandIndex_;
     std::array<Bins, kHistory> history_;
     Bins smoothed_;
     Bins shortPower_;
@@ -185,6 +196,7 @@ private:
     std::array<float, kRumbleFrequencies> rumbleFeedback_;
     std::array<HumFamily, 2> hum_;
     RumbleTone rumbleTone_;
+    Whine whine_;
     float humReference_ = 0;
     float pitchSum_ = 0;
     float pitchLow_ = 0;

@@ -872,6 +872,47 @@ void checkFftWeakOnset(const char* v2) {
     require(level(lowRateNoise, lowRate, 1, 3) < -17, "FFT-v2 opened repeatedly on low-rate steady noise");
 }
 
+void checkFftWhineBesideFricative(const char* v2) {
+    // Include a line drifting across the half-bin boundary at 100.5 bins.
+    for (double hz : {3720., 100.5 * kRate / 1024, 5560., 9760.}) {
+        auto mix = whiteNoise(6 * kRate, 0.0007f, 6208);
+        auto fricative = whiteNoise(mix.size(), 1.0f, 261);
+        shapeNoise(fricative, hz - 1000, true);
+        shapeNoise(fricative, hz + 1000);
+        setRms(fricative, 0.001f);
+        Audio whine(mix.size());
+        double phase = 0;
+        for (std::size_t i = 0; i < mix.size(); ++i) {
+            const double t = static_cast<double>(i) / kRate;
+            phase += 2 * kPi * (hz + 1.8 * std::sin(2 * kPi * 0.52 * t)) / kRate;
+            whine[i] = static_cast<float>(0.006 * (1 + 0.16 * std::sin(2 * kPi * 1.2 * t)) * std::sin(phase));
+            fricative[i] *= std::clamp(std::min((t - 4) / 0.04, (4.6 - t) / 0.1), 0., 1.);
+            mix[i] += whine[i] + fricative[i];
+        }
+        const auto y = process(v2, mix, 137);
+        require(level(whine, y, 0.05, 0.35, true) > -2, "short high note mistaken for persistent noise");
+        require(level(mix, y, 2, 4) < -26, "high whine persists in pauses");
+        require(level(whine, y, 4, 4.6, true) < -23, "high whine returned during fricative");
+        require(level(fricative, y, 4, 4.6, true) > -2, "lost fricative beside high whine");
+        require(level(mix, y, 4.8, 5.8) < -25, "background remained open after fricative");
+        require(process(v2, mix, 513, 20, kRate, true, &mix).audio == y.audio,
+                "whine tracker leaked across activation or depended on chunk size");
+    }
+}
+
+void checkFftReconstruction(const char* v2) {
+    for (int rate : {8000, 16000, 44100, 48000, 96000, 192000}) {
+        auto input = whiteNoise(rate / 4, 0.025f, 38);
+        // Exercise DC and Nyquist, then drain the overlap into digital silence.
+        for (std::size_t i = 0; i < input.size(); ++i) input[i] += i % 2 ? 0.1f : -0.03f;
+        input.resize(rate / 2, 0.0f);
+        const auto y = process(v2, input, 317, 0, rate, true);
+        for (std::size_t i = 0; i + y.delay < input.size(); ++i) {
+            require(std::abs(y.audio[i + y.delay] - input[i]) < 1e-6f, "FFT reconstruction failed");
+        }
+    }
+}
+
 void checkFftStrength(const char* v2) {
     const auto noise = whiteNoise(2 * kRate, 0.002f, 155);
     const auto bypass = process(v2, noise, 137, 0);
@@ -918,6 +959,8 @@ int main(int argc, char** argv) {
         checkFftHarmonicHum(argv[2]);
         checkFftColoredNoiseStep(argv[2]);
         checkFftWeakOnset(argv[2]);
+        checkFftWhineBesideFricative(argv[2]);
+        checkFftReconstruction(argv[2]);
         checkFftStrength(argv[2]);
         checkStreaming(argv[2], kRate, 1024);
         checkStreaming(argv[2], 8000, 128);
