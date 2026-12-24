@@ -1,4 +1,5 @@
 #include <pipewire/pipewire.h>
+#include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
 
 #include <sys/prctl.h>
@@ -12,6 +13,7 @@
 namespace {
 
 constexpr char kHealthKey[] = "frame-mic.capture-health";
+constexpr char kWarmKey[] = "frame-mic.capture-warm";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
 constexpr unsigned kStallChecks = 4;
@@ -22,16 +24,22 @@ struct CaptureHealth {
     unsigned lastBuffers = 0;
     unsigned stalled = 0;
     std::string_view health = "waiting";
+    bool flowing = false;
 
     void check() {
         const unsigned current = buffers.load(std::memory_order_relaxed);
         const char* next = "waiting";
         if (pw_stream_get_state(stream, nullptr) == PW_STREAM_STATE_STREAMING) {
-            if (current != lastBuffers) stalled = 0;
-            else if (stalled < kStallChecks) ++stalled;
-            next = stalled == kStallChecks ? "stalled" : "checking";
+            if (current != lastBuffers) {
+                stalled = 0;
+                flowing = true;
+            } else if (stalled < kStallChecks) {
+                ++stalled;
+            }
+            next = stalled == kStallChecks ? "stalled" : flowing ? "flowing" : "checking";
         } else {
             stalled = 0;
+            flowing = false;
         }
         lastBuffers = current;
         if (next == health) return;
@@ -43,10 +51,11 @@ struct CaptureHealth {
 
 static_assert(std::atomic<unsigned>::is_always_lock_free);
 
-pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& listener) {
+pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& listener, bool warm) {
     auto* props = pw_properties_new(PW_KEY_NODE_NAME, "frame-mic-tuner-capture-health",
                                     PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture",
-                                    PW_KEY_NODE_VIRTUAL, "true", PW_KEY_NODE_PASSIVE, "true",
+                                    PW_KEY_NODE_VIRTUAL, "true", PW_KEY_NODE_PASSIVE, warm ? "false" : "true",
+                                    kWarmKey, warm ? "true" : "false",
                                     PW_KEY_TARGET_OBJECT, kFrameSource, "node.dont-move", "true",
                                     "node.dont-fallback", "true", "state.restore-props", "false",
                                     "state.restore-target", "false", kHealthKey, "waiting", nullptr);
@@ -88,6 +97,95 @@ pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& li
     return health.stream;
 }
 
+struct CaptureProbe {
+    pw_core* core;
+    pw_registry* registry;
+    pw_metadata* filters = nullptr;
+    uint32_t filtersId = PW_ID_ANY;
+    spa_hook registryListener {}, metadataListener {}, streamListener {};
+    CaptureHealth health;
+    bool requestedWarm = false;
+    bool runningWarm = false;
+    unsigned retryDelay = 0;
+
+    explicit CaptureProbe(pw_core* connection)
+        : core(connection), registry(pw_core_get_registry(core, PW_VERSION_REGISTRY, 0)) {
+        if (!registry) return;
+        static const pw_registry_events events = {
+            PW_VERSION_REGISTRY_EVENTS,
+            [](void* data, uint32_t id, uint32_t, const char* type, uint32_t version, const spa_dict* props) {
+                if (std::string_view(type) != PW_TYPE_INTERFACE_Metadata || !props) return;
+                const char* name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+                auto& probe = *static_cast<CaptureProbe*>(data);
+                if (name && std::string_view(name) == "filters" && !probe.filters) probe.bind(id, version);
+            },
+            [](void* data, uint32_t id) {
+                auto& probe = *static_cast<CaptureProbe*>(data);
+                if (id == probe.filtersId) probe.releaseMetadata();
+            },
+        };
+        pw_registry_add_listener(registry, &registryListener, &events, this);
+    }
+
+    ~CaptureProbe() {
+        if (health.stream) pw_stream_destroy(health.stream);
+        releaseMetadata();
+        if (registry) {
+            spa_hook_remove(&registryListener);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry));
+        }
+    }
+
+    void bind(uint32_t id, uint32_t version) {
+        filters = static_cast<pw_metadata*>(pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata,
+            version < PW_VERSION_METADATA ? version : PW_VERSION_METADATA, 0));
+        if (!filters) return;
+        filtersId = id;
+        static const pw_metadata_events events = {
+            PW_VERSION_METADATA_EVENTS,
+            [](void* data, uint32_t subject, const char* key, const char*, const char* value) -> int {
+                if (subject == PW_ID_CORE && (!key || std::string_view(key) == kWarmKey)) {
+                    static_cast<CaptureProbe*>(data)->requestedWarm = key && value && std::string_view(value) == "true";
+                }
+                return 0;
+            },
+        };
+        pw_metadata_add_listener(filters, &metadataListener, &events, this);
+    }
+
+    void releaseMetadata() {
+        if (!filters) return;
+        spa_hook_remove(&metadataListener);
+        pw_proxy_destroy(reinterpret_cast<pw_proxy*>(filters));
+        filters = nullptr;
+        filtersId = PW_ID_ANY;
+        requestedWarm = false;
+    }
+
+    void update() {
+        if (!health.stream || runningWarm != requestedWarm ||
+            pw_stream_get_state(health.stream, nullptr) == PW_STREAM_STATE_ERROR) {
+            if (retryDelay && runningWarm == requestedWarm) {
+                --retryDelay;
+                return;
+            }
+            if (health.stream) pw_stream_destroy(health.stream);
+            health.buffers.store(0, std::memory_order_relaxed);
+            health.lastBuffers = health.stalled = 0;
+            health.health = "waiting";
+            health.flowing = false;
+            runningWarm = requestedWarm;
+            retryDelay = 2000 / kCheckMs;
+            if (!connectHealthProbe(core, health, streamListener, runningWarm)) {
+                std::fprintf(stderr, "frame-mic-diag event=filters.capture_probe_unavailable\n");
+                return;
+            }
+        }
+        if (retryDelay) --retryDelay;
+        health.check();
+    }
+};
+
 }  // namespace
 
 int runFilterHost(const char* configPath) {
@@ -111,24 +209,23 @@ int runFilterHost(const char* configPath) {
         return 1;
     }
 
-    CaptureHealth health;
-    spa_hook listener {};
     auto* core = pw_context_connect(context, nullptr, 0);
-    spa_source* timer = nullptr;
-    if (core && connectHealthProbe(core, health, listener)) {
-        timer = pw_loop_add_timer(loop, [](void* data, uint64_t) { static_cast<CaptureHealth*>(data)->check(); }, &health);
+    if (core) {
+        CaptureProbe probe(core);
+        auto* timer = pw_loop_add_timer(loop, [](void* data, uint64_t) { static_cast<CaptureProbe*>(data)->update(); }, &probe);
         if (timer) {
             timespec interval {0, kCheckMs * 1000000L};
-            pw_loop_update_timer(loop, timer, &interval, &interval, false);
+            timespec start {0, 1};
+            pw_loop_update_timer(loop, timer, &start, &interval, false);
+        } else {
+            std::fprintf(stderr, "frame-mic-diag event=filters.capture_probe_unavailable\n");
         }
+        pw_main_loop_run(mainLoop);
+        if (timer) pw_loop_destroy_source(loop, timer);
     }
-    if (!timer) std::fprintf(stderr, "frame-mic-diag event=filters.capture_probe_unavailable\n");
-    pw_main_loop_run(mainLoop);
-    if (timer) pw_loop_destroy_source(loop, timer);
-    if (health.stream) pw_stream_destroy(health.stream);
     if (core) pw_core_disconnect(core);
     pw_context_destroy(context);
     pw_main_loop_destroy(mainLoop);
     pw_deinit();
-    return 0;
+    return core ? 0 : 1;
 }

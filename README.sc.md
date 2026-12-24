@@ -127,6 +127,7 @@ wpctl settings --save frame-mic.echo-cancel true         # 扬声器：打开回
 wpctl settings frame-mic.noise-mode 6                   # 选择 FFT-Experimental
 wpctl settings --save frame-mic.noise-mode               # 保存当前模式
 wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的自动增益控制（默认：开）
+wpctl settings --save frame-mic.keep-warm false          # 两个应用之间允许内置麦克风休眠（预热默认开启）
 ~/.local/bin/frame-mic-tuner --print                     # 当前值、麦克风是否在用、收音流程、输出及其保存的设置
 ```
 
@@ -134,12 +135,14 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 这样改的值（或用 aux 按钮改的）会在面板打开时被注意到，最晚在输出变化时注意到，并记成当前输出的设置。
 
+默认输入为内置麦克风时，滤镜服务会用一条常驻流保持所选处理链工作。试音、本机游戏和 Steam 串流可以接入同一个已预热的麦克风。切换到外置麦克风、关闭预热或停止滤镜服务会释放预热流。即使游戏没有在接收麦克风数据，常开采集和降噪也会耗电。PCVR 按键通话要避免起手等待，需要串流和游戏保持收音连接，让按键控制语音发送。主机或游戏在按键之后才打开录音设备时，仍有它自己的建流时间。
+
 ## 出问题时
 
 - **面板显示「设置不可用，请重新安装并重启 Frame」**：WirePlumber 脚本还没加载。运行 `./install.sh`，然后重启头显。
 - **自启动按钮是灰色的**：systemd 单元还没安装。运行 `./install.sh`。
 - **新降噪模式是灰色的**。重启头显以加载安装后的 WirePlumber 配置。
-- **显示「降噪暂不可用」**。可用 `systemctl --user status frame-mic-tuner-denoise.service` 查看服务。自定义降噪不可用时可回退到系统 RNN。麦克风链路已接通却停止传送音频时，会先尝试绕过回声消除，仍无音频时再绕过其余滤镜。所有使用 Frame 内置麦克风的录音流暂停或关闭后会重新准备所选滤镜。系统级麦克风静音期间也可以重试一次。
+- **显示「降噪暂不可用」**。可用 `systemctl --user status frame-mic-tuner-denoise.service` 查看服务。自定义降噪不可用时可回退到系统 RNN。麦克风链路已接通却停止传送音频时，会先释放预热流。如果应用录音仍收不到数据，会尝试绕过回声消除，再绕过其余滤镜。录音暂停或系统级麦克风静音时可以尝试恢复所选滤镜。
 - **自动增益是灰色的（「重启 Frame 后可切换自动增益」）**：安装后重启一次头显。
 - **显示「自动增益仍开启」**。自定义回声消除或其音频链路不可用。WirePlumber 会尝试切回带自动增益的 SteamOS 回声消除，通话中的麦克风音量可能变化。
 - **录音没有声音，或者对方完全听不到你**：检查头显混音器里的麦克风音量（只读，是安全的）：
@@ -157,7 +160,7 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
   ```sh
   rm ~/.config/wireplumber/wireplumber.conf.d/90-frame-mic.conf
   ```
-- **哪个应用里都没说话，却显示「使用中」**：任何在录音的应用都算，包括屏幕或声音录制。录音流接入 Steam Frame 内置麦克风的处理链时，tracker 会启用对应处理。
+- **哪个应用里都没说话，却显示「使用中」**：任何在录音的应用都算，包括屏幕或声音录制。内部预热流不计入应用录音。
 - **＋ 列表里没有防御龙版 Mic 或 Dragon Mic**：安装后把头显重启一次。
 - **应用在运行，仪表盘上却没有防御龙图标**：SteamVR 有时会丢掉应用的仪表盘面板（例如仪表盘自己重启时）。应用每 3 秒检查一次并自己重建面板，等几秒再打开仪表盘。从 **＋** 再启动一次也会先检查并重建，然后打开面板。如果还是不出现，日志会说明原因（作为服务运行时用 `journalctl --user -u frame-mic-tuner -f`）。日志是日文，以「自己修復」开头的行表示「自我修复」。退出应用再启动也能修好。
 - 日志：作为服务运行时用 `journalctl --user -u frame-mic-tuner -f`。要看手动启动的日志，先退出应用，再从 SSH 运行 `~/.local/bin/frame-mic-tuner`。
@@ -185,6 +188,7 @@ wpctl settings --save frame-mic.auto-gain false          # 关闭回声消除的
 
 - 收音测试的录音默认只保存在内存中，退出应用后消失。手动导出的 48 kHz 单声道 WAV 存在 `~/.local/share/frame-mic-tuner/recordings/`。文件名包含从录音链路确认的降噪模式、测试音频编号和录音开始时的输出设备。在简单模式下开始录音时，还会加上 `simple`。如果录音中途更换了输入或降噪模式，或者录音链路无法完整确认，文件名会标记为 `mic-unknown` 和 `ns-unknown`，并在已知时用 `ns-setting-<mode>` 标记录音开始时选中的降噪设置。如果只有回声消除发生变化或无法确认，文件名会标记为 `ec-unknown` 和 `agc-unknown`。头显保留最近导出的 20 条，卸载时会一起清理。
 - 录音时面板显示「● 录音中」。关掉面板，录音会马上停止。
+- 预热流立即归还 PipeWire 缓冲，不保存录音或回放历史，也不发送音频。系统麦克风静音继续作用于应用使用的麦克风。
 - 麦克风可能会录到周围人的声音。录音前请注意。
 - 为了决定初始语言，启动时会读一次 Steam 的 `~/.steam/registry.vdf` 里的 `language` 行（只读）。
 - 没有遥测。会用到网络的只有检查和下载本项目的更新：

@@ -1579,7 +1579,7 @@ int runSelfTest() {
     expect("pw-link: 誰も録っていない → 未使用", idle.linksKnown && !idle.inUse && idle.users.empty());
     parseLinks(idleLinks + "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source:capture_MONO\n"
                           "  |-> frame-mic-tuner-capture-health:input_MONO\n", idle);
-    expect("pw-link: the passive health probe is not a recorder", idle.linksKnown && !idle.inUse && idle.users.empty());
+    expect("pw-link: the capture health probe is not a recorder", idle.linksKnown && !idle.inUse && idle.users.empty());
 
     {
         const std::string nodes = R"json(
@@ -1606,6 +1606,21 @@ int runSelfTest() {
         expect("XiphRNN: the complete passive path is prepared before a recorder opens",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 2, "paused") + "]") ==
                    NoiseRoute::Prepared);
+        const std::string warmPolicy = R"json(,{"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"filters"},
+            "metadata":[{"subject":0,"key":"frame-mic.capture-warm","value":true}]})json";
+        const std::string warmPath = graph + warmPolicy + link(1, 5) + link(6, 2);
+        expect("XiphRNN: a requested warm route needs PCM as well as links",
+               parseNoiseRoute(NoiseMode::XiphRnn, warmPath + "]") == NoiseRoute::Idle);
+        const std::string warmProbe = R"json(,{"id":11,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{
+            "node.name":"frame-mic-tuner-capture-health","media.class":"Stream/Input/Audio","node.virtual":true,
+            "frame-mic.capture-warm":true,"frame-mic.capture-health":"flowing"}}})json";
+        expect("XiphRNN: flowing PCM from the public mic confirms a warm route without a recorder",
+               parseNoiseRoute(NoiseMode::XiphRnn, warmPath + warmProbe + link(3, 11) + "]") == NoiseRoute::Prepared);
+        expect("XiphRNN: a warm route needs active upstream links",
+               parseNoiseRoute(NoiseMode::XiphRnn, graph + warmPolicy + warmProbe + link(1, 5, "paused") +
+                   link(6, 2) + link(3, 11) + "]") == NoiseRoute::Idle);
+        expect("XiphRNN: PCM from a disconnected probe does not confirm the warm route",
+               parseNoiseRoute(NoiseMode::XiphRnn, warmPath + warmProbe + "]") == NoiseRoute::Idle);
         expect("XiphRNN: a broken link never confirms an idle mode switch",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 2, "error") + "]") ==
                    NoiseRoute::Idle);

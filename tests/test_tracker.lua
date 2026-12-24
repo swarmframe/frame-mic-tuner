@@ -529,3 +529,69 @@ logged ("event=route.pcm_stalled action=bypass_filters", 1)
 assert (not enabled ("frame_mic_fft_v3_source"), "if echo bypass still stalls, fall back to raw input")
 advance (2000)
 logged ("event=route.unverified reason=no_pcm_on_bypass", 1)
+
+-- The warm consumer is present across unrelated app and capture lifetimes.
+links:remove ("long-lived-recorder")
+streams:remove (ids["long-lived-recorder"])
+audio:remove (ids["long-lived-recorder"])
+probe_properties["frame-mic.capture-health"] = "flowing"
+probe_properties["frame-mic.capture-warm"] = "true"
+stores.default[0]["default.audio.source"] = mic
+set ("frame-mic.keep-warm", true)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true")
+assert (enabled ("frame_mic_fft_v3_source") and enabled ("echo_cancel_sink"))
+local warm_order = stores.filters[ids.echo_cancel_source][ORDER]
+for _ = 1, 3 do
+  add_node ("quick-ptt", "Stream/Input/Audio", nil, false, mic)
+  link (mic, "quick-ptt")
+  assert (enabled ("frame_mic_fft_v3_source") and enabled ("echo_cancel_sink"))
+  links:remove ("quick-ptt")
+  streams:remove (ids["quick-ptt"])
+  audio:remove (ids["quick-ptt"])
+  assert (enabled ("frame_mic_fft_v3_source") and enabled ("echo_cancel_sink"))
+  assert (stores.filters[ids.echo_cancel_source][ORDER] == warm_order)
+end
+local function select_source (source)
+  stores.default[0]["default.audio.source"] = source
+  hooks["frame-mic-defaults-changed"] ()
+end
+select_source ("external-mic")
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and not enabled ("echo_cancel_sink"))
+select_source (mic)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("echo_cancel_sink"))
+audio:remove (ids.frame_mic_fft_v3_capture)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and not enabled ("ns_source"),
+    "an idle service must wait for its configured filter to register")
+add_node ("frame_mic_fft_v3_capture", "Audio/Sink", "fft")
+audio.objects[ids.frame_mic_fft_v3_capture].properties["node.passive"] = "true"
+link (raw, "frame_mic_fft_v3_capture")
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("frame_mic_fft_v3_source"))
+probe_properties["frame-mic.capture-health"] = "stalled"
+advance (500)
+logged ("event=route.pcm_stalled action=release_warm_capture", 1)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and enabled ("frame_mic_fft_v3_source")
+    and not enabled ("echo_cancel_sink"), "an idle capture fault should release the mic and keep the selected passive route")
+probe_properties["frame-mic.capture-health"] = "flowing"
+set ("frame-mic.keep-warm", false)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and not enabled ("echo_cancel_sink"))
+set ("frame-mic.keep-warm", true)
+add_node ("fault-test-recorder", "Stream/Input/Audio", nil, false, mic)
+link (mic, "fault-test-recorder")
+probe_properties["frame-mic.capture-health"] = "stalled"
+advance (500)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and enabled ("frame_mic_fft_v3_source")
+    and enabled ("echo_cancel_sink"), "release the stalled warm consumer before touching the active application's filters")
+logged ("event=route.pcm_stalled action=release_warm_capture", 2)
+probe_properties["frame-mic.capture-health"] = "flowing"
+probe_properties["frame-mic.capture-warm"] = "false"
+links:remove ("fault-test-recorder")
+streams:remove (ids["fault-test-recorder"])
+audio:remove (ids["fault-test-recorder"])
+advance (1000)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false",
+    "closing the app must not immediately reactivate the warm consumer that just stalled")
+audio:remove (ids[raw])
+add_node (raw, "Audio/Source")
+link (raw, "frame_mic_fft_v3_capture")
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true",
+    "a fresh physical mic node can start the warm route again")

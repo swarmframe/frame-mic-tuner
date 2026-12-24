@@ -29,7 +29,9 @@ PIPEWIRE_PULSE = "pipewire-pulse.service"
 PIPEWIRE_PULSE_SOCKET = "pipewire-pulse.socket"
 PULSE_UNITS = ((PIPEWIRE_PULSE_SOCKET, "pulse_socket_active"), (PIPEWIRE_PULSE, "pulse_active"))
 LEGACY_SETTINGS = {f"frame-mic.{key}" for key in ("echo-cancel", "noise-suppression", "steady-noise", "auto-gain")}
-SETTINGS = LEGACY_SETTINGS | {shared.NOISE_MODE_KEY, shared.NOISE_TRIAL_KEY, shared.NOISE_DEFERRED_KEY}
+SETTINGS = LEGACY_SETTINGS | {
+    shared.NOISE_MODE_KEY, shared.NOISE_TRIAL_KEY, shared.NOISE_DEFERRED_KEY, "frame-mic.keep-warm",
+}
 STREAM_STATE_FILES = ("stream-properties", "stream-props", "stream-target")
 STREAM_IDS = ("Frame Mic Tuner", "Frame Mic Tuner keep-awake", f"{shared.APP}-record",
               f"{shared.APP}-play", f"{shared.APP}-keep-awake")

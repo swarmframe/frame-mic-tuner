@@ -292,7 +292,7 @@ NoiseMode filterMode(const std::string& name) {
 }
 
 NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<NoiseRouteLink>& links,
-                              NoiseMode mode, const std::string& recorderId) {
+                              NoiseMode mode, const std::string& recorderId, bool allowPausedPreparation = true) {
     NoiseGraph graph;
     struct Link {
         const NoiseRouteNode* source;
@@ -446,7 +446,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         const auto [begin, end] = idsByName.equal_range(kBuiltinLoopbackDevice);
         if (begin != end && std::next(begin) == end) {
             const std::vector<Link> upstream {{&nodes.at(begin->second), true, false}};
-            const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, true);
+            const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation);
             if (path && path->noise == mode) graph.route = NoiseRoute::Prepared;
         }
     }
@@ -461,6 +461,8 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     NoiseRouteNodes nodes;
     bool deferred = false;
     bool preparesCapture = false;
+    bool warmRequested = false;
+    std::string flowingProbe;
     for (const JsonValue& object : root.items) {
         const JsonValue* id = object.get("id");
         const JsonValue* type = object.get("type");
@@ -469,17 +471,17 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
             const JsonValue* props = object.get("props");
             const JsonValue* name = props ? props->get("metadata.name") : nullptr;
             const JsonValue* entries = object.get("metadata");
-            if (!name || name->text != "sm-settings" || !entries) continue;
+            if (!name || !entries || (name->text != "sm-settings" && name->text != "filters")) continue;
             const std::string selection = std::to_string(static_cast<int>(mode));
             for (const JsonValue& entry : entries->items) {
                 const JsonValue* subject = entry.get("subject");
                 const JsonValue* key = entry.get("key");
                 const JsonValue* value = entry.get("value");
-                if (subject && subject->isNumber() && subject->number == 0 && key && key->text == kNoiseDeferredKey &&
-                    value && (value->isNumber() || value->isString()) && value->text == selection) {
-                    deferred = true;
-                    break;
-                }
+                if (!subject || !subject->isNumber() || subject->number != 0 || !key || !value) continue;
+                if (name->text == "sm-settings" && key->text == kNoiseDeferredKey &&
+                    (value->isNumber() || value->isString()) && value->text == selection) deferred = true;
+                if (name->text == "filters" && key->text == "frame-mic.capture-warm" &&
+                    (value->boolean || value->text == "true")) warmRequested = true;
             }
         }
         const JsonValue* info = object.get("info");
@@ -498,6 +500,14 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         const JsonValue* serial = props->get("object.serial");
         const JsonValue* target = props->get("target.object");
         const JsonValue* state = info->get("state");
+        if (name->text == "frame-mic-tuner-capture-health" && state && state->text == "running" &&
+            virtualNode && (virtualNode->boolean || virtualNode->text == "true")) {
+            const JsonValue* warm = props->get("frame-mic.capture-warm");
+            const JsonValue* health = props->get("frame-mic.capture-health");
+            if (warm && (warm->boolean || warm->text == "true") && health && health->text == "flowing") {
+                flowingProbe = id->text;
+            }
+        }
         const bool recorder = mediaClass && mediaClass->text == "Stream/Input/Audio" &&
                               !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
         const std::string identity = serial ? kSerialIdentityPrefix + serial->text : id->text;
@@ -519,8 +529,16 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         if (!state || !input || !output) continue;
         links.push_back({output->text, input->text, state->text == "active", state->text == "paused"});
     }
-    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId);
+    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId, !warmRequested);
     graph.preparesCapture = preparesCapture;
+    if (graph.route == NoiseRoute::Prepared && warmRequested) {
+        const bool flow = !flowingProbe.empty() && std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
+            const auto source = nodes.find(link.output);
+            return link.active && link.input == flowingProbe && source != nodes.end() &&
+                   source->second.name == kBuiltinLoopbackDevice;
+        });
+        if (!flow) graph.route = NoiseRoute::Idle;
+    }
     if (deferred && graph.route != NoiseRoute::Unavailable) graph.route = NoiseRoute::Deferred;
     return graph;
 }

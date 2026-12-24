@@ -127,6 +127,7 @@ wpctl settings --save frame-mic.echo-cancel true         # speaker: echo cancell
 wpctl settings frame-mic.noise-mode 6                   # select FFT-Experimental
 wpctl settings --save frame-mic.noise-mode               # save the current mode
 wpctl settings --save frame-mic.auto-gain false          # echo cancellation without automatic gain control (default: true)
+wpctl settings --save frame-mic.keep-warm false         # let the built-in mic sleep between apps (default: true)
 ~/.local/bin/frame-mic-tuner --print                     # current values, mic in use, signal path, outputs and their saved settings
 ```
 
@@ -134,12 +135,14 @@ The noise mode values are `1` Off, `2` Built-in RNN, `3` FFT-Legacy, `4` FFT-v2,
 
 A change made this way (or by an aux button) is noticed while the panel is open, or at the latest when the output changes, and is remembered for the current output.
 
+With the built-in mic selected, the filter service keeps one capture stream running through the selected filters. Voice check, local games, and Steam Remote Play can share the same already-running source. The warm stream releases the hardware when you select an external mic, disable prewarming, or stop the filter service. Continuous capture and filtering use power even when no game is listening. For the shortest PCVR push-to-talk startup, the streaming connection and the game's capture should stay open while push-to-talk gates transmission. A game or host that starts capturing on the key press still has its own stream startup time.
+
 ## Troubleshooting
 
 - **The panel says "Mic switch is not installed"**: the WirePlumber script isn't loaded yet. Run `./install.sh`, then restart the headset.
 - **Autostart buttons are grey**: the systemd unit isn't installed. Run `./install.sh`.
 - **New noise modes are greyed out**. Restart the headset to load the installed WirePlumber configuration.
-- **"Noise filter unavailable"**. Check `systemctl --user status frame-mic-tuner-denoise.service`. An unavailable custom filter can fall back to SteamOS's built-in RNN. If the connected mic stops delivering audio, the tracker can bypass echo cancellation first, then the remaining filters. The tracker prepares the selected filters again when all Frame recorders pause or close, or retries once while the Frame microphone is muted at the system level.
+- **"Noise filter unavailable"**. Check `systemctl --user status frame-mic-tuner-denoise.service`. An unavailable custom filter can fall back to SteamOS's built-in RNN. If the connected mic stops delivering audio, the tracker releases the warm stream first. If a recording still gets no audio, it can bypass echo cancellation and then the remaining filters. The tracker can prepare the preferred filters during a pause or system microphone mute.
 - **Auto gain is greyed out ("Restart the Frame to switch Auto gain")**: restart the headset once after installing.
 - **"Echo cancel without auto gain isn't running"**. The custom echo canceller or its audio links are unavailable. WirePlumber tries the SteamOS echo canceller with auto gain, which can change the mic level during the call.
 - **Recordings are silent, or others can't hear you at all**: check the microphone volume in the headset's mixer (read only; this is safe):
@@ -157,7 +160,7 @@ A change made this way (or by an aux button) is noticed while the panel is open,
   ```sh
   rm ~/.config/wireplumber/wireplumber.conf.d/90-frame-mic.conf
   ```
-- **"In use" while you're not talking in any app**: any app that records audio counts, including screen or audio recorders. The tracker enables the built-in filters when a recorder uses the Steam Frame microphone processing path.
+- **"In use" while you're not talking in any app**: any app that records audio counts, including screen or audio recorders. The internal warm stream does not count as an application recording.
 - **Dragon Mic is missing from the + list**: restart the headset once after installing.
 - **The dragon icon is missing from the dashboard although the app is running**: SteamVR can lose the app's dashboard panel (for example when the dashboard itself restarts). The app checks every 3 seconds and recreates the panel by itself, so wait a few seconds and open the dashboard again. Launching the app again from **+** also checks and recreates it before opening the panel. If it still doesn't come back, the log (`journalctl --user -u frame-mic-tuner -f` when it runs as a service) says why (the log is in Japanese; look for lines starting with "自己修復", which means "self-repair"); quitting the app and starting it again fixes it too.
 - Logs: `journalctl --user -u frame-mic-tuner -f` when it runs as a service. To see the log of a manual run, quit the app and start `~/.local/bin/frame-mic-tuner` from SSH.
@@ -185,6 +188,7 @@ Pass an `app/restore.json` collected with `just logs` before uninstalling the sa
 
 - Voice check recordings stay in memory until the app quits. Manually exported 48 kHz mono WAVs go to `~/.local/share/frame-mic-tuner/recordings/`. Filenames include the verified noise filter, the test audio number, the output at the start of recording, and `simple` if Simple Mode was open. If the input or noise mode changes, or the route cannot be verified throughout the clip, the filename uses `mic-unknown` and `ns-unknown`. When available, `ns-setting-<mode>` records the setting selected at the start. If only echo cancellation changes or cannot be confirmed, the filename uses `ec-unknown` and `agc-unknown`. The headset keeps the 20 most recent exports and removes them on uninstall.
 - While it records, the panel shows "● Recording". Recording stops as soon as you close the panel.
+- The internal warm stream returns its PipeWire buffers immediately. It keeps no recording or replay history and sends no audio. System microphone mute still applies to the public mic used by apps.
 - The microphone may pick up the voices of people around you. Keep that in mind before recording.
 - To pick the default language it reads the `language` line of Steam's `~/.steam/registry.vdf` once at startup (read only).
 - The app has no telemetry. Its network use is the update check:
