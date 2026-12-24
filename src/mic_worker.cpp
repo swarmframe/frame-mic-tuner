@@ -584,6 +584,7 @@ void MicWorker::run() {
     bool steadyNodeChanged = false;
     uint64_t lastSkippedProfile = 0;
     std::string pendingNoiseOutput;
+    std::optional<SavedNoiseFallback> savedNoiseFallback;
     NoiseMode pendingNoiseMode = NoiseMode::Off;
     MicError pendingNoiseError = MicError::None;
     Clock::time_point nextNoiseTry = Clock::now();
@@ -626,6 +627,7 @@ void MicWorker::run() {
         fresh.lastSkippedWrite = lastSkippedWrite_;
         fresh.lastSkippedProfile = lastSkippedProfile;
         fresh.pendingNoiseOutput = pendingNoiseOutput;
+        fresh.savedNoiseFallback = savedNoiseFallback;
         fresh.nsApplied = !hasDesiredNs_ || (fresh.nsParams.nodeKnown && appliedNodeId_ == fresh.nsParams.nodeId);
         fresh.steadyApplied = !hasDesiredSteady_ || sameSteadyNode(fresh.steadyParams, appliedSteady_);
         // 外から変えて設定に取り込む値も、同じ出口を使っている間はかけ直せるように覚える。
@@ -809,15 +811,21 @@ void MicWorker::run() {
             const SteadyHiddenWrite hiddenSteady = hiddenSteady_;
             lock.unlock();
             if (command.kind == MicCommand::Kind::SetNoiseMode) {
-                const MicError error = writeNoiseMode(command.mode, before, false, command.steadyDb);
+                std::optional<NoiseMode> fallback;
+                const MicError error = writeNoiseMode(command.mode, before, false, command.steadyDb, &fallback);
                 MicState fresh = readMicState(true);
                 logNoiseSelection("panel", command.mode, fresh, error);
                 fresh.devices = before.devices;
                 lock.lock();
                 fresh.writeError = error;
+                if (fallback && !command.outputKey.empty()) {
+                    savedNoiseFallback = SavedNoiseFallback{pending.ticket, command.outputKey, *fallback};
+                } else if (error == MicError::None && savedNoiseFallback && savedNoiseFallback->outputKey == command.outputKey) {
+                    savedNoiseFallback.reset();
+                }
                 if (!pendingNoiseOutput.empty()) {
                     pendingNoiseError = error;
-                    if (error == MicError::None) pendingNoiseOutput.clear();
+                    if (error == MicError::None || fallback) pendingNoiseOutput.clear();
                     nextNoiseTry = after(kApplyRetrySec);
                 }
                 if (error == MicError::None) applyDesiredSteadyIfNeeded(fresh, lock);
@@ -879,6 +887,9 @@ void MicWorker::run() {
                     logNoiseSelection("profile", command.mode, fresh, noiseError);
                 fresh.devices = before.devices;
                 lock.lock();
+                if (noiseError == MicError::None && savedNoiseFallback && savedNoiseFallback->outputKey == command.outputKey) {
+                    savedNoiseFallback.reset();
+                }
                 if (checksNoiseRoute(command.mode) || before.liveNoise) {
                     pendingNoiseOutput = noiseError == MicError::None ? "" : command.outputKey;
                     pendingNoiseMode = command.mode;

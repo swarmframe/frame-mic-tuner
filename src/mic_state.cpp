@@ -1391,7 +1391,8 @@ LiveNoiseState readLiveNoiseState() {
     return LiveNoiseState::parse(std::string_view(reply.out).substr(start, reply.out.find('\'', start) - start));
 }
 
-MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph& initial) {
+MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph& initial,
+                           std::optional<NoiseMode>* savedFallback) {
     const int selection = static_cast<int>(mode);
     const auto error = mode == NoiseMode::XiphRnn ? MicError::WriteXiphRnnUnavailable
         : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
@@ -1447,9 +1448,14 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
             // denoiser if it has taken over. Report the failed selection.
             const auto running = readNoiseGraph(mode);
             const int backup = running.liveNoise.active();
-            if (running.warmReady && running.liveNoise.failed() == selection &&
+            const bool confirmed = running.liveRequest.mode() == selection &&
+                running.liveRequest.value != initial.liveRequest.value &&
+                running.liveRequest.generation() == running.liveNoise.generation();
+            const bool captureReady = running.warmReady ||
+                (!running.warmRequired && running.livePath && !running.frameRecorders.empty());
+            if (confirmed && captureReady && running.liveNoise.failed() == selection &&
                 backup > static_cast<int>(NoiseMode::Off) && setNoiseSelection(backup).ok()) {
-                saveNoiseSelection(backup);
+                if (saveNoiseSelection(backup) && savedFallback) *savedFallback = static_cast<NoiseMode>(backup);
             }
         }
     }
@@ -1551,7 +1557,9 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
 }
 }  // namespace
 
-MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::optional<double> strengthDb) {
+MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::optional<double> strengthDb,
+                        std::optional<NoiseMode>* savedFallback) {
+    if (savedFallback) savedFallback->reset();
     if (checksNoiseRoute(mode)) {
         const NoiseSchema schema = before.noiseSchemaFor(mode);
         if (schema == NoiseSchema::Outdated) return MicError::WriteNoiseNeedsRestart;
@@ -1569,7 +1577,7 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::
                 if (!sameSteadyNode(target, readSteadyParams(mode, before.liveNoise))) return MicError::WriteFftUnavailable;
             }
         }
-        if (before.liveNoise) return writeLiveNoiseMode(mode, skip, readNoiseGraph(mode));
+        if (before.liveNoise) return writeLiveNoiseMode(mode, skip, readNoiseGraph(mode), savedFallback);
         if (checksNoiseRoute(mode)) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial);
         const int selection = static_cast<int>(mode);
         if (skip && before.noiseMode() == mode) return MicError::None;

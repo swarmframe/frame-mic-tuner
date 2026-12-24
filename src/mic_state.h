@@ -155,6 +155,12 @@ struct SteadyParams {
 /** 現在の PipeWire 接続で同じノードを読んだか。 */
 bool sameSteadyNode(const SteadyParams& a, const SteadyParams& b);
 
+struct SavedNoiseFallback {
+    uint64_t ticket;
+    std::string outputKey;
+    NoiseMode mode;
+};
+
 /** ある時点のマイクの状態（ワーカーが読み、画面が写しを使う）。 */
 struct MicState {
     bool loaded = false;        ///< 一度でも読んだか
@@ -182,6 +188,7 @@ struct MicState {
     std::optional<NoiseMode> activeLiveNoise;
     bool readyForVoiceCheck() const { return loaded && (!captureWarmRequired || captureWarmReady); }
     std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.
+    std::optional<SavedNoiseFallback> savedNoiseFallback;  ///< Denoiser saved after a failed panel selection.
     NoiseMode noiseMode() const {
         return noiseSelection > 0 ? static_cast<NoiseMode>(noiseSelection) : noiseModeOf(ns, steadyKnown && steady);
     }
@@ -355,7 +362,8 @@ const char* noisePluginNode(NoiseMode mode);
 NoiseMode customNoiseStageMode(const std::string& stage);
 SteadyParams readSteadyParams(NoiseMode mode = NoiseMode::FftLegacy, bool live = false);
 MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool onlyIfChanged = false,
-                        std::optional<double> strengthDb = std::nullopt);
+                        std::optional<double> strengthDb = std::nullopt,
+                        std::optional<NoiseMode>* savedFallback = nullptr);
 
 /**
  * 一定の雑音を消す段に、消す強さを書く（pw-cli set-param <id> Props '{ params = [ "denoise:Strength (dB)" N ] }'）。

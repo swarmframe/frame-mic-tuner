@@ -153,6 +153,7 @@ struct Switcher {
     unsigned rate, fadeLength, fadePosition = 0, remaining = 0;
     unsigned standbyFrames = 0;
     unsigned retryFrames = 0;
+    unsigned failedBackups = 0;
     float latency = 0;
 
     explicit Switcher(unsigned long sampleRate)
@@ -189,16 +190,13 @@ struct Switcher {
 
     int backupMode() const {
         for (const int mode : {kFftV2, kLegacy, kXiph, kValve, kExperimental}) {
-            if (has(mode)) return mode;
+            if (has(mode) && !(failedBackups & (1U << mode))) return mode;
         }
         return 0;
     }
 
     void publish() {
-        // Off can pass PCM during startup. Confirm it only when the standby
-        // is ready to handle a subsequent enable without a cold gap.
-        const int active = current == kOff && standby && standbyFrames ? 0 : current;
-        const uint64_t state = available | (active << 8) | (failed << 12) |
+        const uint64_t state = available | (current << 8) | (failed << 12) |
             (static_cast<uint64_t>(selection.generation()) << 16);
         if (status.load(std::memory_order_relaxed) != state) status.store(state, std::memory_order_release);
     }
@@ -207,6 +205,7 @@ struct Switcher {
         current = candidate = failed = standby = 0;
         selection = {};
         remaining = fadePosition = retryFrames = standbyFrames = 0;
+        failedBackups = 0;
         for (auto& algorithm : algorithms) {
             if (algorithm.instance && algorithm.descriptor->activate) algorithm.descriptor->activate(algorithm.instance);
             algorithm.resetDelay();
@@ -228,6 +227,26 @@ struct Switcher {
         remaining = warmupFrames(mode);
     }
 
+    void startFallback() {
+        if (const int backup = backupMode()) {
+            startCandidate(backup);
+        } else if (failedBackups) {
+            // Give transient failures time to clear before trying the list again.
+            failedBackups = 0;
+            retryFrames = rate * 2;
+        }
+    }
+
+    void retryAfterFailure(int mode, unsigned delay) {
+        failed = selection.mode();
+        if (has(failed)) {
+            retryFrames = delay;
+        } else {
+            failedBackups |= 1U << mode;
+            startFallback();
+        }
+    }
+
     void select(LiveNoiseRequest next) {
         if (next.value == selection.value) return;
         const int mode = next.mode();
@@ -237,6 +256,7 @@ struct Switcher {
         selection = next;
         candidate = failed = 0;
         remaining = fadePosition = retryFrames = 0;
+        failedBackups = 0;
         if (!mode) {
             current = standby = 0;
             return;
@@ -265,9 +285,7 @@ struct Switcher {
             failed = mode;
             // Persisted modes can outlive a library or a system update.
             // Only a confirmed missing filter takes this cold-start path.
-            if (!current) {
-                if (const int backup = backupMode()) startCandidate(backup);
-            }
+            if (!current) startFallback();
         } else if (mode != current && !candidate) {
             startCandidate(mode);
         }
@@ -295,7 +313,10 @@ struct Switcher {
             select({request.load(std::memory_order_acquire)});
             if (retryFrames && !candidate) {
                 retryFrames -= std::min(retryFrames, count);
-                if (!retryFrames) startCandidate(selection.mode());
+                if (!retryFrames) {
+                    if (has(selection.mode())) startCandidate(selection.mode());
+                    else startFallback();
+                }
             }
             auto* output = ports[Output] + offset;
             const auto* input = ports[Input] + offset;
@@ -303,15 +324,12 @@ struct Switcher {
                 if (process(standby, input, count)) standbyFrames -= std::min(standbyFrames, count);
                 else standbyFrames = warmupFrames(standby);
             }
+            const int previous = current;
             const bool currentValid = current && process(current, input, count);
             const bool candidateValid = candidate && process(candidate, input, count);
             if (currentValid) {
                 std::copy_n(algorithms[current].output.data(), count, output);
             } else {
-                if (current && !candidate) {
-                    failed = selection.mode();
-                    if (has(failed)) retryFrames = rate / 4;
-                }
                 current = 0;
                 std::fill_n(output, count, 0.0f);
             }
@@ -319,11 +337,13 @@ struct Switcher {
                 if (candidateValid) {
                     blend(output, count);
                 } else {
-                    failed = selection.mode();
+                    const int rejected = candidate;
                     candidate = 0;
                     fadePosition = 0;
-                    if (has(failed)) retryFrames = rate * 2;
+                    retryAfterFailure(rejected, rate * 2);
                 }
+            } else if (previous && !current) {
+                retryAfterFailure(previous, rate / 4);
             }
             publish();
             offset += count;

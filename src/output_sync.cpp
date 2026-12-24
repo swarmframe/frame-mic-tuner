@@ -125,15 +125,26 @@ bool OutputSync::apply(const std::string& key, const OutputProfile& profile, boo
     return true;
 }
 
+bool OutputSync::rememberNoiseFallback(const MicState& state, Config& config) {
+    const auto& fallback = state.savedNoiseFallback;
+    if (!fallback || fallback->ticket <= lastNoiseFallbackTicket_) return false;
+    lastNoiseFallbackTicket_ = fallback->ticket;
+    const auto profile = config.outputs.find(fallback->outputKey);
+    if (profile == config.outputs.end() || profile->second.noiseMode() == fallback->mode) return false;
+    profile->second.setNoiseMode(fallback->mode);
+    return true;
+}
+
 bool OutputSync::update(const MicState& state, Config& config, const std::string& today) {
-    if (!state.loaded || !state.devices.defaultsKnown) return false;
+    bool changed = rememberNoiseFallback(state, config);
+    if (!state.loaded || !state.devices.defaultsKnown) return changed;
     const std::string key = state.devices.defaultOutputKey;
-    if (key.empty()) return false;
+    if (key.empty()) return changed;
     if (!isDeviceOutputKey(key)) {
         // フィルターや仮想の出口（本物の機器ではない）が既定: 出口の設定は何もかけず、今のまま
         if (key != skippedKey_) std::fprintf(stderr, "[出口] 既定の出力 %s は機器の出口ではないので、設定はかけません\n", key.c_str());
         skippedKey_ = key;
-        return false;
+        return changed;
     }
     skippedKey_.clear();
     const bool liveKnown = state.echoKnown && state.nsKnown;
@@ -141,11 +152,10 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
     const bool skipped = waitTicket_ != 0 && state.lastSkippedWrite >= waitTicket_;
     const bool profileSkipped = profileTicket_ != 0 && state.lastSkippedProfile == profileTicket_;
     const bool settled = state.writesDone >= waitTicket_ && state.writeError == MicError::None && !skipped && !profileSkipped;
-    bool changed = false;
 
     if (!config.outputsSaved) {
         // 前の版から初めての起動: 今かかっている設定を、今の出口の設定として移す（何もかけない）
-        if (!liveKnown) return false;
+        if (!liveKnown) return changed;
         OutputProfile& profile = ensureProfile(config, key, state.devices, changed);
         profile = liveProfile(state, profile);
         if (config.hasNsParams) {
@@ -165,7 +175,7 @@ bool OutputSync::update(const MicState& state, Config& config, const std::string
 
     if (!started_ || key != activeKey_) {
         // 起動したとき・出口が変わったとき: その出口の覚えた設定をかける
-        if (!liveKnown) return false;
+        if (!liveKnown) return changed;
         const bool switched = started_;
         if (switched && settled && !activeKey_.empty()) {
             // 前の出口: 切り替わる直前までの値（閉じている間に外から変えられた分も）を覚えておく

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <string_view>
 
 namespace {
 
@@ -19,7 +20,8 @@ bool check(bool condition, const char* message) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    const bool testFailures = argc == 3 && std::string_view(argv[2]) == "--failover";
+    if (argc != 2 && !testFailures) return 1;
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!check(library != nullptr, library ? "" : dlerror())) return 1;
     auto describe = reinterpret_cast<const LADSPA_Descriptor* (*)(unsigned long)>(dlsym(library, "ladspa_descriptor"));
@@ -49,12 +51,58 @@ int main(int argc, char** argv) {
     const auto xiph = LiveNoiseRequest::make(5, 4);
     const auto apply = [&](LiveNoiseRequest requested) { return LiveNoiseState{select(requested.value, nullptr)}; };
 
+    if (testFailures) {
+        const auto missing = LiveNoiseRequest::make(5, 5);
+        const auto state = apply(missing);
+        bool ok = check(state.available(4) && state.available(3) && !state.available(5),
+                        "The failover test requires two backups and a missing requested filter");
+        input.fill(-0.1f);  // The FFT-v2 test filter rejects negative input.
+        run(1);
+        ok &= check(silent() && apply(missing).active() == 0, "A failed backup emitted audio");
+        run(30);
+        ok &= check(apply(missing).active() == 3 && apply(missing).failed() == 5 && output.back() == -0.025f,
+                    "A failed warmup did not hand capture to the next backup");
+
+        descriptor.activate(instance);
+        input.fill(0.1f);
+        run(70);
+        ok &= check(apply(missing).active() == 4, "The preferred backup did not take over");
+        input.fill(-0.1f);
+        run(1);
+        ok &= check(silent(), "An active backup emitted invalid audio");
+        run(30);
+        ok &= check(apply(missing).active() == 3 && apply(missing).failed() == 5 && output.back() == -0.025f,
+                    "An active backup failure did not hand capture to the next backup");
+
+        if (!state.available(2)) {
+            descriptor.activate(instance);
+            input.fill(-1.0f);  // Both backups fail while the input is below their limits.
+            run(2);
+            input.fill(0.1f);
+            run(50);
+            ok &= check(silent(), "Exhausted backups did not back off before retrying");
+            run(250);
+            ok &= check(apply(missing).active() == 4 && apply(missing).failed() == 5,
+                        "Backups did not recover after a transient failure of all available filters");
+        }
+
+        descriptor.activate(instance);
+        apply(off);
+        input.fill(-0.1f);
+        run(70);
+        ok &= check(apply(off).applied(off) && output.back() == -0.1f,
+                    "A failing standby blocked readiness for a working Off route");
+        descriptor.cleanup(instance);
+        dlclose(library);
+        return ok ? 0 : 1;
+    }
+
     run(1);
     bool ok = check(silent(), "The unconfigured filter leaked input");
     apply(off);
     run(15);
-    ok &= check(!apply(off).applied(off) && output.back() == 0.1f,
-                "A cold Off request must pass audio and wait for its standby before confirming readiness");
+    ok &= check(apply(off).applied(off) && output.back() == 0.1f,
+                "A cold Off request must confirm readiness once it passes audio");
     run(60);
     ok &= check(apply(off).applied(off) && output.back() == 0.1f, "An explicit Off request must pass audio");
     const float latency = controls.back();

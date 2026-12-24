@@ -3259,6 +3259,8 @@ int runOverlay(const Options& options) {
     keepAwake.shutdown();  // 聞こえない音を止める
     vr.shutdown();
     worker.stop();
+    worker.snapshot(state);
+    if (outputSync.rememberNoiseFallback(state, config)) saveNow();
     diagnosticLog(std::string_view(stopReason) == "vrserver_lost" ? LOG_WARNING : LOG_NOTICE,
                   "event=overlay.stop reason=%s signal=%d", userQuit ? "user_quit" : stopReason, int(gStopRequested));
     if (lockFd >= 0) ::close(lockFd);

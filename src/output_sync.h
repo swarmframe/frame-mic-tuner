@@ -38,6 +38,7 @@ public:
      * @return 設定を変えた（保存が要る）なら true
      */
     bool update(const MicState& state, Config& config, const std::string& today);
+    bool rememberNoiseFallback(const MicState& state, Config& config);
 
     /**
      * パネルから今の出口の設定を書き込んだ（その書き込みが終わるまで、外からの変化として取り込まない。
@@ -72,6 +73,7 @@ private:
     bool started_ = false;     ///< 起動したときの設定をかけた
     uint64_t waitTicket_ = 0;  ///< この受付番号の書き込みが終わるまで、外からの変化を取り込まない
     uint64_t profileTicket_ = 0;  ///< Most recent automatic profile write for the current output.
+    uint64_t lastNoiseFallbackTicket_ = 0;
     bool panelWrite_ = false;  ///< 最後に待った書き込みがパネルからのもの（終わって読み直したら下ろす）
     bool lastAdoptedFromPanel_ = false;
     Notice notice_;

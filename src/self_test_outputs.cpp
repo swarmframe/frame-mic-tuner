@@ -187,6 +187,35 @@ void outputSelfTests(const Expect& expect) {
         OutputSync sync(worker.request());
         Config config;
         config.outputsSaved = true;
+        config.outputs[kBuiltinSpeakerKey] = speakerFirst;
+        config.outputs[kAb13xKey] = earFirst;
+        MicState state = stateWith(frame, true, false);
+        sync.update(state, config, "2026-10-10");
+        state.writesDone = worker.ticket + 1;
+        sync.noteWrite(state.writesDone);
+        state.writeError = MicError::WriteFftUnavailable;
+        state.devices.defaultsKnown = false;  // The route changed before the result reached the panel.
+        expect("A failed selection alone does not change the output profile",
+               !sync.update(state, config, "2026-10-10") && config.outputs.at(kBuiltinSpeakerKey).noiseMode() == NoiseMode::Off);
+
+        state.savedNoiseFallback = SavedNoiseFallback{state.writesDone, kBuiltinSpeakerKey, NoiseMode::FftV2};
+        const bool changed = sync.update(state, config, "2026-10-10");
+        expect("A confirmed fallback is saved for the output that requested it despite the selection error",
+               changed && config.outputs.at(kBuiltinSpeakerKey).noiseMode() == NoiseMode::FftV2 &&
+                   config.outputs.at(kAb13xKey).noiseMode() == NoiseMode::Off &&
+                   !sync.rememberNoiseFallback(state, config));
+
+        FakeWorker restartedWorker;
+        OutputSync restarted(restartedWorker.request());
+        restarted.update(stateWith(frame, true, false), config, "2026-10-10");
+        expect("Restarting the panel reapplies the saved fallback",
+               restartedWorker.commands.size() == 1 && restartedWorker.commands.front().mode == NoiseMode::FftV2);
+    }
+    {
+        FakeWorker worker;
+        OutputSync sync(worker.request());
+        Config config;
+        config.outputsSaved = true;
         config.outputs[kBuiltinSpeakerKey] = firstProfile(kBuiltinSpeakerKey, "Built-in Audio");
         config.outputs[kBuiltinSpeakerKey].setNoiseMode(NoiseMode::XiphRnn);
         MicState state = stateWith(frame, true, true);
