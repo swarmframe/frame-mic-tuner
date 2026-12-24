@@ -130,7 +130,8 @@ public:
                 auto& self = *static_cast<RecordingNoiseRoute*>(data);
                 if (id == self.metadataId_) {
                     self.releaseMetadata();
-                    self.setLiveMode(0);
+                    self.liveRequest_ = {};
+                    self.setLiveState({});
                 }
                 self.removeGlobal(id);
             };
@@ -150,10 +151,7 @@ public:
 
     bool matches(const MicState& settings) noexcept {
         const auto& route = currentRoute();
-        if (!route) return false;
-        if (route->liveNoise) return route->noiseMode.has_value();
-        if (!settings.captureWarmRequired) return route->externalSource == settings.devices.defaultSourceName;
-        return route->noiseMode == settings.noiseMode();
+        return route && route->matchesRequestedNoise(settings.noiseMode(), liveRequest_, liveState_);
     }
 
     const char* firstRouteLabel() const { return label(history_.first()); }
@@ -178,9 +176,12 @@ private:
         static const pw_metadata_events events = {
             PW_VERSION_METADATA_EVENTS,
             [](void* data, uint32_t subject, const char* key, const char*, const char* value) -> int {
-                if (subject != PW_ID_CORE || (key && std::string_view(key) != kLiveNoiseState)) return 0;
+                if (subject != PW_ID_CORE) return 0;
                 auto& self = *static_cast<RecordingNoiseRoute*>(data);
-                self.setLiveMode(key && value ? LiveNoiseState::parse(value).active() : 0);
+                if (!key || std::string_view(key) == kLiveNoiseRequest)
+                    self.liveRequest_ = key && value ? LiveNoiseRequest::parse(value) : LiveNoiseRequest{};
+                if (!key || std::string_view(key) == kLiveNoiseState)
+                    self.setLiveState(key && value ? LiveNoiseState::parse(value) : LiveNoiseState{});
                 return 0;
             },
         };
@@ -195,10 +196,13 @@ private:
         metadataId_ = PW_ID_ANY;
     }
 
-    void setLiveMode(int mode) noexcept {
-        if (liveMode_ == mode) return;
+    void setLiveState(LiveNoiseState state) noexcept {
+        if (liveState_.active() == state.active()) {
+            liveState_ = state;
+            return;
+        }
         observeStart();
-        liveMode_ = mode;
+        liveState_ = state;
         observeChange();
     }
 
@@ -222,7 +226,7 @@ private:
                     links.push_back({std::to_string(link.output), std::to_string(link.input), link.active});
                 }
             }
-            cachedRoute_ = traceRecordingRoute(nodes_, links, std::to_string(recorderId), liveMode_);
+            cachedRoute_ = traceRecordingRoute(nodes_, links, std::to_string(recorderId), liveState_.active());
         } catch (const std::bad_alloc&) {
             cachedRoute_.reset();
         }
@@ -391,7 +395,8 @@ private:
     pw_metadata* metadata_ = nullptr;
     uint32_t metadataId_ = PW_ID_ANY;
     spa_hook metadataListener_ {};
-    int liveMode_ = 0;
+    LiveNoiseRequest liveRequest_;
+    LiveNoiseState liveState_;
     NoiseRouteNodes nodes_;
     std::map<uint32_t, Node> nodeProxies_;
     std::map<uint32_t, Link> links_;
@@ -631,16 +636,16 @@ pw_stream* VoiceCheck::connectRecording(bool standby) {
 }
 
 bool VoiceCheck::prepareRecording(const MicState& settings) {
-    if (!settings.readyForVoiceCheck()) return false;
+    if (!settings.loaded) return false;
     if (recording()) return true;
     const double now = nowSeconds();
     const auto& source = settings.devices.defaultSourceName;
+    if (source.empty()) return false;
     const bool sourceChanged = standbySourceName_ != source;
     const auto& input = settings.devices.defaultInputKey;
-    const bool onDemand = source.empty() || !isBuiltinMic(input.empty() ? source : input);
-    const bool shouldRun = settings.captureWarmRequired && !onDemand;
-    const bool policyChanged = sourceChanged || standbyRunning_ != shouldRun || captureOnDemand_ != onDemand;
-    if (onDemand && !policyChanged && loop_ && recordBuffer_.size() == kRecordFrames) return true;
+    const bool onDemand = !isBuiltinMic(input.empty() ? source : input);
+    const bool policyChanged = sourceChanged || captureOnDemand_ != onDemand;
+    if (onDemand && !policyChanged && loop_ && recordBuffer_.size() == kRecordFrames) return settings.readyForVoiceCheck();
     if (!policyChanged && captureStream_ == nullptr && now < nextRecordPrepare_) return false;
     if (!ensureLoop()) {
         nextRecordPrepare_ = now + 1.0;
@@ -657,12 +662,11 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
 
     pw_thread_loop_lock(loop_);
     if (policyChanged) destroyStandbyRecording();
-    standbyRunning_ = shouldRun;
     captureOnDemand_ = onDemand;
     // Even a connected, inactive stream can trigger a Bluetooth profile change.
     if (onDemand) {
         pw_thread_loop_unlock(loop_);
-        return true;
+        return settings.readyForVoiceCheck();
     }
     if (captureStream_ == nullptr) {
         nextRecordPrepare_ = now + 1.0;
@@ -670,27 +674,26 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
         captureBuffers_.store(0, std::memory_order_relaxed);
         captureProgressAt_ = 0.0;
         auto* stream = connectRecording(true);
-        if (stream && standbyRunning_ && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
+        if (stream && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
     }
     const bool ready = captureReady(settings, now);
     if (ready) nextRecordPrepare_ = now + 1.0;
     if (auto* stream = captureStream_.load(std::memory_order_relaxed)) {
         const auto state = pw_stream_get_state(stream, nullptr);
         if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED ||
-            (!ready && now >= nextRecordPrepare_ + kNoProgressSec)) {
+            (!ready && now >= std::max(nextRecordPrepare_, captureProgressAt_) + kNoProgressSec)) {
             destroyStandbyRecording();
             nextRecordPrepare_ = now + 1.0;
         }
     }
     pw_thread_loop_unlock(loop_);
-    return ready;
+    return ready && settings.readyForVoiceCheck();
 }
 
 bool VoiceCheck::captureReady(const MicState& settings, double now) {
     auto* stream = captureStream_.load(std::memory_order_relaxed);
     if (!stream) return false;
     const auto state = pw_stream_get_state(stream, nullptr);
-    if (!standbyRunning_) return state == PW_STREAM_STATE_PAUSED;
     const unsigned buffers = captureBuffers_.load(std::memory_order_relaxed);
     if (buffers != lastCaptureBuffers_) {
         lastCaptureBuffers_ = buffers;
@@ -726,7 +729,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     VoiceClip pending;
     pending.recordedAt = std::time(nullptr);
     pending.quickMode = quickMode;
-    pending.noiseMode = settings.activeLiveNoise.value_or(settings.noiseMode());
+    pending.noiseMode = settings.noiseMode();
     pending.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
     pending.nsVad = settings.nsParams.vad;
     pending.nsGrace = settings.nsParams.grace;
@@ -778,7 +781,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
         if (recordRoute_) recordRoute_->resetHistory();
         pending_.id = nextId_++;
         recordingId_.store(pending_.id, std::memory_order_release);
-        if (!standbyRunning_ && (activationResult = pw_stream_set_active(stream, true)) < 0) {
+        if (captureOnDemand_ && (activationResult = pw_stream_set_active(stream, true)) < 0) {
             recordingId_.store(0);
             destroyStandbyRecording();
         }
@@ -829,8 +832,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     recordFrames_.store(0, std::memory_order_relaxed);
     const spa_dict_item props[] = {{"frame-mic.voice-standby", "true"}};
     const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
-    if (captureOnDemand_ || failed || failure.reason || pw_stream_update_properties(stream, &dict) < 0 ||
-        (!standbyRunning_ && pw_stream_set_active(stream, false) < 0)) {
+    if (captureOnDemand_ || failed || failure.reason || pw_stream_update_properties(stream, &dict) < 0) {
         destroyStandbyRecording();
         nextRecordPrepare_ = 0.0;
     }

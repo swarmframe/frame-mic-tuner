@@ -230,21 +230,25 @@ struct Switcher {
     void startFallback() {
         if (const int backup = backupMode()) {
             startCandidate(backup);
-        } else if (failedBackups) {
-            // Give transient failures time to clear before trying the list again.
-            failedBackups = 0;
-            retryFrames = rate * 2;
+        } else {
+            if (current == kOff) current = 0;
+            if (failedBackups) {
+                // Give transient failures time to clear before trying the list again.
+                failedBackups = 0;
+                retryFrames = rate * 2;
+            }
         }
     }
 
     void retryAfterFailure(int mode, unsigned delay) {
         failed = selection.mode();
+        failedBackups |= 1U << mode;
         if (has(failed)) {
             retryFrames = delay;
-        } else {
-            failedBackups |= 1U << mode;
-            startFallback();
         }
+        // Try another denoiser immediately if the failed one left no processed
+        // route. Retry the preferred mode once the backup is serving audio.
+        if (failed != kOff && current <= kOff) startFallback();
     }
 
     void select(LiveNoiseRequest next) {
@@ -270,22 +274,21 @@ struct Switcher {
                 }
             }
         } else if (standby) {
-            // Only explicit Off sends unfiltered audio. On enable, reuse the
-            // denoiser that has already processed the same input behind Off.
-            current = standbyFrames == 0 ? standby : 0;
-            if (!current && mode == standby) {
+            // A ready standby can take over immediately. While it is cold,
+            // retain the outgoing Off route until the normal handoff.
+            if (standbyFrames == 0) {
+                current = standby;
+            } else if (mode == standby) {
                 candidate = mode;
                 remaining = standbyFrames;
             }
             standby = 0;
-        } else if (current == kOff) {
-            current = 0;
         }
         if (!has(mode)) {
             failed = mode;
             // Persisted modes can outlive a library or a system update.
             // Only a confirmed missing filter takes this cold-start path.
-            if (!current) startFallback();
+            if (current <= kOff) startFallback();
         } else if (mode != current && !candidate) {
             startCandidate(mode);
         }
@@ -314,6 +317,7 @@ struct Switcher {
             if (retryFrames && !candidate) {
                 retryFrames -= std::min(retryFrames, count);
                 if (!retryFrames) {
+                    failedBackups = 0;
                     if (has(selection.mode())) startCandidate(selection.mode());
                     else startFallback();
                 }
@@ -330,6 +334,7 @@ struct Switcher {
             if (currentValid) {
                 std::copy_n(algorithms[current].output.data(), count, output);
             } else {
+                if (previous) failedBackups |= 1U << previous;
                 current = 0;
                 std::fill_n(output, count, 0.0f);
             }
@@ -373,7 +378,10 @@ struct Switcher {
             current = candidate;
             candidate = 0;
             fadePosition = 0;
-            if (current == selection.mode()) failed = 0;
+            if (current == selection.mode()) {
+                failed = 0;
+                retryFrames = failedBackups = 0;
+            }
         }
     }
 };

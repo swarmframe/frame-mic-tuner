@@ -74,8 +74,29 @@ int main(int argc, char** argv) {
         ok &= check(apply(missing).active() == 3 && apply(missing).failed() == 5 && output.back() == -0.025f,
                     "An active backup failure did not hand capture to the next backup");
 
+        descriptor.activate(instance);
+        apply(fftV2);
+        input.fill(0.1f);
+        run(70);
+        ok &= check(apply(fftV2).applied(fftV2), "The requested filter did not start before the fault");
+        input.fill(-0.1f);
+        run(30);
+        ok &= check(apply(fftV2).active() == 3 && apply(fftV2).failed() == 4 && output.back() == -0.025f,
+                    "A loaded filter that failed did not hand capture to a healthy backup");
+        for (int i = 0; i < 250; ++i) {
+            run(1);
+            if (silent()) {
+                ok &= check(false, "Retrying the failed filter interrupted the backup");
+                break;
+            }
+        }
+        input.fill(0.1f);
+        run(300);
+        ok &= check(apply(fftV2).applied(fftV2), "The requested filter did not return after recovering");
+
         if (!state.available(2)) {
             descriptor.activate(instance);
+            apply(missing);
             input.fill(-1.0f);  // Both backups fail while the input is below their limits.
             run(2);
             input.fill(0.1f);
@@ -92,6 +113,27 @@ int main(int argc, char** argv) {
         run(70);
         ok &= check(apply(off).applied(off) && output.back() == -0.1f,
                     "A failing standby blocked readiness for a working Off route");
+
+        for (const auto target : {fftV2, LiveNoiseRequest::make(3, 7)}) {
+            descriptor.activate(instance);
+            apply(off);
+            input.fill(0.1f);
+            run(1);
+            ok &= check(apply(off).applied(off), "Off did not start before its standby was warm");
+            apply(target);
+            run(1);
+            ok &= check(apply(target).active() == 1 && !apply(target).applied(target) && output.back() == 0.1f,
+                        "Enabling suppression with a cold standby did not preserve the outgoing signal");
+            for (int i = 0; i < 70; ++i) {
+                run(1);
+                if (silent()) {
+                    ok &= check(false, "A cold standby caused silence during an Off-to-enabled handoff");
+                    break;
+                }
+            }
+            ok &= check(apply(target).applied(target) && output.back() == 0.025f,
+                        "The denoiser did not take over from Off after warming up");
+        }
         descriptor.cleanup(instance);
         dlclose(library);
         return ok ? 0 : 1;

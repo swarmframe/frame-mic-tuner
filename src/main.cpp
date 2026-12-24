@@ -1246,12 +1246,14 @@ void printFilterMetadata(const char* when) {
  */
 int runTestRecord(const Options& options) {
     MicState settings = readMicState(false);
+    settings.devices = readAudioDevices();
     VoiceCheck voice;
     const double deadline = nowSeconds() + 5.0;
     while (!gStopRequested && nowSeconds() < deadline) {
         if (voice.prepareRecording(settings)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         settings = readMicState(false);
+        settings.devices = readAudioDevices();
     }
     if (gStopRequested) return 1;
     std::printf("録ったときの設定: %s\n", describeChain(settings).c_str());
@@ -1753,6 +1755,17 @@ int runSelfTest() {
         expect("Voice Check: distinguish a raw route from an unverified route",
                parseRecordingNoiseMode(graph + link(1, 2) + link(3, 4) + "]", 4) == NoiseMode::Off &&
                !parseRecordingNoiseMode(graph + link(1, 5, "paused") + link(6, 4) + "]", 4));
+        const auto pendingNoise = LiveNoiseRequest::make(static_cast<int>(NoiseMode::FftV2), 2);
+        const LiveNoiseState previousNoise{(uint64_t{1} << 16) | (uint64_t{1} << 8)};
+        const LiveNoiseState selectedNoise{(uint64_t{2} << 16) | (uint64_t{4} << 8)};
+        const RecordingRoute previousRoute{NoiseMode::Off, {}, {}, true};
+        const RecordingRoute selectedRoute{NoiseMode::FftV2, {}, {}, true};
+        const auto newerRequest = LiveNoiseRequest::make(static_cast<int>(NoiseMode::FftV2), 3);
+        expect("Voice Check: Record requires the selected live mode and its matching acknowledgement",
+               !previousRoute.matchesRequestedNoise(NoiseMode::Off, pendingNoise, previousNoise) &&
+               !previousRoute.matchesRequestedNoise(NoiseMode::FftV2, pendingNoise, previousNoise) &&
+               !selectedRoute.matchesRequestedNoise(NoiseMode::FftV2, newerRequest, selectedNoise) &&
+               selectedRoute.matchesRequestedNoise(NoiseMode::FftV2, pendingNoise, selectedNoise));
 
         NoiseRouteNodes liveNodes;
         liveNodes["recorder"].recorder = true;
@@ -2641,7 +2654,9 @@ int runOverlay(const Options& options) {
     uint64_t drawnVersion = worker.snapshot(state);
     bool recordPrepared = false;
     bool debugRecordPending = false;
-    const auto recordRouteReady = [&] { return state.writesDone >= captureSettingsTicket && state.readyForVoiceCheck(); };
+    const auto recordRouteReady = [&] {
+        return state.writesDone >= std::max(captureSettingsTicket, noiseSwitchTicket) && state.readyForVoiceCheck();
+    };
     const auto recordWaiting = [&] { return !recordPrepared || !recordRouteReady(); };
     if (outputSync.update(state, config, todayText())) saveNow();  // ワーカーが SteamVR を待つ間に読み終えていたとき
     /**
@@ -3145,9 +3160,8 @@ int runOverlay(const Options& options) {
         // Refresh controls while visible. Default-device changes also wake the worker while hidden.
         worker.setActive(visible);
         dirty |= voice.update();
-        const bool prepareVoice = visible && recordRouteReady();
-        if (!prepareVoice) voice.cancelPreparation();
-        const bool prepared = prepareVoice && voice.prepareRecording(state);
+        if (!visible) voice.cancelPreparation();
+        const bool prepared = visible && voice.prepareRecording(state);
         if (prepared != recordPrepared) dirty = true;
         recordPrepared = prepared;
         if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden)) debugRecordPending = true;

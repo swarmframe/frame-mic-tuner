@@ -4,6 +4,7 @@ local settings = {
   ["frame-mic.echo-cancel"] = true,
   ["frame-mic.auto-gain"] = false,
   ["frame-mic.noise-mode"] = 1,
+  ["frame-mic.noise-deferred"] = 0,
 }
 function Interest (value) return value end
 Constraint, EventInterest = Interest, Interest
@@ -224,8 +225,8 @@ assert (enabled ("frame_mic_fft_v2_source") and not enabled ("ns_source"))
 audio:remove (ids.frame_mic_fft_v2_capture)
 assert (enabled ("ns_source") and settings["frame-mic.noise-mode"] == 4)
 add_node ("frame_mic_fft_v2_capture", "Audio/Sink", "fft")
-assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v2_source"),
-    "an existing recorder keeps its fallback when the FFT node reappears")
+assert (enabled ("frame_mic_fft_v2_source") and not enabled ("ns_source"),
+    "the recovered filter should take over without closing the recorder")
 links:remove ("recorder")
 audio:remove (ids.recorder)
 streams:remove (ids.recorder)
@@ -238,41 +239,28 @@ assert (enabled ("frame_mic_fft_v2_source") and not enabled ("frame_mic_fft_v3_s
 link (raw, "frame_mic_fft_v2_capture")
 link ("frame_mic_fft_v2_source", loopback)
 set ("frame-mic.noise-trial", 6)
-assert (enabled ("frame_mic_fft_v2_source") and not enabled ("frame_mic_fft_v3_source") and
-    not enabled ("frame_mic_xiphrnn_source") and not enabled ("ns_source"))
-assert (settings["frame-mic.noise-mode"] == 4 and settings["frame-mic.noise-deferred"] == 6)
+assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source") and
+    not enabled ("frame_mic_xiphrnn_source") and not enabled ("ns_source"),
+    "a compatibility trial should switch while the recorder remains open")
+assert (settings["frame-mic.noise-mode"] == 4 and settings["frame-mic.noise-deferred"] == 0)
 advance (1500)
 assert (settings["frame-mic.noise-trial"] == 0 and settings["frame-mic.noise-deferred"] == 0)
 assert (enabled ("frame_mic_fft_v2_source"))
-links:remove ("recorder")
-audio:remove (ids.recorder)
-streams:remove (ids.recorder)
 set ("frame-mic.noise-trial", 6)
-add_node ("recorder", "Stream/Input/Audio", nil, false, mic)
-link (mic, "recorder")
-advance (250)
-assert (enabled ("frame_mic_fft_v2_source") and settings["frame-mic.noise-deferred"] == 6)
-set ("frame-mic.noise-mode", 6)
-set ("frame-mic.noise-trial", 0)
-assert (enabled ("frame_mic_fft_v2_source") and settings["frame-mic.noise-deferred"] == 6)
-links:remove ("recorder")
-audio:remove (ids.recorder)
-streams:remove (ids.recorder)
-assert (settings["frame-mic.noise-deferred"] == 0 and not enabled ("frame_mic_fft_v3_source"))
-add_node ("recorder", "Stream/Input/Audio", nil, false, mic)
-link (mic, "recorder")
 link (raw, "frame_mic_fft_v3_capture")
 link ("frame_mic_fft_v3_source", loopback)
+set ("frame-mic.noise-mode", 6)
+set ("frame-mic.noise-trial", 0)
 advance (250)
-assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source"))
+assert (enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-deferred"] == 0)
 set ("frame-mic.noise-mode", 1)
-assert (enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-deferred"] == 1)
+assert (not enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-deferred"] == 0)
 set ("frame-mic.noise-mode", 6)
 assert (enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-deferred"] == 0)
 audio:remove (ids.frame_mic_fft_v3_capture)
 assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v3_source") and settings["frame-mic.noise-mode"] == 6)
 set ("frame-mic.noise-mode", 4)
-assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v2_source") and settings["frame-mic.noise-deferred"] == 4)
+assert (enabled ("frame_mic_fft_v2_source") and not enabled ("ns_source") and settings["frame-mic.noise-deferred"] == 0)
 links:remove ("recorder")
 audio:remove (ids.recorder)
 streams:remove (ids.recorder)
@@ -339,22 +327,17 @@ link (raw, loopback)
 set ("frame-mic.noise-mode", 4)
 advance (1000)
 assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v2_source"), "a failed FFT route should fall back")
-advance (2000)
+advance (1750)
 assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v2_source"),
-    "the fallback must stay in place while the same recorder is still running")
-links:remove ("retry-recorder")
-audio:remove (ids["retry-recorder"])
-streams:remove (ids["retry-recorder"])
+    "the fallback must stay in place during the retry backoff")
 link (raw, "frame_mic_fft_v2_capture")
 link ("frame_mic_fft_v2_source", loopback)
-add_node ("retry-recorder", "Stream/Input/Audio", nil, false, mic)
-link (mic, "retry-recorder")
 advance (1000)
-assert (enabled ("frame_mic_fft_v2_source"), "the recovered filter should stay enabled")
+assert (enabled ("frame_mic_fft_v2_source"), "the recovered filter should take over while the recorder stays open")
 link (raw, loopback)
 advance (3000)
 assert (enabled ("ns_source") and not enabled ("frame_mic_fft_v2_source"), "do not retry repeatedly on a broken route")
-logged ("event=route.retry", 0)
+logged ("event=route.retry reason=noise_recovery", 1)
 
 
 -- A stream explicitly using Frame still gets processing with an external default.
@@ -648,8 +631,8 @@ assert (not enabled ("echo_cancel_sink") and epoch () == fft_epoch,
     "changing the echo setting must not relink an active game")
 set ("frame-mic.echo-cancel", false)
 set ("frame-mic.noise-mode", 2)
-assert (settings["frame-mic.noise-deferred"] == 2 and enabled ("frame_mic_fft_v3_source"),
-    "a regular noise-mode change must also avoid interrupting the game")
+assert (settings["frame-mic.noise-deferred"] == 0 and enabled ("ns_source") and not enabled ("frame_mic_fft_v3_source"),
+    "a warm compatibility route should switch without waiting for push-to-talk to close")
 links:remove ("ptt-epoch")
 streams:remove (ids["ptt-epoch"])
 audio:remove (ids["ptt-epoch"])
@@ -711,16 +694,21 @@ assert (status () == "fallback", "the fallback must deliver PCM before startup r
 add_node ("paused-game", "Stream/Input/Audio", nil, false, mic)
 link (mic, "paused-game")
 add_node ("frame_mic_fft_v3_capture", "Audio/Sink", "fft")
+assert (enabled ("frame_mic_fft_v3_source") and not enabled ("ns_source"),
+    "the preferred filter should return while the game still holds its stream")
+link (raw, "frame_mic_fft_v3_capture")
+link ("frame_mic_fft_v3_source", loopback)
 audio.objects[ids["paused-game"]].state = "suspended"
 link (mic, "paused-game", "paused")
 set_mute (true)
-advance (4000)
-assert (status () == "fallback" and enabled ("ns_source") and not enabled ("frame_mic_fft_v3_source"),
-    "a paused or muted game must keep a verified fallback until it closes the stream")
+advance (250)
+probe_properties["frame-mic.capture-epoch"] = epoch ()
+advance (250)
+assert (status () == "ready" and enabled ("frame_mic_fft_v3_source"))
 set_mute (false)
 audio.objects[ids["paused-game"]].state = "running"
 link (mic, "paused-game")
-assert (status () == "fallback" and enabled ("ns_source"), "resuming must reuse the running route")
+assert (status () == "ready" and enabled ("frame_mic_fft_v3_source"), "resuming must reuse the recovered route")
 links:remove ("paused-game")
 streams:remove (ids["paused-game"])
 audio:remove (ids["paused-game"])
@@ -837,5 +825,15 @@ assert (protected_target (capture, bare) == silence, "a missing DSP must mute th
 assert (protected_target (capture, target (live_source)) == silence, "an older DSP can fail open")
 assert (protected_target ("startup-game", bare) == silence, "automatic startup must not select the raw Frame input")
 assert (protected_target ("other-device", bare, true) == bare, "preserve an explicit hardware target")
+audio:remove (ids[live_capture])
+local compatible = target ("frame_mic_fft_v3_source")
+assert (enabled ("frame_mic_fft_v3_source") and protected_target (capture, compatible) == compatible,
+    "the selected compatibility source must be admitted while the game still owns its stream")
+assert (protected_target (capture, target ("frame_mic_fft_v2_source")) == silence,
+    "a spare compatibility source must not be mistaken for the selected one")
+set ("frame-mic.noise-mode", 2)
+local stock = target ("ns_source")
+assert (enabled ("ns_source") and protected_target (capture, stock) == stock,
+    "the stock denoiser is also a valid compatibility route")
 set ("frame-mic.noise-mode", 1)
 assert (protected_target (capture, bare) == bare, "an explicit Off request permits the ordinary path")

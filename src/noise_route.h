@@ -1,5 +1,6 @@
 #pragma once
 
+#include "live_noise.h"
 #include "mic_state.h"
 
 #include <map>
@@ -33,6 +34,11 @@ struct RecordingRoute {
     std::string externalSource;
     std::optional<RecordingEchoMode> echoMode;
     bool liveNoise = false;
+
+    bool matchesRequestedNoise(NoiseMode mode, LiveNoiseRequest request, LiveNoiseState state) const {
+        return noiseMode == mode && (!liveNoise || !request.value ||
+            (request.mode() == static_cast<int>(mode) && state.applied(request)));
+    }
 
     bool operator==(const RecordingRoute& other) const {
         return noiseMode == other.noiseMode && externalSource == other.externalSource && echoMode == other.echoMode;

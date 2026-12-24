@@ -56,7 +56,9 @@ local NOISE_KEY = "frame-mic.noise-mode"
 local TRIAL_KEY = "frame-mic.noise-trial"
 local DEFERRED_KEY = "frame-mic.noise-deferred"
 local FFT_LEGACY = 3
-local FFT_V3 = 6
+local valve_noise = { ns_source = true, dsp_source = true }
+local selected_ns, policy_noise, live_pair
+local bypass_filters = false
 local function noise_mode ()
   local mode = Settings.get_int (NOISE_KEY)
   if mode > 0 then return mode end
@@ -80,8 +82,8 @@ local silence_source = LocalNode ("adapter", {
 })
 if silence_source then silence_source:activate (Feature.Proxy.BOUND) end
 
--- Protect the input leg of the existing public loopback. A healthy route
--- links straight to the live DSP as before, with no extra node or buffering.
+-- Protect the input leg of the public loopback while allowing its selected
+-- denoiser to change without replacing the public source.
 SimpleEventHook {
   name = "frame-mic-protect-capture",
   after = "linking/get-filter-from-target",
@@ -98,6 +100,10 @@ SimpleEventHook {
     if target_name == LIVE_SOURCE then
       local node = target:get_associated_proxy ("node")
       if node and node.properties ["frame-mic.live-noise.protocol"] == "2" then return end
+    end
+    if not live_pair and not bypass_filters and
+        ((ns_modes[target_name] and target_name == selected_ns) or (policy_noise == 2 and valve_noise[target_name])) then
+      return
     end
     if noise_mode () == 1 then return end
     -- Drive the existing loopback with silence when the DSP is missing.
@@ -141,7 +147,7 @@ local route_plan = nil
 local route_failures = 0
 local ROUTE_CONFIRM_CHECKS = 4
 local paused_checks = 0
-local idle_checks = 0
+local fallback_retry_checks = 0
 local fallback_retry_delay = 8
 local warm_stall_retried = false
 local warm_wait_checks, warm_retry_checks, warm_retry_delay = 0, 0, 8
@@ -158,7 +164,6 @@ local stalled_checks = 0
 local muted_checks = 0
 local muted_retry = false
 local muted_loopback
-local bypass_filters = false
 local bypass_echo = false
 local ec_pair = nil
 local ec_fallback = false
@@ -166,10 +171,9 @@ local noise_pair = nil
 local noise_fallback = false
 local trial_mode, trial_base, trial_generation, applied_trial = 0, 0, 0, 0
 local frame_recorders = {}
-local selected_ec, selected_ns
-local live_pair
+local selected_ec
 local live_request_metadata
-local requested_noise, policy_noise, requested_echo
+local requested_noise, requested_echo
 local echo_enabled
 local echo_deferred = false
 local missing_ec_node, missing_noise_node
@@ -517,7 +521,6 @@ end
 
 -- すべてのフィルターを今の状態に合わせる
 local apply_all
-local valve_noise = { ns_source = true, dsp_source = true }
 local valve_echo = { echo_cancel_source = true, dsp_source = true }
 
 local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
@@ -568,7 +571,7 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   warm_signature = signature
   warm_links = signature and linked or {}
   set_warm_epoch (metadata, warm_epoch or "pending")
-  if live_failed and active == 0 then
+  if live_failed and active <= 1 then
     set_capture_status (metadata, "failed")
   elseif using_live and not live_failed and not (live_ack and active == requested_noise) then
     set_capture_status (metadata, active == 0 and "pending" or "switching")
@@ -587,9 +590,13 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   end
 end
 
+local function reset_noise_fallbacks ()
+  noise_fallback, stock_noise_failed, backup_noise_failed = false, false, false
+end
+
 local function reset_fallbacks ()
-  noise_fallback, ec_fallback, bypass_filters, bypass_echo = false, false, false, false
-  stock_noise_failed, backup_noise_failed = false, false
+  ec_fallback, bypass_filters, bypass_echo = false, false, false
+  reset_noise_fallbacks ()
 end
 
 local function restart_warm_probe ()
@@ -630,7 +637,7 @@ local function watch_recording_route ()
     return true
   end
   paused_checks = 0
-  if not recording and not pending and (echo_deferred or Settings.get_int (DEFERRED_KEY) ~= 0) then
+  if not recording and not pending and echo_deferred then
     apply_all (false)
     return true
   end
@@ -666,7 +673,7 @@ local function watch_recording_route ()
     warm_wait_checks = 0
   end
   if monitored == 0 then
-    route_failures, stalled_checks, idle_checks = 0, 0, 0
+    route_failures, stalled_checks, fallback_retry_checks = 0, 0, 0
     return true
   end
   local paths = state.keep_warm and warm_input and { warm_input } or nil
@@ -707,26 +714,32 @@ local function watch_recording_route ()
     return true
   end
   stalled_checks = 0
+  local preferred_noise_available = live_pair or not NS_FILTERS[requested_noise] or noise_pair
+  local retry_noise = not live_pair and not bypass_filters and requested_noise > 1 and preferred_noise_available and
+      (noise_fallback or stock_noise_failed)
+  local retry_idle = route_ready and not recording and not pending and state.keep_warm and flow == "flowing" and
+      preferred_noise_available and (not requested_echo or ec_pair) and (bypass_filters or bypass_echo or ec_fallback)
+  if retry_noise or retry_idle then
+    fallback_retry_checks = fallback_retry_checks + 1
+    if fallback_retry_checks >= fallback_retry_delay then
+      fallback_retry_delay = math.min (fallback_retry_delay * 2, 120)
+      if retry_noise then
+        reset_noise_fallbacks ()
+      else
+        reset_fallbacks ()
+      end
+      Log.notice ("frame-mic-diag event=route.retry reason=" .. (retry_noise and "noise_recovery" or "warm_capture_idle"))
+      apply_all (recording)
+      return true
+    end
+  else
+    fallback_retry_checks = 0
+  end
   if route_ready then
     route_failures = 0
     bypass_checks = 0
     local recoverable = bypass_filters or bypass_echo or stock_noise_failed or
         (noise_fallback and noise_pair) or (ec_fallback and ec_pair)
-    local preferred_available = (live_pair or not NS_FILTERS[requested_noise] or noise_pair) and (not requested_echo or ec_pair)
-    -- Retry the preferred route during idle periods, with backoff if it
-    -- keeps failing. Brief closes between active recordings aren't recovery.
-    if not recording and not pending and state.keep_warm and flow == "flowing" and recoverable and preferred_available then
-      idle_checks = idle_checks + 1
-      if idle_checks >= fallback_retry_delay then
-        fallback_retry_delay = math.min (fallback_retry_delay * 2, 120)
-        reset_fallbacks ()
-        Log.notice ("frame-mic-diag event=route.retry reason=warm_capture_idle")
-        apply_all (false)
-        return true
-      end
-    else
-      idle_checks = 0
-    end
     -- The on-demand policy can recover during a system mute. A warm route
     -- must stay intact while a game can immediately resume its existing stream.
     if not state.keep_warm and muted and not muted_retry and recoverable then
@@ -771,8 +784,6 @@ local function watch_recording_route ()
         diagnosed_route = diagnosis
       end
     end
-    -- A usable fallback belongs to the current capture. Relinking to retry a
-    -- recovered filter would interrupt the apps already recording.
     if not tracker_ready then apply_all () end
   elseif bypass_filters then
     if bypass_checks < ROUTE_CONFIRM_CHECKS then
@@ -847,6 +858,7 @@ apply_all = function (recording)
   end
   recording = not not recording
   local capture_ended = was_recording and not recording
+  if recording ~= was_recording then fallback_retry_checks = 0 end
   state.frame_capture = recording
   state.keep_warm = keep_warm
   local expected = not tracker_ready and {} or nil
@@ -871,23 +883,16 @@ apply_all = function (recording)
   local trial = not live_pair and trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
   local mode = trial and trial_mode or configured
   local previous = requested_noise or configured
-  local changes_fft_v3 = mode ~= previous and (mode == FFT_V3 or previous == FFT_V3)
-  local changes_live_route = not live_pair and mode ~= previous and (changes_fft_v3 or keep_warm)
-  local deferred = (recording or pending) and changes_live_route and mode or 0
-  -- Relinking a smart filter drops audio from the existing Frame recorders.
-  if deferred ~= 0 then
-    mode = previous
-  elseif trial and changes_fft_v3 then
-    -- A recorder can start before an idle trial is committed.
-    mode = configured
-  elseif trial and applied_trial ~= trial_generation then
+  if trial and applied_trial ~= trial_generation then
     applied_trial = trial_generation
     if (not keep_warm or (not recording and not pending)) and (mode ~= previous or mode == configured) then
       reset_fallbacks ()
     end
   end
-  if Settings.get_int (DEFERRED_KEY) ~= deferred then
-    Settings.set (DEFERRED_KEY, Json.Int (deferred))
+  -- Clear deferrals left by older trackers. Noise changes use the same
+  -- public microphone even if its input leg needs a compatibility relink.
+  if Settings.get_int (DEFERRED_KEY) ~= 0 then
+    Settings.set (DEFERRED_KEY, Json.Int (0))
   end
   local filter = not live_pair and NS_FILTERS[mode] or nil
   local echo = Settings.get_boolean (ECHO_KEY)
@@ -905,7 +910,7 @@ apply_all = function (recording)
   end
   if (capture_ended and not keep_warm) or (warmth_changed and not recording) or selection_changed then
     reset_fallbacks ()
-    idle_checks, fallback_retry_delay = 0, 8
+    fallback_retry_checks, fallback_retry_delay = 0, 8
   end
   requested_noise, requested_echo, echo_enabled = mode, ec, echo
   missing_ec_node, missing_noise_node = nil, nil
@@ -922,6 +927,10 @@ apply_all = function (recording)
   if filter then
     noise_pair, missing_noise_node = node_generation (live_nodes, { filter.source, filter.capture })
   end
+  if noise_fallback and noise_pair and noise_pair ~= previous_noise then
+    reset_noise_fallbacks ()
+    fallback_retry_checks, fallback_retry_delay = 0, 8
+  end
   -- Keep a second denoising option available if the built-in RNN fails.
   -- A failed FFT-Legacy selection must not fall back to itself.
   local backup_pair
@@ -936,7 +945,7 @@ apply_all = function (recording)
     paused_checks = 0
     if not pending and ((ec_pair and ec_pair ~= previous_ec) or (noise_pair and noise_pair ~= previous_noise)) then
       reset_fallbacks ()
-      idle_checks, fallback_retry_delay = 0, 8
+      fallback_retry_checks, fallback_retry_delay = 0, 8
     end
   end
   if keep_warm then
@@ -984,7 +993,7 @@ apply_all = function (recording)
     route_plan, route_failures = plan, 0
     stalled_checks = 0
     bypass_checks = 0
-    idle_checks = 0
+    fallback_retry_checks = 0
     warm_signature, warm_epoch, warm_links = nil, nil, {}
     set_warm_epoch (metadata, (keep_warm or waiting_for_default) and "pending" or "disabled")
     set_capture_status (metadata, (not keep_warm and not waiting_for_default) and "disabled" or "pending")

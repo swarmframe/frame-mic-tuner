@@ -172,7 +172,6 @@ private:
     std::atomic<unsigned> captureBuffers_ {0};
     unsigned lastCaptureBuffers_ = 0;
     double captureProgressAt_ = 0.0;
-    bool standbyRunning_ = false;
     bool captureOnDemand_ = false;
     std::string standbySourceName_;
     double nextRecordPrepare_ = 0.0;

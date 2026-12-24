@@ -284,6 +284,7 @@ struct NoiseGraph {
     bool voiceStandby = false;
     bool livePath = false;
     bool liveCapable = false;
+    bool liveFilterAvailable = false;
     bool captureProtected = false;
     bool liveSwitching = false;
     bool allFrameRecordersLive = true;
@@ -491,6 +492,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     LiveNoiseState liveNoise;
     LiveNoiseRequest liveRequest;
     bool liveNode = false;
+    bool liveCapture = false;
     bool liveCapable = false;
     bool captureProtected = false;
     for (const JsonValue& object : root.items) {
@@ -564,6 +566,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
                               !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
         const std::string identity = serial ? kSerialIdentityPrefix + serial->text : id->text;
         const bool available = !state || state->text != "error";
+        liveCapture |= available && name->text == kLiveNoiseCapture;
         if (available && name->text == kLiveNoiseSource) {
             liveNode = true;
             const auto* protocol = props->get("frame-mic.live-noise.protocol");
@@ -598,17 +601,19 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     graph.liveRequest = liveRequest;
     graph.captureProtected = captureProtected;
     graph.liveCapable = captureProtected || liveCapable || liveNoise.available(static_cast<int>(NoiseMode::Off));
+    graph.liveFilterAvailable = liveNode && liveCapture &&
+        (liveCapable || (!captureProtected && liveNoise.available(static_cast<int>(NoiseMode::Off))));
     graph.liveSwitching = captureStatus == "switching" && !liveNoise.applied(liveRequest);
     graph.readable = true;
     graph.preparesCapture = preparesCapture;
     graph.warmRequired = warmRequired;
     graph.voiceStandby = voiceStandby;
-    // Recording readiness follows the audio on the verified path. The request
-    // still needs its own acknowledgement before it can replace the saved mode.
+    // Warmth describes usable audio on this topology. The caller verifies the
+    // selected mode separately before recording or saving a change.
     const bool liveFlow = graph.livePath && liveNoise.active() &&
-        (captureStatus == "switching" || captureStatus == "fallback" || captureStatus == "failed");
+        (captureStatus == "switching" || captureStatus == "failed");
     if (warmRequired && warmRequested && !flowingProbe.empty() &&
-        (captureStatus.empty() || captureStatus == "ready" || liveFlow)) {
+        (captureStatus.empty() || captureStatus == "ready" || captureStatus == "fallback" || liveFlow)) {
         const bool flow = std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
             const auto source = nodes.find(link.output);
             return link.active && link.input == flowingProbe && source != nodes.end() &&
@@ -1419,8 +1424,11 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
             const auto deadline = steady_clock::now() + seconds(4);
             do {
                 const auto live = readLiveNoiseState();
-                if (live.active() == selection || live.failed() == selection) {
+                if (!live.value || live.active() == selection || live.failed() == selection) {
                     const auto graph = readNoiseGraph(mode);
+                    if (graph.readable && !graph.liveFilterAvailable &&
+                        (graph.route == NoiseRoute::Active || graph.route == NoiseRoute::Prepared) &&
+                        (!graph.warmRequired || graph.warmReady) && saveIfCurrent()) return MicError::None;
                     const bool sameRequest = graph.liveRequest.mode() == selection &&
                         graph.liveRequest.generation() == graph.liveNoise.generation() &&
                         (previous->current == selection || graph.liveRequest.value != initial.liveRequest.value);
@@ -1484,11 +1492,11 @@ NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before, bool requ
     return route == NoiseRoute::Unavailable || route == NoiseRoute::Unknown ? route : NoiseRoute::Unfiltered;
 }
 
-MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTrial) {
+MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTrial, const NoiseGraph& before) {
     const bool xiph = mode == NoiseMode::XiphRnn;
-    const auto unavailable = xiph ? MicError::WriteXiphRnnUnavailable : MicError::WriteFftUnavailable;
+    const auto unavailable = xiph ? MicError::WriteXiphRnnUnavailable
+        : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
     const int selection = static_cast<int>(mode);
-    const NoiseGraph before = readNoiseGraph(mode);
     if (before.route == NoiseRoute::Unavailable || before.route == NoiseRoute::Unknown) {
         return unavailable;
     }
@@ -1496,14 +1504,14 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     if (!previous) return MicError::WriteNs;
     // A background profile refresh must not restart a capture using the tracker's fallback.
     if (onlyIfChanged && previous->current == selection && previous->saved == selection) return MicError::None;
-    const bool verifyPreparation = before.preparesCapture || before.warmRequired;
+    const bool verifyPreparation = before.warmRequired || (before.preparesCapture && !before.frameRecorders.empty());
 
     const auto verifyRoute = [&](bool requirePrepared) {
         const NoiseRoute route = waitForNoiseRoute(mode, before, requirePrepared);
         if (route == NoiseRoute::Active || route == NoiseRoute::Idle || route == NoiseRoute::Prepared ||
             route == NoiseRoute::Deferred) return MicError::None;
         if (route == NoiseRoute::Unavailable || route == NoiseRoute::Unknown) return unavailable;
-        return xiph ? MicError::WriteXiphRnn : MicError::WriteSteady;
+        return xiph ? MicError::WriteXiphRnn : isFft(mode) ? MicError::WriteSteady : MicError::WriteNs;
     };
     const CommandResult set = withTrial ? runCommand({"wpctl", "settings", kNoiseTrialKey, std::to_string(selection)})
                                        : setNoiseSelection(selection);
@@ -1569,16 +1577,19 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::
         const bool changing = before.noiseMode() != mode;
         const bool v3Switch = changing && (before.noiseMode() == NoiseMode::FftV3 || mode == NoiseMode::FftV3);
         if (v3Switch && !before.liveNoise && !before.hasNoiseDeferral) return MicError::WriteNoiseNeedsRestart;
+        const bool verifyRoute = before.liveNoise || checksNoiseRoute(mode);
+        const NoiseGraph graph = verifyRoute ? readNoiseGraph(mode) : NoiseGraph{};
+        const bool useLive = before.liveNoise && (graph.liveFilterAvailable || !graph.readable);
         if (changing && isFft(mode) && strengthDb) {
-            const SteadyParams target = readSteadyParams(mode, before.liveNoise);
-            if (!target.nodeKnown && !before.liveNoise) return MicError::WriteFftUnavailable;
+            const SteadyParams target = readSteadyParams(mode, useLive);
+            if (!target.nodeKnown && !useLive) return MicError::WriteFftUnavailable;
             if (target.nodeKnown && needSteadyWrite(target, *strengthDb, true, {})) {
                 if (!writeSteadyParams(target.nodeId, *strengthDb, target.control)) return MicError::WriteSteadyDb;
-                if (!sameSteadyNode(target, readSteadyParams(mode, before.liveNoise))) return MicError::WriteFftUnavailable;
+                if (!sameSteadyNode(target, readSteadyParams(mode, useLive))) return MicError::WriteFftUnavailable;
             }
         }
-        if (before.liveNoise) return writeLiveNoiseMode(mode, skip, readNoiseGraph(mode), savedFallback);
-        if (checksNoiseRoute(mode)) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial);
+        if (useLive) return writeLiveNoiseMode(mode, skip, graph, savedFallback);
+        if (verifyRoute) return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial && !graph.captureProtected, graph);
         const int selection = static_cast<int>(mode);
         if (skip && before.noiseMode() == mode) return MicError::None;
         const CommandResult result = setNoiseSelection(selection);
