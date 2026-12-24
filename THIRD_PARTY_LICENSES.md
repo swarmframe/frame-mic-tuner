@@ -65,7 +65,7 @@ The FFT-Legacy, FFT-v2, and FFT-Experimental LADSPA plugins use project code. FF
 
 ## Bundled Xiph RNNoise
 
-The `frame-mic-xiphrnn.so` plugin embeds the Xiph RNNoise C runtime from commit `70f1d256acd4b34a572f999a05c87bf00b67730d` and the matching model bytes from the Echoless snapshot. The release contains the BSD-3-Clause license at `third_party/rnnoise/COPYING`. The source copy includes the model origin and checksum. [License](src/denoise/xiphrnn/rnnoise/COPYING) · [Provenance](src/denoise/xiphrnn/rnnoise/UPSTREAM.zh-CN.md)
+The `frame-mic-xiphrnn.so` plugin embeds the Xiph RNNoise C runtime from commit `70f1d256acd4b34a572f999a05c87bf00b67730d` and the matching model bytes from the Echoless snapshot. The release contains the BSD-3-Clause license at `third_party/rnnoise/COPYING`. The source copy includes the model origin and checksum. [License](src/denoise/xiphrnn/rnnoise/COPYING) · [Provenance](src/denoise/xiphrnn/rnnoise/UPSTREAM.md)
 
 ## Not bundled: font
 

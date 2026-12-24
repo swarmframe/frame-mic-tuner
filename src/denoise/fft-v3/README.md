@@ -1,12 +1,12 @@
-# FFT-Experimental 单麦降噪
+# FFT-Experimental Single-Microphone Noise Suppression
 
-在高级模式的降噪菜单中选择 **FFT-Experimental** 即可试用。沿用原 FFT-v3 的模式编号 6、配置值 `fft-v3`、LADSPA 标签和插件文件名。已保存的 FFT-v3 选择会自动使用本实现。其他模式、默认选择、双麦混音、EQ 和回声消除链路保持不变。
+Select **FFT-Experimental** from the noise suppression menu in Advanced mode to try it. It uses the original FFT-v3 mode number 6, configuration value `fft-v3`, LADSPA label, and plugin filename. Existing FFT-v3 selections automatically use this implementation. Other modes, the default selection, dual-microphone mixing, EQ, and the echo cancellation pipeline retain their existing behavior.
 
-**已知局限**：在风扇声中可能吞掉耳语起音，在低频气流干扰下可能压低低沉人声。普通人声明显强于背景时，部分录音的失真也有所增加。出现这些情况可切回 FFT-v2。内置麦克风正在录音时，切换会在录音结束后生效。
+**Known limitations.** Fan noise can cause the filter to suppress the start of a whisper, and low-frequency airflow noise can attenuate low-pitched speech. Some recordings also show increased distortion when ordinary speech is much louder than the background. Switch back to FFT-v2 if you encounter these issues. If the built-in microphone is recording, the switch takes effect when recording ends.
 
-## 构建与离线试听
+## Build and listen offline
 
-在项目的 Linux ARM64 构建环境中，从仓库根目录执行以下命令。
+Run the following commands from the repository root in the project's Linux ARM64 build environment.
 
 ```sh
 b=build/fft-v3-check
@@ -17,7 +17,7 @@ ctest --test-dir "$b" --output-on-failure
 "$b/fft-v3-wav" input.wav output.wav 20
 ```
 
-仅处理本地 WAV 时，也可在 macOS 或 Linux 上使用 C++17 编译器单独构建。
+For local WAV processing, you can also build the standalone tool with a C++17 compiler on macOS or Linux.
 
 ```sh
 mkdir -p build/fft-v3-check
@@ -26,31 +26,31 @@ c++ -O3 -std=c++17 -Isrc -DFRAME_MIC_FFT_V3 \
   -o build/fft-v3-check/fft-v3-wav
 ```
 
-输入为 16 位 PCM WAV，多声道取平均。请另选输出文件，已有同名文件会被覆盖。输出为原采样率单声道，按实际算法延迟对齐。48 kHz 下窗口 1024 个样本、步长 512、延迟 1024。默认强度 20 dB，0 dB 旁路。
+The tool accepts 16-bit PCM WAV input and averages the channels of multichannel files. Choose a separate output path because the tool overwrites any file at that path. The output is mono at the original sample rate and aligned to account for the algorithm's actual latency. At 48 kHz, the window is 1024 samples, the hop is 512 samples, and latency is 1024 samples. The default strength is 20 dB. Set it to 0 dB for bypass.
 
-## 处理流程
+## Processing pipeline
 
-- 为四个噪声状态保存残余功率谱、波动、谐波、稳定谱线的一帧相位增量和低频持续性。插件重新激活时清空。数字静音满三秒后跳过首个可能不完整的输入窗，用后两窗的平均功率与四份记录比较。新前景可以增加部分频带的能量，因此同时检查频谱相似度、与档案相符的频点数量和转速一致性。
-- 如果还没有正式档案，在满足原有纯噪声判据、频谱稳定且安静观察次数达到通常一半时，暂存第一份频谱。有稳定转速和高电机置信度时可缩短到四分之一。暂存数据不参与当前噪声学习。静音后需要再次核验，有谐波记录还须有相位支持。匹配失败或宿主重新激活时丢弃。正常建立完整档案后，暂存状态结束。
-- 少数低频谱线减弱时，若至少 85% 的频点仍与档案一致，并且功率谱平方根的余弦相似度平方至少为 0.82，可通过功率覆盖检查。总功率比仍须在 0.2 到 5 之间。
-- 比较时把已减掉的电机线功率计入噪声参考。恢复后只沿用有新证据支持的转速，用本次输入确定绝对相位。若设备不匹配就从当前帧重新估计。旧版在增益计算之后对匹配频点再压一次，新版把匹配结果用于初始化，恢复期的起音证据并入同一个前景判决。
-- 恢复后的前几帧内，当相邻频带同时升高时，用快速包络补足慢包络的滞后。语音频带内有当前功率支持的频点放慢增益收紧，随即恢复原有速度。保留单一增益输出。
-- 在残余噪声估计前处理市电、相干电机线和啸叫。共享转速预测谐波相位，结合相邻帧和较远帧验证稳定成分。沿用实输入 FFT、50% 重叠和错峰扫描。合成后仍单独处理极低频隆隆声。
-- 每个频点用一组前景概率与先验信噪比计算增益。起音时按前景存在的条件调整维纳收缩，减轻同一弱起音被重复衰减的问题。短促口部瞬态冻结估计，按未解释的能量比例从上次增益过渡到直通。
-- 对低频、转子和稳定谱线的共同风险做一次向底噪的插值。中频出现新的非稳定谱峰时放宽低频限制，已确认的噪声大幅上升仍然跟踪。
-- 对 1600 Hz 以下的频点比较连续三帧的相位增量，按幅度一致性和非稳态能量估算谐波支持度。在低频用局部未解释功率校正邻频平滑带来的偏差，并同步减小重复的转子衰减。持续气声会降低这项校正的权重。遇到口部瞬态就断开相位历史。
-- 冷启动时用最多六个约 120 ms 的频带能量窗口估计起伏。中频集中的起伏或伴随高频变化的宽带起伏会暂时降低噪声估计的可信度，并冻结长期噪声档案写入。随着背景稳定解除保护。恢复已知噪声和重新学习背景分开处理。
-- 三帧相位与声带周期性一致时，给可解释为人声的谐波保留更多细节。谐波之间的频点如果没有局部起音或语音证据，就减慢增益重新打开的速度。这样可以避免元音一出现，整片背景也跟着升高。
-- 对已确认的电机，汇总 135 Hz 以下的功率与噪声档案比较。低频持续抬升时，要求有背景能量支持或 1.4 kHz 以上的相邻频带共同抬升。气流风险在 105–185 Hz 逐渐退出，并受人声证据约束。它与转子、低频和稳定谱线的风险合并，沿用同一次增益插值。
-- 将七类频率权重分别连续存放，在频点循环外读取帧内常量，便于编译器向量化。音高相关每次并行处理四个延迟值，每个延迟内部按原时间顺序累加，末尾不足四个时逐个处理。实时线程无需额外分配或读文件。
+- The filter stores residual power spectra, variation, harmonics, one-frame phase increments for stable spectral lines, and low-frequency persistence for four noise states. It clears the profiles when the plugin is reactivated. After three seconds of digital silence, it skips the first potentially incomplete input window and compares the average power of the next two windows with all four profiles. New foreground sound can raise energy in some bands, so matching also checks spectral similarity, the number of bins that agree with the profile, and rotor-speed consistency.
+- When no full profile exists, the filter provisionally stores its first spectrum if it meets the existing noise-only criteria, the spectrum is stable, and the number of quiet observations reaches half the usual count. A stable rotor speed and high motor confidence can reduce the count to a quarter. The provisional profile does not contribute to current noise learning. The filter verifies it again after silence and requires phase evidence if it contains harmonics. It discards the provisional profile if the match fails or the host reactivates the plugin. The provisional state ends when a full profile is established through normal learning.
+- If a few low-frequency spectral lines weaken, the power coverage check can still pass when at least 85% of bins agree with the profile and the squared cosine similarity of the square-root power spectra is at least 0.82. The total power ratio must still be between 0.2 and 5.
+- The comparison includes the power of the motor spectral lines already removed in the reference noise power. On resumption, the filter retains the rotor speed only if new evidence supports it and uses the new input to determine absolute phase. If the device does not match, the filter re-estimates from the current frame. The previous version applied a second attenuation to matched bins after computing the gain. This version uses the match to initialize the filter and incorporates onset evidence from the recovery period into the same foreground decision.
+- In the first few frames after resumption, the fast envelope compensates for lag in the slow envelope when adjacent bands rise together. Gain decreases more slowly in speech-band bins where current power supports that adjustment, then returns to its usual rate. Each bin still produces a single gain.
+- The filter processes mains hum, coherent motor tones, and whine before estimating residual noise. It predicts harmonic phase from the shared rotor speed and checks adjacent and more distant frames to verify stable components. It uses a real-input FFT with 50% overlap and staggers the scans. Very-low-frequency rumble is handled separately after synthesis.
+- The filter computes gain for each bin from one foreground probability and one a priori SNR estimate. At onsets, it conditions Wiener shrinkage on foreground presence to reduce repeated attenuation of the same weak onset. Brief mouth transients freeze the estimates. The gain then moves from the previous value toward unity in proportion to the unexplained energy.
+- The filter combines the risks associated with low frequencies, the rotor, and stable spectral lines into a single interpolation toward the noise floor. A new unstable spectral peak in the mid band relaxes the low-frequency constraint. The filter still tracks large increases in confirmed noise.
+- For bins below 1600 Hz, the filter compares phase increments across three consecutive frames and estimates support for harmonics from amplitude consistency and nonstationary energy. At low frequencies, local unexplained power corrects bias from smoothing across neighboring bins and reduces redundant rotor attenuation. Sustained breath sounds reduce the weight of this correction. Mouth transients reset the phase history.
+- At cold start, the filter estimates fluctuations from up to six band-energy windows of about 120 ms each. Fluctuations concentrated in the mid band, or broadband fluctuations accompanied by high-frequency changes, temporarily reduce confidence in the noise estimate and freeze updates to long-term noise profiles. The protection lifts as the background stabilizes. The filter handles recovery of known noise profiles separately from learning the background again.
+- When phase across three frames agrees with vocal fold periodicity, the filter preserves more detail in harmonics attributable to speech. Gain reopens more slowly in bins between harmonics when there is no local onset or speech evidence. This keeps the background from rising across the spectrum as soon as a vowel begins.
+- For a confirmed motor, the filter sums power below 135 Hz and compares it with the noise profile. A sustained low-frequency rise requires supporting background energy or a concurrent increase in adjacent bands above 1.4 kHz. Speech evidence limits the contribution of airflow, which tapers out over 105–185 Hz. The filter combines it with the risks from the rotor, low frequencies, and stable spectral lines in the same gain interpolation.
+- The seven sets of frequency weights are each stored contiguously. Per-frame constants are read outside the bin loop to help the compiler vectorize it. Pitch correlation processes four lag values in parallel, accumulates each lag in the original time order, and processes any remaining lags individually. The real-time thread requires no additional allocations or file reads.
 
-## 头显计时
+## Headset timing
 
-先核对 v2 的源文件与冻结标签一致。提供六个至少 7 秒的单声道 48 kHz 小端 float32 原始录音文件。文件名为 `perf-{fan,mouth_fan,voice_pops,voice_purifier,whisper_fan,white_noise}.raw`，每个场景独立一个文件。输入录音不随源码分发。
+First verify that the v2 source files match the frozen tag. Provide six raw recordings, each at least 7 seconds long, in mono 48 kHz little-endian float32 format. Use one file per scenario, named `perf-{fan,mouth_fan,voice_pops,voice_purifier,whisper_fan,white_noise}.raw`. Supply these recordings separately from the source checkout.
 
 ```sh
 git diff --exit-code fft-v2-baseline -- 'src/denoise/fft-v2/*.cpp' 'src/denoise/fft-v2/*.h'
-# 从历史提交提取原版 v3，单独构建基线，避免将当前插件与自身比较。
+# Extract and build the original v3 separately so it can serve as an independent baseline.
 b=build/fft-v3-check
 mkdir -p "$b/baseline"
 git archive fc7a9ee src/denoise/fft-v3 src/denoise/ladspa.h | tar -x -C "$b/baseline"
@@ -64,9 +64,9 @@ cd "$b"
 python3 ../../tests/fft_v3_timing.py < timing.csv > timing-ci.csv
 ```
 
-每场景先预热 2 轮，再随机交错测量 15 轮。每轮重置实例，记录完整的 512 样本调用，跳过第一个初始化步长。逐场景配对重采样 10,000 次。相对原版 v3 的耗时变化为正表示变慢，95% 区间上界分别不得超过均值 3%、P99 5%、最坏值 10%、每秒音频耗时 3%。分析脚本退出码 0 表示计时通过，1 表示有指标未通过，2 表示数据无效。计时通过后仍需满足 [AGENTS.md](AGENTS.md) 中的全部音质条件。
+Each scenario starts with 2 warm-up runs, followed by 15 measured runs in randomized, interleaved order. Each run resets the instance and measures complete 512-sample calls, skipping the first initialization hop. For each scenario, the analysis resamples paired measurements 10,000 times. A positive timing change relative to the original v3 indicates a slowdown. The upper bound of the 95% interval must stay within 3% for the mean, 5% for P99, 10% for the worst hop, and 3% for processing time per second of audio. The analysis script exits with 0 when timing passes, 1 when a metric fails, or 2 when the data is invalid. The candidate must also satisfy all audio quality requirements in [AGENTS.md](AGENTS.md).
 
-没有录音时可单独执行电机专项。工具在内存中构造恒速、缓慢漂移两种低音重叠压力输入。此模式只测处理耗时，和六场景计时分别统计，缺少任一场景的报告都不能替代完整验收。
+If recordings are unavailable, you can run the motor-specific benchmark on its own. The tool generates two stress-test inputs in memory with overlapping low-pitched speech and a motor at either a constant or slowly drifting speed. This mode measures only processing time and reports it separately from the six-scenario benchmark. Full acceptance requires a report for every scenario.
 
 ```sh
 ./fft-v3-benchmark ./baseline/frame-mic-fft-v3.so ./frame-mic-fft-v2.so \
@@ -74,126 +74,126 @@ python3 ../../tests/fft_v3_timing.py < timing.csv > timing-ci.csv
 python3 ../../tests/fft_v3_timing.py --rotor < rotor.csv > rotor-ci.csv
 ```
 
-## 实时计算开销
+## Real-time processing cost
 
-50 和 60 Hz 两组市电基频滤波器的输入相同，递推状态独立。现在同一趟读取输入时交错计算两个基频，直接写入各自的残差缓冲区。根据每个基频的功率决定是否运行该组的高次谐波滤波器。每条谱线的时间顺序和后续相减顺序保持原样。
+The 50 and 60 Hz mains fundamental filters share the same input and maintain independent recursive states. One pass interleaves the calculations for both fundamentals and writes directly to their respective residual buffers. Each fundamental's power determines whether to run the filters for its higher harmonics. The time order for each spectral line and the subsequent subtraction order are preserved.
 
-频点置信度、局部噪声估计、维纳增益等热循环使用浮点最小值和最大值，便于 ARM64 生成向量限幅指令。保留宿主入口的非有限值检查，未开启全局快速数学选项。未改动阈值、采样窗口、延迟或增益公式。
+Hot loops for bin confidence, local noise estimation, and Wiener gain use floating-point minimum and maximum operations so ARM64 can generate vector clamping instructions. The host entry point still checks for non-finite values, and global fast-math remains disabled. The thresholds, sample window, latency, and gain formula are the same.
 
-在六个常规和两个电机场景上，逐样本比较本版与优化计算前的共享转速版。每个平台共检查 2,686,976 个输出样本。macOS 下全部相同。Linux ARM64 容器内最大绝对差 3.73 × 10⁻⁹，单场景差值的均方根最高 8.56 × 10⁻¹¹。
+The sample-by-sample comparison with the pre-optimization version that already had shared rotor-speed tracking covered six regular scenarios and two motor scenarios. Each platform checked 2,686,976 output samples. All samples matched on macOS. In the Linux ARM64 container, the maximum absolute difference was 3.73 × 10⁻⁹, and the highest root-mean-square difference for any scenario was 8.56 × 10⁻¹¹.
 
-## 共享转速与重复压制
+## Shared rotor-speed tracking and repeated attenuation
 
-三帧相位和噪声档案可以减少重复压制。在低沉人声与电机和气流同时出现时，电机基频会被人声扰动。扣除电机后，剩余谱又常被低音主导，算法对已有噪声档案的信任度会降到零。此前会出现两种错误，一种是连同人声一起压低相邻频点，另一种是放出背景。
+Phase across three frames and the noise profiles can reduce repeated attenuation. When low-pitched speech overlaps motor and airflow noise, speech can interfere with the motor fundamental. After motor subtraction, low-pitched speech often dominates the residual spectrum and can drive confidence in the existing noise profile to zero. Previously, this could suppress speech along with nearby bins or let the background through.
 
-在 `updateRotorLock` 中跟踪电机基频及二次谐波各自的三个频点。只有两条谱线稳定且互不重叠才建立跟踪，利用二次谐波的相位误差修正共享转速。数字静音或重新激活时清空绝对相位。出现以下情况时改变处理方式。
+`updateRotorLock` tracks three bins each for the motor fundamental and the second harmonic. It locks only when both spectral lines are stable and do not overlap. The second harmonic's phase error corrects the shared rotor-speed estimate. Digital silence or reactivation clears the absolute phase. Processing then adapts to the following conditions.
 
-- 低频残差明显集中时，将共享预测与已有局部预测按置信度合成，每个频点只减一次。已消除的电机谱线不再向邻近的人声频点扩展抑制范围。
-- 已确认的电机可以继续支持噪声估计，避免低音盖住背景时把全部频带放开。识别到低沉人声后收窄气流处理的频率范围。
-- 前景结束时，先撤去前景保护，等各频点重新跟踪到两条谱线后再交还电机预测。转速变化使谱线移出原来的范围时，重新捕获。相位反转、口部瞬态等会立即停用共享预测。
+- When low-frequency residual energy is strongly concentrated, the filter blends the shared and existing local predictions according to confidence and performs one subtraction per bin. Attenuation from a removed motor spectral line no longer extends into nearby speech bins.
+- A confirmed motor can continue to support the noise estimate, preventing gain from reopening across all bands when low-pitched speech masks the background. Detecting low-pitched speech narrows the frequency range of airflow processing.
+- When the foreground ends, the filter releases foreground protection first. It resumes motor prediction after the bins have reacquired both spectral lines. If a rotor-speed change moves the lines out of their original range, the tracker reacquires them. Phase reversals and mouth transients immediately disable the shared prediction.
 
-### 低沉人声与气流
+### Low-pitched speech and airflow
 
-原版 v3 来自 `fc7a9ee`，冻结 v2 来自 `fft-v2-baseline`（`6123471`）。两条基线在本轮音质对照中读数相同。下方三张电机专项表中的“共享跟踪前”是已加入谐波间增益控制、气流保护和向量化的历史候选版。工程计时另用已有共享跟踪的上版作对照。测试使用 48 kHz 单麦、20 dB 强度、活动段信噪比 −6 dB。以下除计数与相关系数外均为片段中位数，单位 dB。
+The original v3 comes from `fc7a9ee`, and the frozen v2 comes from `fft-v2-baseline` (`6123471`). Both baselines produced the same results in this round of audio quality comparisons. In the three motor-specific tables below, “Before shared tracking” refers to an earlier candidate that already included interharmonic gain control, airflow protection, and vectorization. The timing comparison uses a later build that already has shared tracking. The tests use a single microphone at 48 kHz, a strength of 20 dB, and an active-segment SNR of −6 dB. Values are clip medians in dB, except for counts and correlation coefficients.
 
-首先复测 141、188、230 Hz 电机，气流低通截止频率取 62 或 104 Hz，每种组合使用 12 个随机种子。电机运行三秒后，气流与前景同时出现两秒。模拟前景为带限气声或基频在 109 ± 6 Hz 内变化的六次谐波合成信号。本专项联合达标要求全带背景投影衰减至少 18 dB、全带前景增益绝对偏差不超过 2.5 dB。低音的 2.5 dB 是本专项的额外保护检查。
+The first retest covers motor frequencies of 141, 188, and 230 Hz and airflow low-pass cutoffs of 62 or 104 Hz, with 12 random seeds per combination. After three seconds of motor noise, airflow and foreground sound start together and last two seconds. The simulated foreground is either band-limited breath noise or a synthetic signal with six harmonics and a fundamental that varies within 109 ± 6 Hz. Passing both criteria requires at least 18 dB of full-band background projection attenuation and no more than 2.5 dB of absolute full-band foreground gain deviation. The 2.5 dB limit for low-pitched speech is an additional check in this benchmark.
 
-| 模拟指标 | 原版 v3 | 共享跟踪前 | 本版 |
+| Simulation metric | Original v3 | Before shared tracking | This version |
 |---|---:|---:|---:|
-| 低音背景衰减 | 10.34 | 10.55 | 23.61 |
-| 低音前景损失 | 4.29 | 3.16 | 1.01 |
-| 低音联合达标 | 0/72 | 0/72 | 72/72 |
-| 弱气声背景衰减 | 13.61 | 27.23 | 27.44 |
-| 弱气声前景损失 | 2.37 | 0.40 | 0.39 |
-| 弱气声联合达标 | 0/72 | 72/72 | 72/72 |
+| Background attenuation during low-pitched speech | 10.34 | 10.55 | 23.61 |
+| Low-pitched speech foreground loss | 4.29 | 3.16 | 1.01 |
+| Low-pitched speech clips passing both criteria | 0/72 | 0/72 | 72/72 |
+| Background attenuation during quiet breath | 13.61 | 27.23 | 27.44 |
+| Quiet breath foreground loss | 2.37 | 0.40 | 0.39 |
+| Quiet breath clips passing both criteria | 0/72 | 72/72 | 72/72 |
 
-按种子分组，同组配对差先取中位数，再重采样 10,000 次。低音期间的背景衰减比共享跟踪前提高 14.33 dB，95% 区间为 [13.87, 14.86]。前景偏差减少 2.26 dB [2.14, 2.42]。配对差与表中两列中位数之差不同。
+The analysis groups results by seed, takes the median of the paired differences within each group, and resamples 10,000 times. Relative to the build before shared tracking, background attenuation during low-pitched speech improved by 14.33 dB, with a 95% interval of [13.87, 14.86]. Foreground deviation decreased by 2.26 dB, with an interval of [2.14, 2.42]. These paired differences are distinct from the differences between the column medians.
 
-另在 188 Hz 电机、83 Hz 截止频率和三个种子上检查前景误差能量与停顿恢复。macOS 下低音结束 650–970 ms 后，背景 RMS 衰减从 13.89–14.41 提高到 35.03–40.77 dB。Linux ARM64 与 macOS 的随机数实现可以不同。两端都运行了同一组门槛检查。
+A separate check measured foreground error energy and pause recovery at a motor frequency of 188 Hz with an 83 Hz cutoff and three seeds. On macOS, 650–970 ms after low-pitched speech ended, background RMS attenuation improved from 13.89–14.41 to 35.03–40.77 dB. The random number implementations on Linux ARM64 and macOS can differ. Both platforms ran the same threshold checks.
 
-### 另四种转速与独立随机种子
+### Four additional motor speeds and independent random seeds
 
-使用 128.7、157.4、206.3、249.7 Hz 电机和独立随机相位。模拟低音的中心频率包括 94、103、117、125 Hz。用 12 个未参与开发的种子轮换气流带宽和低音频率。另取开发集原有的 24 段实录前景分别与四种新电机混合。实录的联合达标要求全带背景投影衰减至少 18 dB，140–9600 Hz 前景增益绝对偏差不超过耳语 0.7 dB 或弱呼吸 2.5 dB。
+This test used motor frequencies of 128.7, 157.4, 206.3, and 249.7 Hz, with independent random phases. Simulated low-pitched speech used center frequencies of 94, 103, 117, and 125 Hz. The test cycled through airflow bandwidths and voice frequencies using 12 seeds held out from development. It also mixed each of 24 existing development-set foreground recordings with each of the four new motor sounds. For recorded clips, passing both criteria requires at least 18 dB of full-band background projection attenuation and absolute foreground gain deviation in the 140–9600 Hz band of no more than 0.7 dB for whispers or 2.5 dB for quiet breathing.
 
-| 指标 | 原版 v3 | 共享跟踪前 | 本版 |
+| Metric | Original v3 | Before shared tracking | This version |
 |---|---:|---:|---:|
-| 模拟低音联合达标 | 0/48 | 0/48 | 38/48 |
-| 模拟低音背景衰减 | 9.17 | 9.87 | 20.72 |
-| 模拟低音全带 SI-SDR | −2.74 | −4.39 | 5.33 |
-| 模拟弱气声联合达标 | 0/48 | 48/48 | 48/48 |
-| 实录普通语音背景达标 | 0/20 | 0/20 | 18/20 |
-| 实录普通语音中频 SI-SDR | 4.41 | 0.02 | 9.33 |
-| 实录耳语联合达标 | 0/24 | 16/24 | 22/24 |
-| 实录弱呼吸联合达标 | 0/8 | 2/8 | 6/8 |
+| Simulated low-pitched speech clips passing both criteria | 0/48 | 0/48 | 38/48 |
+| Background attenuation during simulated low-pitched speech | 9.17 | 9.87 | 20.72 |
+| Full-band SI-SDR of simulated low-pitched speech | −2.74 | −4.39 | 5.33 |
+| Simulated quiet breath clips passing both criteria | 0/48 | 48/48 | 48/48 |
+| Recorded ordinary speech clips meeting the background attenuation threshold | 0/20 | 0/20 | 18/20 |
+| Mid-band SI-SDR of recorded ordinary speech | 4.41 | 0.02 | 9.33 |
+| Recorded whisper clips passing both criteria | 0/24 | 16/24 | 22/24 |
+| Recorded quiet breath clips passing both criteria | 0/8 | 2/8 | 6/8 |
 
-弱呼吸只有两个声源。中频偏差从 1.84 降至 1.14 dB，但全带偏差从 3.32 增至 7.85 dB，低频的保真仍有问题。耳语背景衰减从 22.93 降至 22.19 dB。这组还有 10 个模拟低音片段未达标。
+The quiet breath recordings come from only two sources. Mid-band deviation fell from 1.84 to 1.14 dB, while full-band deviation increased from 3.32 to 7.85 dB. Low-frequency fidelity remains a problem. Whisper background attenuation fell from 22.93 to 22.19 dB. In this group, 10 simulated low-pitched speech clips still failed the criteria.
 
-对两条弱呼吸参考录音做分频检查。第一条的功率有 58.07% 低于 20 Hz，79.09% 低于 70 Hz，最大谱峰在 6.33 Hz。四种转速下前景投影增益中位数为全带 −12.86 dB、80 Hz 高通后 −1.10 dB、中频 −0.76 dB。第二条仅有 1.60% 的功率低于 70 Hz，对应三项为 −1.83、−1.70、−1.59 dB。高通只用于诊断，同样处理输入参考、背景和输出。保留全带和原中频判定，不据此判断低频是否都属于噪声。
+A band-by-band check of the two quiet breath reference recordings found that the first had 58.07% of its power below 20 Hz and 79.09% below 70 Hz, with its strongest spectral peak at 6.33 Hz. Across the four motor speeds, the median foreground projection gains were −12.86 dB full-band, −1.10 dB after an 80 Hz high-pass filter, and −0.76 dB in the mid band. The second recording had only 1.60% of its power below 70 Hz, with corresponding gains of −1.83, −1.70, and −1.59 dB. The high-pass filter was used only for diagnostics and applied equally to the input reference, background, and output. The full-band and original mid-band criteria still apply. This diagnostic leaves open which low frequencies are noise.
 
-### 独立外部录音叠加模拟电机
+### Independent external recordings mixed with simulated motor noise
 
-取与开发集分开的六段设备背景，每段分别与三个耳语、三个呼吸声源混合。再加入电机谐波与低频气流。下表为同一批声源的三种转速条件，互相不独立。各行的分母为 36，数值为耳语和呼吸的联合达标数。
+The test used six recordings of device background noise outside the development set and mixed each with three whisper and three breath sources. It then added motor harmonics and low-frequency airflow. The three speed conditions below share the same sources, so the rows are statistically dependent. Each row counts how many of 36 whisper and breath clips passed both criteria.
 
-| 转速条件 | 原版 v3 | 共享跟踪前 | 本版 |
+| Rotor-speed condition | Original v3 | Before shared tracking | This version |
 |---|---:|---:|---:|
-| 恒速 | 0 | 22 | 34 |
-| 以 0.71 Hz 缓慢漂移 ±0.33 Hz | 0 | 24 | 36 |
-| 前景开始时突然增加 6 Hz | 3 | 26 | 27 |
+| Constant speed | 0 | 22 | 34 |
+| Slow drift of ±0.33 Hz at 0.71 Hz | 0 | 24 | 36 |
+| Sudden increase of 6 Hz at foreground onset | 3 | 26 | 27 |
 
-恒速组弱呼吸中频 SI-SDR 从 5.32 提到 9.13 dB，总残差衰减从 11.40 提到 15.44 dB。耳语背景投影衰减从 30.95 降至 24.32 dB，中频总残差衰减从 17.19 提至 17.50 dB。两种指标的方向可以不同，背景投影仅计与原噪声同向的成分。部分降噪余量换来了更小的前景偏差。突然变速时改善很小。以上均为离线混音，尚未在实际佩戴中验证。
+At constant speed, quiet breath mid-band SI-SDR improved from 5.32 to 9.13 dB, and total residual attenuation improved from 11.40 to 15.44 dB. For whispers, background projection attenuation fell from 30.95 to 24.32 dB, while total mid-band residual attenuation rose from 17.19 to 17.50 dB. These metrics can move in different directions because background projection measures only the component aligned with the original noise signal. The smaller foreground deviation came at the cost of some noise attenuation. The improvement with a sudden speed change was small. These results come from offline mixes and still need verification while wearing the headset.
 
-## 常规实录与静音恢复
+## Recorded audio and recovery after silence
 
-| 开发集指标 | 原版 v3 | 本版 |
+| Development-set metric | Original v3 | This version |
 |---|---:|---:|
-| PC 风扇停顿衰减 | 18.82 | 37.52 |
-| 重叠背景衰减 | 14.98 | 21.37 |
-| 重叠背景衰减至少 18 dB | 24/168 | 138/168 |
-| 耳语中频偏差 | 1.48 | 0.53 |
-| 弱呼吸中频偏差 | 6.94 | 2.38 |
-| 耳语联合达标 | 4/42 | 26/42 |
-| 弱呼吸联合达标 | 1/14 | 5/14 |
-| 普通语音中频 SI-SDR | 2.44 | 3.31 |
-| 舔唇中频 SI-SDR | 6.24 | 7.23 |
-| 吮吸中频 SI-SDR | 4.41 | 6.03 |
-| 耳语残差与包络绝对相关 | 0.621 | 0.632 |
-| 耳语中频总残差衰减 | 9.78 | 9.27 |
-| 弱呼吸中频总残差衰减 | 11.19 | 7.82 |
+| PC fan attenuation during pauses | 18.82 | 37.52 |
+| Background attenuation during foreground overlap | 14.98 | 21.37 |
+| Overlapping clips with at least 18 dB of background attenuation | 24/168 | 138/168 |
+| Whisper mid-band deviation | 1.48 | 0.53 |
+| Quiet breath mid-band deviation | 6.94 | 2.38 |
+| Whisper clips passing both criteria | 4/42 | 26/42 |
+| Quiet breath clips passing both criteria | 1/14 | 5/14 |
+| Ordinary speech mid-band SI-SDR | 2.44 | 3.31 |
+| Lip licking mid-band SI-SDR | 6.24 | 7.23 |
+| Sucking sounds mid-band SI-SDR | 4.41 | 6.03 |
+| Absolute correlation between whisper residual and envelope | 0.621 | 0.632 |
+| Total whisper mid-band residual attenuation | 9.78 | 9.27 |
+| Total quiet breath mid-band residual attenuation | 11.19 | 7.82 |
 
-这些常规指标与上一版相同。未添加模拟电机时，外部耳语和弱呼吸分别达标 9/18、7/18，外部停顿背景衰减中位数为 19.66 dB。额外的房间反射模拟为 14/36。观察 1.5 秒背景后静音四秒再同时恢复，开发集联合达标为 21/56，外部为 3/36。将观察时间延长至四秒，分别为 26/56 和 10/36。六种背景的 216 个纯噪声窗口中，恢复后 120–300 ms 衰减达到 18 dB 的有 150 个。低频气流重叠之外的短时记忆和中频总残差仍需改进。
+These regular metrics match the previous version. Without simulated motor noise, 9/18 external whisper clips and 7/18 external quiet breath clips passed. Median background attenuation during pauses in the external recordings was 19.66 dB. The additional room-reflection simulation passed 14/36. After observing 1.5 seconds of background and then four seconds of silence before background and foreground resumed together, 21/56 development-set clips and 3/36 external clips passed both criteria. Extending the initial observation to four seconds raised these counts to 26/56 and 10/36, respectively. Of 216 noise-only windows across six backgrounds, 150 reached 18 dB of attenuation 120–300 ms after resumption. Short-term noise memory beyond cases with overlapping low-frequency airflow, and total mid-band residual attenuation, still need improvement.
 
-另外试验了减弱频点平滑、缩小频带、调整维纳收缩和按邻近频点的持续功率改变保护力度。以关闭相邻频点平滑为例，开发集耳语的中频偏差从 0.53 降至 0.42 dB，但背景衰减从 21.24 降至 20.77 dB，联合达标从 26/42 降至 22/42。该改动未采用。
+Other experiments reduced bin smoothing, narrowed frequency bands, adjusted Wiener shrinkage, and varied protection according to sustained power in neighboring bins. Disabling smoothing across adjacent bins reduced development-set whisper mid-band deviation from 0.53 to 0.42 dB. It also reduced background attenuation from 21.24 to 20.77 dB and lowered the number of clips passing both criteria from 26/42 to 22/42. The current filter uses smoothing across adjacent bins.
 
-## 试用时需要留意的场景
+## Scenarios to check when trying the filter
 
-- −6 dB 实录混音中，42 个耳语片段有 13 个的首个有效 50 ms 比原版多损失 3 dB 以上。整段达标不能保证起音完整。
-- 另一个独立的低频测试使用 168 和 840 Hz 谱线，先出现气流再出现低音。9 个弱低音片段的全带前景损失中位数从 13.06 增至 36.90 dB。这个场景与上面的电机同步气流试验不同。
-- +6 dB 普通语音混音的中频 SI-SDR 从 12.59 下降至 10.94 dB。
+- In the −6 dB mixes of real recordings, 13 of 42 whisper clips lost more than 3 dB in the first active 50 ms relative to the original version. A clip can pass overall and still lose part of its onset.
+- A separate low-frequency test used 168 and 840 Hz spectral lines and started airflow before low-pitched speech. Median full-band foreground loss across 9 quiet low-pitched speech clips rose from 13.06 to 36.90 dB. This setup differs from the tests above, where airflow and foreground began together over motor noise.
+- Mid-band SI-SDR for ordinary speech mixes at +6 dB fell from 12.59 to 10.94 dB.
 
-## 工程验证与发布条件
+## Engineering validation and release criteria
 
-与上一版相比，历史用例的 6,822 个指标、舔唇相关的 456 个指标、16 个新随机种子的 3,136 个指标、外部录音的 444 个指标和反射模拟的 222 个指标逐项相同。相对原版 v3，历史评测的 2,049 组指标中，688 组改善，128 组通过非劣检验，770 组未排除超限退步，463 组样本不足。分组存在重叠。
+Compared with the previous version, results were identical for all 6,822 metrics on historical cases, 456 lip-licking metrics, 3,136 metrics across 16 new random seeds, 444 external-recording metrics, and 222 reflection-simulation metrics. Compared with the original v3, of the 2,049 metric groups in the historical evaluation, 688 improved, 128 passed the non-inferiority test, 770 could not rule out regressions beyond the limits, and 463 had insufficient samples. These categories overlap.
 
-Linux ARM64 容器通过 11 项 CTest 和 96 项 Python 测试。macOS 通过地址与未定义行为检查。macOS 与 Linux ARM64 的 WAV 工具对同一段 16 kHz 录音进行处理，0 dB 旁路与原始样本相同，20 dB 处理结果只有两个样本相差一个量化单位。
+The Linux ARM64 container passed 11 CTest tests and 96 Python tests. macOS passed AddressSanitizer and UndefinedBehaviorSanitizer checks. The macOS and Linux ARM64 WAV tools processed the same 16 kHz recording. At 0 dB, bypass matched the original samples. At 20 dB, the two outputs differed by one quantization unit in only two samples.
 
-常规计时按每个场景 15 轮的中位数，再对六个场景取中位数。单位为单步微秒。最坏一步的汇总值与全部测量的最大值分列。判定按每场景配对区间进行。
+Regular timing takes the median of 15 runs within each scenario, then the median across the six scenarios. Values are in microseconds per hop. The worst-hop summary and the maximum observed across all measurements are reported separately. Pass decisions use paired intervals for each scenario.
 
-| 平台与实现 | 平均 | P99 | 最坏一步 | 全部测量最大值 |
+| Platform and implementation | Mean | P99 | Worst hop | Maximum observed |
 |---|---:|---:|---:|---:|
-| macOS 墙钟，原版 v3 | 35.41 | 86.43 | 190.06 | 7429.58 |
-| macOS 墙钟，上一版 | 30.78 | 81.80 | 121.63 | 6360.58 |
-| macOS 墙钟，本版 | 27.92 | 71.50 | 106.60 | 30922.79 |
-| Linux ARM64 容器 LADSPA 墙钟，原版 v3 | 51.92 | 108.17 | 168.94 | 7027.21 |
-| Linux ARM64 容器 LADSPA 墙钟，本版 | 22.60 | 39.84 | 49.85 | 6672.29 |
-| Linux ARM64 容器 LADSPA 线程 CPU，上一版 | 44.23 | 91.69 | 128.88 | 752.21 |
-| Linux ARM64 容器 LADSPA 线程 CPU，本版 | 22.17 | 39.65 | 55.73 | 1462.21 |
+| macOS wall clock, original v3 | 35.41 | 86.43 | 190.06 | 7429.58 |
+| macOS wall clock, previous version | 30.78 | 81.80 | 121.63 | 6360.58 |
+| macOS wall clock, this version | 27.92 | 71.50 | 106.60 | 30922.79 |
+| Linux ARM64 container, LADSPA wall clock, original v3 | 51.92 | 108.17 | 168.94 | 7027.21 |
+| Linux ARM64 container, LADSPA wall clock, this version | 22.60 | 39.84 | 49.85 | 6672.29 |
+| Linux ARM64 container, LADSPA thread CPU, previous version | 44.23 | 91.69 | 128.88 | 752.21 |
+| Linux ARM64 container, LADSPA thread CPU, this version | 22.17 | 39.65 | 55.73 | 1462.21 |
 
-Linux ARM64 上的常规墙钟计时相对原版 v3 通过 23/24。风扇独响时最坏一步配对变化为 −42.73%，95% 区间为 [−76.12%, +74.91%]，未排除超限退步。另测线程 CPU 时间与上一版对比，六个场景的平均耗时配对降幅在 39.16% 至 53.43% 之间，24 项均通过。
+Regular Linux ARM64 wall-clock timing passed 23/24 comparisons with the original v3. For fan noise alone, the paired worst-hop change was −42.73%, with a 95% interval of [−76.12%, +74.91%]. The interval could not rule out a regression beyond the limit. In a separate comparison with the previous version, paired reductions in mean thread CPU time ranged from 39.16% to 53.43% across the six scenarios, and all 24 comparisons passed.
 
-针对风扇场景的不确定性，更换执行顺序随机种子，六个场景全部另跑 60 轮。使用原有界限，24 项通过。风扇独响最坏一步配对变化为 −62.09% [−79.88%, −50.37%]。补测中候选的全部测量最大值为 9322.12 微秒。两次结果分别报告。
+To investigate the uncertainty in fan timing, the follow-up used a different seed for run order and repeated all six scenarios for 60 runs each. All 24 comparisons passed under the original limits. The paired worst-hop change for fan noise alone was −62.09% [−79.88%, −50.37%]. The maximum observed across all candidate measurements in the follow-up was 9322.12 microseconds. The two runs are reported separately.
 
-macOS 核心算法的墙钟和线程 CPU 计时相对原版 v3分别通过 16/24、23/24。白噪声场景出现一次 30.92 ms 的墙钟耗时，超过 48 kHz 下 512 样本的 10.67 ms 预算，未剔除。另测线程 CPU 时间的最大值为 109.25 微秒，两种测量分别进行，无法由此确认长尾的成因。
+Compared with the original v3, the core algorithm on macOS passed 16/24 wall-clock comparisons and 23/24 thread CPU comparisons. The white-noise scenario included one wall-clock measurement of 30.92 ms, above the 10.67 ms budget for 512 samples at 48 kHz. The measurement was retained. The separate thread CPU measurements had a maximum of 109.25 microseconds. Because the measurements were taken separately, they cannot establish the cause of the long tail.
 
-电机专项单独计时。macOS 插桩确认，两个场景每轮的 656 帧中有 421 帧使用共享跟踪，置信权重大于 0.5。Linux ARM64 容器中，恒速、缓慢漂移场景相对原版 v3 的平均单步墙钟耗时配对变化为 −51.62% [−58.18%, −44.71%] 和 −45.91% [−55.74%, −37.16%]。墙钟和线程 CPU 时间均通过 8/8。相对上一版，电机专项线程 CPU 时间分别减少 42.77% 和 47.60%，通过 7/8。漂移电机的最坏单步时间仍未排除超限退步。
+The motor scenarios were timed separately. Instrumentation on macOS confirmed that shared tracking was active with a confidence weight above 0.5 for 421 of 656 frames per run in both scenarios. In the Linux ARM64 container, paired changes in mean wall-clock time per hop relative to the original v3 were −51.62% [−58.18%, −44.71%] at constant speed and −45.91% [−55.74%, −37.16%] with slow drift. Wall-clock and thread CPU measurements each passed 8/8 comparisons. Relative to the previous version, motor-scenario thread CPU time fell by 42.77% and 47.60%, respectively, with 7/8 comparisons passing. The worst hop with a drifting motor still could not rule out a regression beyond the limit.
 
-**尚未通过正式验收。** 目标头显无法连接，尚无真机计时。未完成与 XiphRNN 和商业系统的盲听对比。本版作为可选实验滤镜提供，不作为默认降噪方案。
+**Formal acceptance is still pending.** The target headset was unavailable, so on-device timing remains pending. Blind listening comparisons with XiphRNN and commercial systems are also pending. This version is available as an opt-in experimental filter.
