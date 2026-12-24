@@ -276,7 +276,11 @@ void parseLinks(const std::string& text, MicState& state) {
 namespace {
 struct NoiseGraph {
     NoiseRoute route = NoiseRoute::Unknown;
+    bool readable = false;
     bool preparesCapture = false;
+    bool warmRequired = false;
+    bool warmReady = false;
+    bool voiceStandby = false;
     std::set<std::string> recorders;
     std::set<std::string> frameRecorders;
     std::optional<RecordingRoute> recordingRoute;
@@ -310,7 +314,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             hasSource |= filterMode(node.name) == mode && endsWith(node.name, "_source");
         }
     }
-    if (recorderId.empty() && (!hasCapture || !hasSource)) {
+    if (recorderId.empty() && mode != NoiseMode::Off && mode != NoiseMode::Valve && (!hasCapture || !hasSource)) {
         graph.route = NoiseRoute::Unavailable;
         return graph;
     }
@@ -462,7 +466,12 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     bool deferred = false;
     bool preparesCapture = false;
     bool warmRequested = false;
+    bool keepWarm = false;
+    bool internalDefault = false;
+    std::string epoch;
     std::string flowingProbe;
+    std::string probeEpoch;
+    bool voiceStandby = false;
     for (const JsonValue& object : root.items) {
         const JsonValue* id = object.get("id");
         const JsonValue* type = object.get("type");
@@ -471,7 +480,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
             const JsonValue* props = object.get("props");
             const JsonValue* name = props ? props->get("metadata.name") : nullptr;
             const JsonValue* entries = object.get("metadata");
-            if (!name || !entries || (name->text != "sm-settings" && name->text != "filters")) continue;
+            if (!name || !entries) continue;
             const std::string selection = std::to_string(static_cast<int>(mode));
             for (const JsonValue& entry : entries->items) {
                 const JsonValue* subject = entry.get("subject");
@@ -480,8 +489,18 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
                 if (!subject || !subject->isNumber() || subject->number != 0 || !key || !value) continue;
                 if (name->text == "sm-settings" && key->text == kNoiseDeferredKey &&
                     (value->isNumber() || value->isString()) && value->text == selection) deferred = true;
+                if (name->text == "sm-settings" && key->text == "frame-mic.keep-warm") {
+                    keepWarm = value->boolean || value->text == "true";
+                }
+                if (name->text == "default" && key->text == "default.audio.source") {
+                    const JsonValue* source = value->get("name");
+                    internalDefault = source && source->text == kBuiltinLoopbackDevice;
+                }
                 if (name->text == "filters" && key->text == "frame-mic.capture-warm" &&
                     (value->boolean || value->text == "true")) warmRequested = true;
+                if (name->text == "filters" && key->text == "frame-mic.capture-epoch" && value->isString()) {
+                    epoch = value->text;
+                }
             }
         }
         const JsonValue* info = object.get("info");
@@ -506,9 +525,14 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
             const JsonValue* health = props->get("frame-mic.capture-health");
             if (warm && (warm->boolean || warm->text == "true") && health && health->text == "flowing") {
                 flowingProbe = id->text;
+                const JsonValue* confirmed = props->get("frame-mic.capture-epoch");
+                probeEpoch = confirmed && confirmed->isString() ? confirmed->text : "";
             }
         }
-        const bool recorder = mediaClass && mediaClass->text == "Stream/Input/Audio" &&
+        const JsonValue* standby = props->get("frame-mic.voice-standby");
+        const bool voiceStandbyNode = standby && (standby->boolean || standby->text == "true");
+        voiceStandby |= voiceStandbyNode && name->text == "frame-mic-tuner-record";
+        const bool recorder = !voiceStandbyNode && mediaClass && mediaClass->text == "Stream/Input/Audio" &&
                               !(virtualNode && (virtualNode->boolean || virtualNode->text == "true"));
         const std::string identity = serial ? kSerialIdentityPrefix + serial->text : id->text;
         const bool available = !state || state->text != "error";
@@ -519,6 +543,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     }
 
     std::vector<NoiseRouteLink> links;
+    std::set<std::string> activeLinkSerials;
     for (const JsonValue& object : root.items) {
         const JsonValue* type = object.get("type");
         const JsonValue* info = object.get("info");
@@ -528,17 +553,43 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         const JsonValue* output = info->get("output-node-id");
         if (!state || !input || !output) continue;
         links.push_back({output->text, input->text, state->text == "active", state->text == "paused"});
+        const JsonValue* props = info->get("props");
+        const JsonValue* serial = props ? props->get("object.serial") : nullptr;
+        if (!serial) serial = object.get("id");
+        if (links.back().active && serial) activeLinkSerials.insert(serial->text);
     }
-    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId, !warmRequested);
+    const bool warmRequired = epoch.empty() ? warmRequested || (keepWarm && internalDefault) : epoch != "disabled";
+    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId, !warmRequired);
+    graph.readable = true;
     graph.preparesCapture = preparesCapture;
-    if (graph.route == NoiseRoute::Prepared && warmRequested) {
-        const bool flow = !flowingProbe.empty() && std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
+    graph.warmRequired = warmRequired;
+    graph.voiceStandby = voiceStandby;
+    if (warmRequired && warmRequested && !flowingProbe.empty()) {
+        const bool flow = std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
             const auto source = nodes.find(link.output);
             return link.active && link.input == flowingProbe && source != nodes.end() &&
                    source->second.name == kBuiltinLoopbackDevice;
         });
-        if (!flow) graph.route = NoiseRoute::Idle;
+        if (epoch.empty()) {
+            // A previous tracker can still report a flowing probe during an upgrade.
+            graph.warmReady = flow && (graph.route == NoiseRoute::Prepared || graph.route == NoiseRoute::Active);
+        } else if (flow && epoch == probeEpoch) {
+            // The tracker includes mode, generation and the active link serials.
+            const std::string prefix = std::to_string(static_cast<int>(mode)) + "/";
+            if (startsWith(epoch, prefix)) {
+                const size_t serialStart = epoch.find('/', prefix.size());
+                graph.warmReady = serialStart != std::string::npos && serialStart + 1 < epoch.size();
+                size_t start = serialStart + 1;
+                while (graph.warmReady && start < epoch.size()) {
+                    const size_t end = epoch.find(',', start);
+                    graph.warmReady = activeLinkSerials.count(epoch.substr(start, end - start)) != 0;
+                    if (end == std::string::npos) break;
+                    start = end + 1;
+                }
+            }
+        }
     }
+    if (graph.route == NoiseRoute::Prepared && warmRequired && !graph.warmReady) graph.route = NoiseRoute::Idle;
     if (deferred && graph.route != NoiseRoute::Unavailable) graph.route = NoiseRoute::Deferred;
     return graph;
 }
@@ -875,8 +926,15 @@ MicState readMicState(bool withAutostart) {
     state.muteKnown = readMute(state.muted);
 
     state.nsParams = readNsParams();
-    if (checksNoiseRoute(state.noiseMode()) && state.noiseRoute != NoiseRoute::Deferred) {
-        state.noiseRoute = readNoiseGraph(state.noiseMode()).route;
+    if (state.hasNoiseSelector) {
+        const NoiseGraph graph = readNoiseGraph(state.noiseMode());
+        if (checksNoiseRoute(state.noiseMode()) && state.noiseRoute != NoiseRoute::Deferred) state.noiseRoute = graph.route;
+        state.captureWarmRequired = !graph.readable || graph.warmRequired;
+        state.captureWarmReady = graph.warmReady;
+        if (graph.voiceStandby) {
+            state.users.erase(std::remove(state.users.begin(), state.users.end(), "frame-mic-tuner-record"), state.users.end());
+            state.inUse = state.linksKnown && !state.users.empty();
+        }
     }
     if (state.noiseMode() != NoiseMode::XiphRnn) {
         state.steadyParams = readSteadyParams(state.noiseMode());
@@ -926,6 +984,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
            a.noiseSelection == b.noiseSelection && a.hasNoiseDeferral == b.hasNoiseDeferral &&
            a.noiseModeMax == b.noiseModeMax && a.noiseTrialMax == b.noiseTrialMax &&
            a.noiseRoute == b.noiseRoute && a.pendingNoiseOutput == b.pendingNoiseOutput &&
+           a.captureWarmRequired == b.captureWarmRequired && a.captureWarmReady == b.captureWarmReady &&
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
            a.muted == b.muted && a.autostart == b.autostart && sameNs && a.nsApplied == b.nsApplied && sameSteady && sameGain &&
            a.devices == b.devices && a.readError == b.readError && a.writeError == b.writeError &&
@@ -1266,13 +1325,14 @@ bool saveNoiseSelection(int selection) {
 
 NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before, bool requirePrepared) {
     using namespace std::chrono;
-    const auto deadline = steady_clock::now() + milliseconds(750);
+    const auto deadline = steady_clock::now() + milliseconds(requirePrepared ? 1800 : 750);
     NoiseRoute route;
     do {
         const NoiseGraph now = readNoiseGraph(mode);
         route = now.route;
-        if (route == NoiseRoute::Active || route == NoiseRoute::Prepared || route == NoiseRoute::Unavailable ||
-            route == NoiseRoute::Deferred) return route;
+        if (route == NoiseRoute::Unavailable || route == NoiseRoute::Deferred) return route;
+        if ((route == NoiseRoute::Active || route == NoiseRoute::Prepared) &&
+            (!requirePrepared || !now.warmRequired || now.warmReady)) return route;
         if (route == NoiseRoute::Idle && !requirePrepared) {
             // A route can look idle while the previous Frame recorders are
             // still alive and waiting for their links to return.
@@ -1297,6 +1357,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     if (!previous) return MicError::WriteNs;
     // A background profile refresh must not restart a capture using the tracker's fallback.
     if (onlyIfChanged && previous->current == selection && previous->saved == selection) return MicError::None;
+    const bool verifyPreparation = before.preparesCapture || before.warmRequired;
 
     const auto verifyRoute = [&](bool requirePrepared) {
         const NoiseRoute route = waitForNoiseRoute(mode, before, requirePrepared);
@@ -1307,7 +1368,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     };
     const CommandResult set = withTrial ? runCommand({"wpctl", "settings", kNoiseTrialKey, std::to_string(selection)})
                                        : setNoiseSelection(selection);
-    MicError routeError = set.ok() ? verifyRoute(!withTrial && before.preparesCapture) : MicError::WriteNs;
+    MicError routeError = set.ok() ? verifyRoute(!withTrial && verifyPreparation) : MicError::WriteNs;
     auto actual = readNoiseSelection();
     if (!actual) actual = readNoiseSelection();
     bool attemptedCommit = !withTrial;
@@ -1326,7 +1387,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
         }
         if (ownsTrial) runCommand({"wpctl", "settings", kNoiseTrialKey, "0"});
         if (!attemptedCommit) return routeError;
-        if (routeError == MicError::None && before.preparesCapture && actual && actual->current == selection) {
+        if (routeError == MicError::None && verifyPreparation && actual && actual->current == selection) {
             routeError = verifyRoute(true);
         }
     }
@@ -1345,7 +1406,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
         actual = readNoiseSelection();
         if (actual && actual->current == previous->current) {
             const auto restoredMode = static_cast<NoiseMode>(previous->current);
-            if (before.preparesCapture && checksNoiseRoute(restoredMode)) waitForNoiseRoute(restoredMode, before, true);
+            if (verifyPreparation && checksNoiseRoute(restoredMode)) waitForNoiseRoute(restoredMode, before, true);
             return routeError == MicError::None ? MicError::WriteNs : routeError;
         }
     }

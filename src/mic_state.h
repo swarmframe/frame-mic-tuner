@@ -173,6 +173,9 @@ struct MicState {
     std::optional<int> noiseTrialMax;
     int noiseSelection = 0;
     NoiseRoute noiseRoute = NoiseRoute::Unknown;
+    bool captureWarmRequired = false;
+    bool captureWarmReady = false;
+    bool readyForVoiceCheck() const { return loaded && (!captureWarmRequired || captureWarmReady); }
     std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.
     NoiseMode noiseMode() const {
         return noiseSelection > 0 ? static_cast<NoiseMode>(noiseSelection) : noiseModeOf(ns, steadyKnown && steady);

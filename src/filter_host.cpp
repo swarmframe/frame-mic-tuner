@@ -4,6 +4,7 @@
 
 #include <sys/prctl.h>
 
+#include <array>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -14,9 +15,11 @@ namespace {
 
 constexpr char kHealthKey[] = "frame-mic.capture-health";
 constexpr char kWarmKey[] = "frame-mic.capture-warm";
+constexpr char kEpochKey[] = "frame-mic.capture-epoch";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
 constexpr unsigned kStallChecks = 4;
+using CaptureEpoch = std::array<char, 1024>;
 
 struct CaptureHealth {
     pw_stream* stream = nullptr;
@@ -25,12 +28,16 @@ struct CaptureHealth {
     unsigned stalled = 0;
     std::string_view health = "waiting";
     bool flowing = false;
+    CaptureEpoch requestedEpoch {}, publishedEpoch {};
 
-    void check() {
+    void check(const CaptureEpoch& epoch) {
         const unsigned current = buffers.load(std::memory_order_relaxed);
+        const bool advanced = current != lastBuffers;
+        const bool epochChanged = epoch != requestedEpoch;
+        requestedEpoch = epoch;
         const char* next = "waiting";
         if (pw_stream_get_state(stream, nullptr) == PW_STREAM_STATE_STREAMING) {
-            if (current != lastBuffers) {
+            if (advanced) {
                 stalled = 0;
                 flowing = true;
             } else if (stalled < kStallChecks) {
@@ -42,10 +49,19 @@ struct CaptureHealth {
             flowing = false;
         }
         lastBuffers = current;
-        if (next == health) return;
-        const spa_dict_item props[] = {{kHealthKey, next}};
+        CaptureEpoch confirmed {};
+        if (std::string_view(next) == "flowing" && !epochChanged && requestedEpoch[0] != '\0') {
+            // A new epoch needs a buffer after the timer sampled its baseline.
+            // Keep the acknowledgement through short gaps once that buffer arrived.
+            if (advanced || publishedEpoch == requestedEpoch) confirmed = requestedEpoch;
+        }
+        if (next == health && confirmed == publishedEpoch) return;
+        const spa_dict_item props[] = {{kHealthKey, next}, {kEpochKey, confirmed.data()}};
         const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
-        if (pw_stream_update_properties(stream, &dict) >= 0) health = next;
+        if (pw_stream_update_properties(stream, &dict) >= 0) {
+            health = next;
+            publishedEpoch = confirmed;
+        }
     }
 };
 
@@ -107,6 +123,7 @@ struct CaptureProbe {
     bool requestedWarm = false;
     bool runningWarm = false;
     unsigned retryDelay = 0;
+    CaptureEpoch requestedEpoch {};
 
     explicit CaptureProbe(pw_core* connection)
         : core(connection), registry(pw_core_get_registry(core, PW_VERSION_REGISTRY, 0)) {
@@ -144,8 +161,17 @@ struct CaptureProbe {
         static const pw_metadata_events events = {
             PW_VERSION_METADATA_EVENTS,
             [](void* data, uint32_t subject, const char* key, const char*, const char* value) -> int {
-                if (subject == PW_ID_CORE && (!key || std::string_view(key) == kWarmKey)) {
-                    static_cast<CaptureProbe*>(data)->requestedWarm = key && value && std::string_view(value) == "true";
+                if (subject != PW_ID_CORE) return 0;
+                auto& probe = *static_cast<CaptureProbe*>(data);
+                if (!key || std::string_view(key) == kWarmKey) {
+                    probe.requestedWarm = key && value && std::string_view(value) == "true";
+                }
+                if (!key || std::string_view(key) == kEpochKey) {
+                    probe.requestedEpoch = {};
+                    const std::string_view epoch = value ? value : "";
+                    if (key && epoch.find('/') != std::string_view::npos && epoch.size() < probe.requestedEpoch.size()) {
+                        epoch.copy(probe.requestedEpoch.data(), epoch.size());
+                    }
                 }
                 return 0;
             },
@@ -160,6 +186,7 @@ struct CaptureProbe {
         filters = nullptr;
         filtersId = PW_ID_ANY;
         requestedWarm = false;
+        requestedEpoch = {};
     }
 
     void update() {
@@ -174,6 +201,7 @@ struct CaptureProbe {
             health.lastBuffers = health.stalled = 0;
             health.health = "waiting";
             health.flowing = false;
+            health.requestedEpoch = health.publishedEpoch = {};
             runningWarm = requestedWarm;
             retryDelay = 2000 / kCheckMs;
             if (!connectHealthProbe(core, health, streamListener, runningWarm)) {
@@ -182,7 +210,7 @@ struct CaptureProbe {
             }
         }
         if (retryDelay) --retryDelay;
-        health.check();
+        health.check(runningWarm ? requestedEpoch : CaptureEpoch{});
     }
 };
 

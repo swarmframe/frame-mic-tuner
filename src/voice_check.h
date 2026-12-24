@@ -78,7 +78,7 @@ struct VoiceView {
 
 /**
  * 録音・再生・履歴をまとめたもの。メインスレッドから呼ぶ。
- * PipeWire のスレッドとストリームは録音か再生を始めたときに作り、shutdown() で片付ける
+ * PipeWire のスレッドとストリームは録音の準備か再生を始めたときに作り、shutdown() で片付ける
  * （パネルを閉じている間は何も作らない）。
  */
 class VoiceCheck {
@@ -87,6 +87,10 @@ public:
     ~VoiceCheck();
     VoiceCheck(const VoiceCheck&) = delete;
     VoiceCheck& operator=(const VoiceCheck&) = delete;
+
+    /** Prepare the stream and its recording buffer before enabling Record. */
+    bool prepareRecording(const MicState& settings);
+    void cancelPreparation();
 
     /**
      * 録音を始める（再生中なら止める）。既定の入力につなぐ。node.virtual は付けない
@@ -164,6 +168,11 @@ private:
     // process runs on the data loop. Publish buffers before activating the
     // stream and retain them until PipeWire has destroyed the stream.
     std::atomic<pw_stream*> recordStream_ {nullptr};
+    std::atomic<pw_stream*> standbyRecordStream_ {nullptr};
+    std::atomic<bool> standbyHasPcm_ {false};
+    bool standbyRunning_ = false;
+    std::string standbySourceName_;
+    double nextRecordPrepare_ = 0.0;
     std::vector<int16_t> recordBuffer_;
     std::atomic<size_t> recordFrames_ {0};
     size_t lastRecordFrames_ = 0;
@@ -190,6 +199,7 @@ private:
      * @return 使えるなら true
      */
     bool ensureLoop();
+    void destroyStandbyRecording();  // Called with the control loop locked.
 
     void finishRecording(const char* reason, bool failed);
     void finishPlayback(const char* reason, bool failed);

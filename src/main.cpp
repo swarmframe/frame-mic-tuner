@@ -1244,10 +1244,17 @@ void printFilterMetadata(const char* when) {
  * @return 終了コード
  */
 int runTestRecord(const Options& options) {
-    const MicState settings = readMicState(false);
+    MicState settings = readMicState(false);
+    VoiceCheck voice;
+    const double deadline = nowSeconds() + 5.0;
+    while (!gStopRequested && nowSeconds() < deadline) {
+        if (voice.prepareRecording(settings)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        settings = readMicState(false);
+    }
+    if (gStopRequested) return 1;
     std::printf("録ったときの設定: %s\n", describeChain(settings).c_str());
     printFilterMetadata("録音前");
-    VoiceCheck voice;
     if (!voice.startRecording(settings)) {
         std::printf("録音を始められませんでした\n");
         return 1;
@@ -1591,7 +1598,8 @@ int runSelfTest() {
             {"id":5,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_xiphrnn_capture","media.class":"Stream/Input/Audio","node.virtual":true}}},
             {"id":6,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"frame_mic_xiphrnn_source"}}})json";
         const auto link = [](int from, int to, const char* state = "active") {
-            return ",{\"type\":\"PipeWire:Interface:Link\",\"info\":{\"output-node-id\":" + std::to_string(from) +
+            return ",{\"id\":" + std::to_string(from * 100 + to) +
+                   ",\"type\":\"PipeWire:Interface:Link\",\"info\":{\"output-node-id\":" + std::to_string(from) +
                    ",\"input-node-id\":" + std::to_string(to) + ",\"state\":\"" + state + "\"}}";
         };
         const std::string graph = "[" + nodes + filter;
@@ -1616,11 +1624,31 @@ int runSelfTest() {
             "frame-mic.capture-warm":true,"frame-mic.capture-health":"flowing"}}})json";
         expect("XiphRNN: flowing PCM from the public mic confirms a warm route without a recorder",
                parseNoiseRoute(NoiseMode::XiphRnn, warmPath + warmProbe + link(3, 11) + "]") == NoiseRoute::Prepared);
+        expect("Noise off: an older warm tracker can confirm its raw path without custom modules",
+               parseNoiseRoute(NoiseMode::Off, "[" + nodes + warmPolicy + warmProbe + link(1, 2) + link(3, 11) + "]") ==
+                   NoiseRoute::Prepared);
         expect("XiphRNN: a warm route needs active upstream links",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + warmPolicy + warmProbe + link(1, 5, "paused") +
                    link(6, 2) + link(3, 11) + "]") == NoiseRoute::Idle);
         expect("XiphRNN: PCM from a disconnected probe does not confirm the warm route",
                parseNoiseRoute(NoiseMode::XiphRnn, warmPath + warmProbe + "]") == NoiseRoute::Idle);
+        const auto certifiedWarmPath = [&](const std::string& epoch, const std::string& acknowledgement,
+                                           const char* upstreamState = "active") {
+            std::string policy = warmPolicy;
+            policy.insert(policy.rfind(']'), ",{\"subject\":0,\"key\":\"frame-mic.capture-epoch\",\"value\":\"" + epoch + "\"}");
+            std::string probe = warmProbe;
+            probe.insert(probe.find("}}}"), ",\"frame-mic.capture-epoch\":\"" + acknowledgement + "\"");
+            return graph + policy + probe + link(1, 5, upstreamState) + link(6, 2) + link(3, 11) + "]";
+        };
+        const std::string epoch = "5/2/105,311,602";
+        expect("XiphRNN: current links need an acknowledgement from the same epoch",
+               parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath(epoch, epoch)) == NoiseRoute::Prepared &&
+               parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath(epoch, "5/1/105,311,602")) == NoiseRoute::Idle &&
+               parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath("pending", epoch)) == NoiseRoute::Idle);
+        const std::string replaced = "5/2/106,311,602";
+        expect("XiphRNN: even an acknowledged epoch expires when a link is replaced or stops",
+               parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath(replaced, replaced)) == NoiseRoute::Idle &&
+               parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath(epoch, epoch, "paused")) == NoiseRoute::Idle);
         expect("XiphRNN: a broken link never confirms an idle mode switch",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 2, "error") + "]") ==
                    NoiseRoute::Idle);
@@ -2536,7 +2564,12 @@ int runOverlay(const Options& options) {
     // 出口ごとの設定が読めたら、そちら（OutputSync が今の出口の設定をかける）が優先する
     if (config.hasNsParams) worker.setDesiredNsParams(config.nsVad, config.nsGrace);
     // 音の出口ごとの設定: 起動したとき・出口が変わったときに、その出口の覚えた設定をかける（パネルを閉じていても）
-    OutputSync outputSync([&worker](const MicCommand& command) { return worker.request(command); });
+    uint64_t captureSettingsTicket = 0;
+    OutputSync outputSync([&](const MicCommand& command) {
+        const uint64_t ticket = worker.request(command);
+        captureSettingsTicket = std::max(captureSettingsTicket, ticket);
+        return ticket;
+    });
     /**
      * 設定ファイルに保存する（失敗はログだけ）。
      */
@@ -2600,8 +2633,10 @@ int runOverlay(const Options& options) {
     diagnosticLog(LOG_NOTICE, "event=overlay.connect outcome=connected");
     MicState state;
     uint64_t drawnVersion = worker.snapshot(state);
-    uint64_t captureSettingsTicket = 0;
-    const auto recordWaiting = [&] { return state.writesDone < captureSettingsTicket; };
+    bool recordPrepared = false;
+    bool debugRecordPending = false;
+    const auto recordRouteReady = [&] { return state.writesDone >= captureSettingsTicket && state.readyForVoiceCheck(); };
+    const auto recordWaiting = [&] { return !recordPrepared || !recordRouteReady(); };
     if (outputSync.update(state, config, todayText())) saveNow();  // ワーカーが SteamVR を待つ間に読み終えていたとき
     /**
      * 今の状態からパネルに渡すものを作る。
@@ -2862,7 +2897,7 @@ int runOverlay(const Options& options) {
         }
         std::fprintf(stderr, "[操作] %s: %s（ノード %s・id %d）\n", output ? "ここから音を出す" : "このマイクを使う",
                      endpoint->name.c_str(), endpoint->nodeName.c_str(), endpoint->nodeId);
-        worker.request(MicCommand::setDefault(output, *endpoint));
+        captureSettingsTicket = std::max(captureSettingsTicket, worker.request(MicCommand::setDefault(output, *endpoint)));
     };
     const auto panelIsVisible = [&] { return vr.panelVisible(); };
     /**
@@ -3028,6 +3063,7 @@ int runOverlay(const Options& options) {
     const auto closePanel = [&] {
         if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
         voice.shutdown();
+        recordPrepared = debugRecordPending = false;
         finishAnyDrag();
         panel.pointerLeave();
         panel.resetView();
@@ -3100,11 +3136,18 @@ int runOverlay(const Options& options) {
 
         // Refresh controls while visible. Default-device changes also wake the worker while hidden.
         worker.setActive(visible);
-        if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden) && vr.panelVisible()) {
+        dirty |= voice.update();
+        const bool prepareVoice = visible && recordRouteReady();
+        if (!prepareVoice) voice.cancelPreparation();
+        const bool prepared = prepareVoice && voice.prepareRecording(state);
+        if (prepared != recordPrepared) dirty = true;
+        recordPrepared = prepared;
+        if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden)) debugRecordPending = true;
+        if (debugRecordPending && !recordWaiting() && vr.panelVisible()) {
+            debugRecordPending = false;
             std::fprintf(stderr, "[声] 確認用: パネルが開いたので録音を始めます\n");
             voice.startRecording(state, config.tab == PanelTab::Quick, panelIsVisible);
         }
-        dirty |= voice.update();
 
         for (const PointerInput& input : events.pointer) {
             if (!visible || userQuit) break;

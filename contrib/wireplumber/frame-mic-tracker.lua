@@ -10,7 +10,7 @@
 --     wpctl settings --save frame-mic.echo-cancel false       # エコー除去を切る（すぐ反映・再起動後も残る）
 --     wpctl settings --save frame-mic.noise-suppression true  # ノイズ除去を入れる
 --     wpctl settings --save frame-mic.auto-gain false         # エコー除去の自動音量調整を切る
---   設定を変えると、使用中のマイクにもその場で反映する（PipeWire の再起動は要らない）
+--   PipeWire の再起動は要らない。常時ウォーム時、録音中のノイズ除去モードの変更はアイドルまで待つ。
 -- - エコー除去は、出力によらず本体（echo_cancel_*）だけを使い、予備（echo_cancel_fallback_*、SteamOS 20261015 から）は
 --   使わない。Valve は Frame のスピーカー以外の出力で予備を使い、その消す音の側を今の出力の手前に入れるが、
 --   USB-C のドングルではそこから出力へのつながりが動き出せず、音が全部出なくなった（0.3.4）。予備のマイクの側だけを
@@ -67,6 +67,7 @@ local OWN_EC_FILTER = "frame-mic-tuner-ec-source"
 local ECHO_KEY = "frame-mic.echo-cancel"
 local GAIN_KEY = "frame-mic.auto-gain"
 local WARM_KEY = "frame-mic.capture-warm"
+local EPOCH_KEY = "frame-mic.capture-epoch"
 
 local state = {
   stream_count = 0,
@@ -78,7 +79,6 @@ local tracker_ready = false
 local ready_metadata
 local policy_generation = 0
 local managers_ready = false
-local route_ready = false
 local route_timer = false
 local route_plan = nil
 local route_failures = 0
@@ -87,6 +87,10 @@ local paused_checks = 0
 local idle_checks = 0
 local idle_retry = false
 local warm_fault = false
+local warm_wait_checks, warm_retry_checks, warm_retry_delay = 0, 0, 8
+local warm_signature, warm_generation = nil, 0
+local route_tick = 0
+local recorder_started = {}
 local microphone_generation
 local stalled_checks = 0
 local muted_checks = 0
@@ -106,6 +110,12 @@ local echo_enabled
 local missing_ec_node, missing_noise_node
 local diagnosed_route
 local bypass_checks = 0
+
+local function set_warm_epoch (metadata, value)
+  if metadata and metadata:find (0, EPOCH_KEY) ~= value then
+    metadata:set (0, EPOCH_KEY, "Spa:String", value)
+  end
+end
 
 -- フィルターのノード（Valve の設定で steamos.mic_filter = true が付いているもの）
 local filters_om = ObjectManager {
@@ -268,6 +278,7 @@ local function recording_routes (defaults)
     local id, name = props and props ["object.id"], props and props ["node.name"]
     if id and name then
       local recorder = props ["media.class"] == "Stream/Input/Audio" and props ["node.virtual"] ~= "true"
+          and props ["frame-mic.voice-standby"] ~= "true"
       local entry = { name = name, group = props ["node.link-group"], id = id,
         serial = props ["object.serial"] or id,
         recorder = recorder,
@@ -291,7 +302,8 @@ local function recording_routes (defaults)
     local input, output = props and props ["link.input.node"], props and props ["link.output.node"]
     if input and output then
       local incoming = inputs[input] or {}
-      incoming[#incoming + 1] = { source = nodes[output], active = link.state == "active" }
+      incoming[#incoming + 1] = { source = nodes[output], active = link.state == "active",
+        serial = props["object.serial"] or props["object.id"] }
       inputs[input] = incoming
       -- The reference link is allowed to be paused while the speakers are quiet.
       if nodes[output] and nodes[output].name == OWN_EC_PLAYBACK then
@@ -301,8 +313,12 @@ local function recording_routes (defaults)
   end
 
   local monitored, current, monitors_loopback, monitors_other_frame = {}, {}, false, false
+  local pending, started = false, {}
   for id, node in pairs (nodes) do
-    if node.recorder then
+    if node.recorder and (node.name ~= "frame-mic-tuner-record" or node.running) then
+      local previous = recorder_started[node.serial]
+      local since = previous and previous.running == node.running and previous.since or route_tick
+      started[node.serial] = { since = since, running = node.running }
       local incoming = inputs[id]
       local frame_inputs, active_frame, other_source, active_other = {}, false, false, false
       for _, link in ipairs (incoming or {}) do
@@ -321,6 +337,12 @@ local function recording_routes (defaults)
         end
       end
       local running = node.running
+      if not active_frame and not active_other and route_tick - since < 4 then
+        local target = by_name[node.target] or by_serial[node.target] or nodes[node.target_id]
+        local name = target and target.name or node.target
+        pending = pending or #frame_inputs > 0 or capture_for_source (name) ~= nil
+            or (not name and not node.target_id and state.source == BUILTIN_SOURCE_LOOPBACK)
+      end
       -- A paused Frame link can outlive a switch to a working external input.
       if active_frame or (not active_other and #frame_inputs > 0 and (running or frame_recorders[node.serial])) then
         current[node.serial] = true
@@ -344,27 +366,33 @@ local function recording_routes (defaults)
     end
   end
   frame_recorders = current
+  recorder_started = started
 
   -- When nobody is recording, monitor the same shared path from the warm
   -- client. It must be connected to the built-in public source to be evidence.
   local real_count = #monitored
-  local health
-  if health_probe and not monitors_other_frame then
+  local probe_input
+  if health_probe then
     local incoming = inputs[health_probe.id]
     for _, link in ipairs (incoming or {}) do
       if link.active and link.source and link.source.name == BUILTIN_SOURCE_LOOPBACK then
-        if monitors_loopback then
-          health = health_probe
-        elseif real_count == 0 and state.keep_warm and health_probe.warm then
-          monitored[1] = incoming
-          monitors_loopback = true
-          health = health_probe
-        end
+        probe_input = incoming
         break
       end
     end
   end
-  local function connected_recordings (filter_source, require_all)
+  local warm_input = probe_input and health_probe.warm and probe_input
+  local health
+  if probe_input and not monitors_other_frame then
+    if monitors_loopback then
+      health = health_probe
+    elseif real_count == 0 and state.keep_warm and warm_input then
+      monitored[1] = warm_input
+      monitors_loopback = true
+      health = health_probe
+    end
+  end
+  local function connected_recordings (filter_source, require_all, paths, signature, excluded)
     require_all = not not require_all
     local through_filter
     local function connected (incoming, filtered, depth)
@@ -372,12 +400,14 @@ local function recording_routes (defaults)
       for _, link in ipairs (incoming or {}) do
         if link.active then
           if not link.source or not through_filter (link.source, filtered, depth) then return false end
+          if signature and link.serial then signature[link.serial] = true end
           active = true
         end
       end
       return active
     end
     through_filter = function (source, filtered, depth)
+      if excluded and excluded[source.name] then return false end
       if source.name == BUILTIN_SOURCE then return filtered end
       if depth == 0 then return false end
       local capture = by_name[capture_for_source (source.name)]
@@ -387,19 +417,55 @@ local function recording_routes (defaults)
     end
     -- The filter chain is shared. A problem confined to one recorder should
     -- not replace a route that another recorder is successfully using.
-    for _, incoming in ipairs (monitored) do
+    paths = paths or monitored
+    for _, incoming in ipairs (paths) do
       local valid = connected (incoming, filter_source == nil, 8)
       if valid ~= require_all then return valid end
     end
-    return require_all or #monitored == 0
+    return require_all or #paths == 0
   end
   local loopback = by_name[BUILTIN_SOURCE_LOOPBACK]
   local muted = monitors_loopback and not monitors_other_frame and loopback and loopback.serial == muted_loopback
-  return connected_recordings, ec_playback_linked or #monitored == 0, real_count, next (current) ~= nil, health, muted, #monitored
+  return connected_recordings, ec_playback_linked or #monitored == 0, real_count, next (current) ~= nil,
+      health, muted, #monitored, warm_input, pending, health_probe
 end
 
 -- すべてのフィルターを今の状態に合わせる
 local apply_all
+local valve_noise = { ns_source = true, dsp_source = true }
+local valve_echo = { echo_cancel_source = true, dsp_source = true }
+
+local function verify_warm_route (routes, warm_input)
+  if not state.keep_warm then return end
+  local signature
+  if warm_input and not warm_fault and microphone_generation and not bypass_filters
+      and requested_noise == policy_noise and (not NS_FILTERS[requested_noise] or selected_ns) then
+    local path = { warm_input }
+    local links = {}
+    local noise = selected_ns or (requested_noise == 2 and valve_noise)
+    local excluded = {}
+    for name in pairs (ns_modes) do excluded[name] = name ~= selected_ns end
+    if requested_noise ~= 2 then
+      for name in pairs (valve_noise) do excluded[name] = true end
+    end
+    if routes (noise or nil, true, path, links, excluded) then
+      local serials = {}
+      for serial in pairs (links) do serials[#serials + 1] = serial end
+      table.sort (serials)
+      signature = table.concat (serials, ",")
+    end
+  end
+  local metadata = find_metadata ("filters")
+  if signature and signature ~= warm_signature then
+    warm_generation = warm_generation + 1
+    set_warm_epoch (metadata, ("%d/%d/%s"):format (requested_noise, warm_generation, signature))
+  elseif not signature then
+    set_warm_epoch (metadata, "pending")
+  end
+  warm_signature = signature
+  return signature ~= nil
+end
+
 local function reset_fallbacks ()
   noise_fallback, ec_fallback, bypass_filters, bypass_echo = false, false, false, false
 end
@@ -411,11 +477,13 @@ local function refresh_frame_capture ()
 end
 
 local function watch_recording_route ()
-  if state.stream_count == 0 and (not state.keep_warm or warm_fault) then
+  if state.stream_count == 0 and not state.keep_warm then
     route_timer = false
     return false
   end
-  local routes, ec_playback_linked, real_count, recording, health, muted, monitored = recording_routes (read_defaults ())
+  route_tick = route_tick + 1
+  local routes, ec_playback_linked, real_count, recording, health, muted, monitored, warm_input, pending, probe =
+      recording_routes (read_defaults ())
   local flow = health and health.status
   if not muted then muted_checks, muted_retry = 0, false end
   if recording ~= state.frame_capture then
@@ -430,13 +498,51 @@ local function watch_recording_route ()
     return true
   end
   paused_checks = 0
+  if not recording and not pending and Settings.get_int (DEFERRED_KEY) ~= 0 then
+    apply_all (false)
+    return true
+  end
+  local preferred_warm_route = verify_warm_route (routes, warm_input)
+  if state.keep_warm and warm_fault and not recording and not pending then
+    warm_retry_checks = warm_retry_checks + 1
+    if warm_retry_checks >= warm_retry_delay then
+      warm_fault = false
+      warm_retry_checks, warm_wait_checks = 0, 0
+      warm_retry_delay = math.min (warm_retry_delay * 2, 120)
+      reset_fallbacks ()
+      idle_retry = false
+      Log.notice ("frame-mic-diag event=route.retry reason=warm_capture_recovery")
+      apply_all (false)
+      return true
+    end
+  elseif recording or pending then
+    warm_retry_checks = 0
+  end
+  if state.keep_warm and microphone_generation and not warm_fault and not recording and not pending then
+    local modules_present = (not NS_FILTERS[requested_noise] or noise_pair) and (not requested_echo or ec_pair)
+    if warm_input and probe.status == "flowing" and (preferred_warm_route or not modules_present) then
+      warm_wait_checks = 0
+      if preferred_warm_route then warm_retry_delay = 8 end
+    else
+      warm_wait_checks = warm_wait_checks + 1
+      if warm_wait_checks >= 8 then
+        warm_fault = true
+        warm_wait_checks, warm_retry_checks = 0, 0
+        Log.warning ("frame-mic-diag event=route.warm_timeout action=release_warm_capture")
+        apply_all (false)
+        return true
+      end
+    end
+  else
+    warm_wait_checks = 0
+  end
   if monitored == 0 then
     route_failures, stalled_checks, idle_checks = 0, 0, 0
     return true
   end
   local ec_ok = not selected_ec or (ec_playback_linked and routes (OWN_EC_SOURCE))
   local ns_ok = not selected_ns or routes (selected_ns)
-  route_ready = ec_ok and ns_ok and routes ()
+  local route_ready = ec_ok and ns_ok and routes ()
   if not route_ready or flow ~= "flowing" then idle_checks = 0 end
   if route_ready and flow == "stalled" then
     stalled_checks = stalled_checks + 1
@@ -444,7 +550,12 @@ local function watch_recording_route ()
       -- A foreground stream can drive the selected chain by itself. With
       -- no recorder, releasing a stalled warm consumer lets the mic idle.
       if health.warm and not warm_fault then
+        if not recording and pending then
+          stalled_checks = 0
+          return true
+        end
         warm_fault = true
+        warm_wait_checks, warm_retry_checks = 0, 0
         Log.warning ("frame-mic-diag event=route.pcm_stalled action=release_warm_capture")
         apply_all ()
       elseif echo_enabled and not bypass_echo and not bypass_filters then
@@ -468,7 +579,7 @@ local function watch_recording_route ()
     local recoverable = bypass_filters or bypass_echo or (noise_fallback and noise_pair) or (ec_fallback and ec_pair)
     -- Give an idle, working fallback one chance to restore the preferred
     -- route. Quick PTT reopenings never tear it down between app streams.
-    if not recording and state.keep_warm and flow == "flowing" and recoverable and not idle_retry then
+    if not recording and not pending and state.keep_warm and flow == "flowing" and recoverable and not idle_retry then
       idle_checks = idle_checks + 1
       if idle_checks == 3 then
         idle_retry = true
@@ -497,8 +608,6 @@ local function watch_recording_route ()
     -- Only publish observations after inspecting at least one recording path.
     if real_count > 0 then
       -- Observe the stock stages without making them conditions for recovery.
-      local valve_noise = { ns_source = true, dsp_source = true }
-      local valve_echo = { echo_cancel_source = true, dsp_source = true }
       local noise_stage = selected_ns or (policy_noise == 2 and valve_noise)
       local echo_stage = selected_ec and OWN_EC_SOURCE or (echo_enabled and not bypass_echo and valve_echo)
       local function stage_status (stage)
@@ -569,15 +678,18 @@ apply_all = function (recording)
   end
   if not metadata then
     order_overrides = {}
+    warm_signature = nil
     return
   end
   local defaults = read_defaults ()
   local keep_warm = state.source == BUILTIN_SOURCE_LOOPBACK and Settings.get_boolean ("frame-mic.keep-warm")
   local was_recording = state.frame_capture
   local warmth_changed = state.keep_warm ~= keep_warm
-  if recording == nil and state.stream_count > 0 then
-    local _, _, _, in_use = recording_routes (defaults)
-    recording = in_use
+  local pending = false
+  if state.stream_count > 0 then
+    local _, _, _, in_use, _, _, _, _, starting = recording_routes (defaults)
+    if recording == nil then recording = in_use end
+    pending = keep_warm and starting
   end
   recording = not not recording
   local capture_ended = was_recording and not recording
@@ -590,7 +702,8 @@ apply_all = function (recording)
   local mode = trial and trial_mode or configured
   local previous = requested_noise or configured
   local changes_fft_v3 = mode ~= previous and (mode == FFT_V3 or previous == FFT_V3)
-  local deferred = recording and changes_fft_v3 and mode or 0
+  local changes_live_route = mode ~= previous and (changes_fft_v3 or keep_warm)
+  local deferred = (recording or pending) and changes_live_route and mode or 0
   -- Relinking a smart filter drops audio from the existing Frame recorders.
   if deferred ~= 0 then
     mode = previous
@@ -599,7 +712,7 @@ apply_all = function (recording)
     mode = configured
   elseif trial and applied_trial ~= trial_generation then
     applied_trial = trial_generation
-    if mode ~= previous or mode == configured then
+    if (not keep_warm or (not recording and not pending)) and (mode ~= previous or mode == configured) then
       reset_fallbacks ()
     end
   end
@@ -610,7 +723,11 @@ apply_all = function (recording)
   local echo = Settings.get_boolean (ECHO_KEY)
   local ec = echo and Settings.get_boolean (GAIN_KEY) == false
   local selection_changed = mode ~= requested_noise or echo ~= echo_enabled or ec ~= requested_echo
-  if warmth_changed or selection_changed then warm_fault = false end
+  if warmth_changed or selection_changed then
+    warm_fault = false
+    warm_wait_checks, warm_retry_checks = 0, 0
+    warm_retry_delay = 8
+  end
   if (capture_ended and (not keep_warm or warm_fault)) or (warmth_changed and not recording) or selection_changed then
     reset_fallbacks ()
     idle_checks, idle_retry = 0, false
@@ -645,20 +762,21 @@ apply_all = function (recording)
     frame_recorders = {}
     diagnosed_route = nil
     paused_checks = 0
-    if (ec_pair and ec_pair ~= previous_ec) or (noise_pair and noise_pair ~= previous_noise) then
+    if not pending and ((ec_pair and ec_pair ~= previous_ec) or (noise_pair and noise_pair ~= previous_noise)) then
       reset_fallbacks ()
       idle_checks, idle_retry = 0, false
       warm_fault = false
     end
-  else
+  end
+  if recording or pending then
     ec_fallback = ec_fallback or (ec and not ec_pair)
     noise_fallback = noise_fallback or (filter ~= nil and not noise_pair)
   end
-  -- Wait for the selected modules to register before starting the warm path.
+  -- Keep the device running while optional modules register. Only the fully
+  -- selected route can publish readiness.
   local can_warm = keep_warm and microphone and not warm_fault
-      and (not filter or noise_pair or noise_fallback) and (not ec or ec_pair or ec_fallback)
   local processing = recording or can_warm
-  if filter and (noise_fallback or (not keep_warm and not noise_pair)) then mode = 2 end
+  if filter and (noise_fallback or not noise_pair) then mode = 2 end
   policy_noise = mode
   selected_ec = not bypass_filters and not bypass_echo and ec_pair and not ec_fallback
   selected_ns = not bypass_filters and noise_pair and NS_FILTERS[mode] and NS_FILTERS[mode].source or nil
@@ -681,13 +799,15 @@ apply_all = function (recording)
   local plan = table.concat ({ tostring(selected_ec and ec_pair or false),
     tostring(selected_ns and noise_pair or false), tostring(mode), tostring(bypass_filters),
     tostring(echo and not bypass_echo), tostring(not not can_warm) }, "/")
-  if plan ~= route_plan or (capture_ended and not keep_warm) or warmth_changed then
-    route_plan, route_failures, route_ready = plan, 0, false
+  if plan ~= route_plan or (capture_ended and not keep_warm) or warmth_changed or metadata:find (0, EPOCH_KEY) == nil then
+    route_plan, route_failures = plan, 0
     stalled_checks = 0
     bypass_checks = 0
     idle_checks = 0
+    warm_signature = nil
+    set_warm_epoch (metadata, keep_warm and "pending" or "disabled")
   end
-  if (state.stream_count > 0 or can_warm) and not route_timer then
+  if (state.stream_count > 0 or keep_warm) and not route_timer then
     route_timer = true
     Core.timeout_add (250, watch_recording_route)
   end
@@ -731,12 +851,11 @@ apply_all = function (recording)
   if metadata:find (0, WARM_KEY) ~= warm_value then
     metadata:set (0, WARM_KEY, "Spa:String:JSON", warm_value)
   end
-  if has_capture_filter and (not recording or route_ready) then
+  if has_capture_filter then
     -- PipeWire と同期してから、書いた値をノードごとに読み返す。
     local generation = policy_generation
     Core.sync (function (error)
-      if error or tracker_ready or generation ~= policy_generation or find_metadata ("filters") ~= metadata or
-          (state.frame_capture and not route_ready) then return end
+      if error or tracker_ready or generation ~= policy_generation or find_metadata ("filters") ~= metadata then return end
       for node_id, disabled in pairs (expected) do
         if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
       end

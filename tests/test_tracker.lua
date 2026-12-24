@@ -128,8 +128,11 @@ local function add_node (name, class, group, is_filter, target)
   if is_filter then filters:add (ids[name], node) end
   if class == "Stream/Input/Audio" then streams:add (ids[name], node) end
 end
+local link_serial = 0
 local function link (from, to, state, key)
-  links:add (key or to, { ["global-properties"] = { ["link.input.node"] = ids[to], ["link.output.node"] = ids[from] },
+  link_serial = link_serial + 1
+  links:add (key or to, { ["global-properties"] = { ["link.input.node"] = ids[to], ["link.output.node"] = ids[from],
+    ["object.serial"] = tostring (link_serial) },
     state = state or "active" })
 end
 local function enabled (name)
@@ -560,8 +563,9 @@ assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and not enabled (
 select_source (mic)
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("echo_cancel_sink"))
 audio:remove (ids.frame_mic_fft_v3_capture)
-assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and not enabled ("ns_source"),
-    "an idle service must wait for its configured filter to register")
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("ns_source") and
+    stores.filters[0]["frame-mic.capture-epoch"] == "pending",
+    "keep the device and continuity route hot while the configured filter registers")
 add_node ("frame_mic_fft_v3_capture", "Audio/Sink", "fft")
 audio.objects[ids.frame_mic_fft_v3_capture].properties["node.passive"] = "true"
 link (raw, "frame_mic_fft_v3_capture")
@@ -595,3 +599,55 @@ add_node (raw, "Audio/Source")
 link (raw, "frame_mic_fft_v3_capture")
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true",
     "a fresh physical mic node can start the warm route again")
+
+-- Publish a new epoch only for the selected, linked route. A game opening
+-- or closing its recorder on an already-warm source must keep that epoch.
+local function epoch () return stores.filters[0]["frame-mic.capture-epoch"] end
+set ("frame-mic.echo-cancel", false)
+probe_properties["frame-mic.capture-warm"] = "true"
+probe_properties["frame-mic.capture-health"] = "flowing"
+advance (250)
+local fft_epoch = epoch ()
+assert (fft_epoch:match ("^6/"), "the FFT path should be published before the game opens capture")
+add_node ("ptt-epoch", "Stream/Input/Audio", nil, false, mic)
+link (mic, "ptt-epoch")
+advance (250)
+assert (epoch () == fft_epoch and enabled ("frame_mic_fft_v3_source"))
+set ("frame-mic.noise-mode", 2)
+assert (settings["frame-mic.noise-deferred"] == 2 and enabled ("frame_mic_fft_v3_source"),
+    "a regular noise-mode change must also avoid interrupting the game")
+links:remove ("ptt-epoch")
+streams:remove (ids["ptt-epoch"])
+audio:remove (ids["ptt-epoch"])
+link (raw, loopback)
+advance (250)
+assert (epoch () == "pending", "raw PCM cannot prove the stock RNN is in the route")
+add_node ("ns_capture", "Stream/Input/Audio", "valve-ns")
+audio.objects[ids.ns_capture].properties["node.virtual"] = "true"
+audio.objects[ids.ns_source].properties["node.link-group"] = "valve-ns"
+link (raw, "ns_capture")
+link ("ns_source", loopback)
+advance (250)
+local stock_epoch = epoch ()
+assert (stock_epoch:match ("^2/"), "the real RNN links should publish a stock epoch")
+link ("ns_source", loopback)
+advance (250)
+assert (epoch ():match ("^2/") and epoch () ~= stock_epoch, "replacement links need fresh PCM")
+
+-- An unlinked warm client must time out and recover without a game opening.
+links:remove (probe)
+advance (2000)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and epoch () == "pending")
+logged ("event=route.warm_timeout action=release_warm_capture", 1)
+advance (2000)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true", "an idle fault must get another attempt")
+link (mic, probe)
+advance (250)
+assert (epoch ():match ("^2/"), "the next game should find the recovered route running")
+
+add_node ("frame-mic-tuner-record", "Stream/Input/Audio", nil, false, mic)
+audio.objects[ids["frame-mic-tuner-record"]].properties["frame-mic.voice-standby"] = "true"
+link (mic, "frame-mic-tuner-record")
+set ("frame-mic.noise-mode", 6)
+assert (settings["frame-mic.noise-deferred"] == 0 and enabled ("frame_mic_fft_v3_source"),
+    "the voice check's standby stream must not keep a noise mode change waiting")
