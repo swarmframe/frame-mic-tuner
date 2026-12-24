@@ -2039,7 +2039,8 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
 
     // 録音のボタン: 待機中は赤い枠に「● 録音」、録音中は赤い塗りに「■ 停止」
     if (recordWaiting && !voice.recording) {
-        frame_ui::drawButton(ui, record, t.loading, frame_ui::ButtonKind::Danger);
+        const Rect recordHit = frame_ui::drawButton(ui, record, t.loading, frame_ui::ButtonKind::Danger);
+        addButton({PanelAction::Record, 0, "start"}, recordHit);
     } else {
         const Rect recordHit = frame_ui::drawButton(ui, record, "", voice.recording ? frame_ui::ButtonKind::DangerArmed
                                                                                  : frame_ui::ButtonKind::Danger);

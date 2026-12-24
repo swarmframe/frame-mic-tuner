@@ -18,6 +18,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -32,8 +33,10 @@ namespace {
 
 constexpr size_t kRecordFrames = static_cast<size_t>(kVoiceMaxSec * kVoiceRate);
 constexpr size_t kMinClipFrames = static_cast<size_t>(0.2 * kVoiceRate);
-constexpr size_t kTapHistoryFrames = 2 * kVoiceRate;
 constexpr size_t kVoiceWarmFrames = 5 * kVoiceRate / 4;
+constexpr size_t kRecordRewindFrames = kVoiceRate / 4;
+constexpr size_t kCaptureHistoryFrames = static_cast<size_t>(kVoiceRecordRequestSec * kVoiceRate) +
+                                        kVoiceWarmFrames + kRecordRewindFrames;
 constexpr size_t voiceWarmFrames(NoiseMode mode) {
     if (mode == NoiseMode::Off) return 0;
     if (mode == NoiseMode::FftV3) return kVoiceWarmFrames;
@@ -44,7 +47,8 @@ constexpr std::string_view kFramePublicMic = "alsa_loopback_device.alsa_input.pl
 static_assert(std::atomic<pw_stream*>::is_always_lock_free &&
               std::atomic<size_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free &&
               std::atomic<bool>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free &&
-              std::atomic<unsigned>::is_always_lock_free && std::atomic<int16_t>::is_always_lock_free);
+              std::atomic<unsigned>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free &&
+              std::atomic<double>::is_always_lock_free);
 
 void setRecordingNoise(VoiceClip& clip, const MicState& settings, NoiseMode mode, const OutputProfile* profile = nullptr) {
     clip.noiseMode = mode;
@@ -69,6 +73,11 @@ double nowSeconds() {
     timespec now {};
     clock_gettime(CLOCK_BOOTTIME, &now);
     return now.tv_sec + now.tv_nsec / 1e9;
+}
+
+double monotonicSeconds() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
 bool streamFailed(pw_stream_state previous, pw_stream_state state) {
@@ -122,7 +131,86 @@ void visitCaptureSamples(const spa_data& data, size_t count, Consume consume) {
     }
 }
 
+struct CaptureBlock {
+    size_t end;
+    size_t frames;
+    double endTime;
+};
+
+template <size_t Capacity>
+constexpr size_t captureStart(const std::array<CaptureBlock, Capacity>& blocks, size_t nextBlock,
+                              size_t earliest, size_t end, double pressedAt) {
+    size_t start = end;
+    const size_t count = std::min(nextBlock, Capacity);
+    for (size_t i = 1; i <= count; ++i) {
+        const auto& block = blocks[(nextBlock - i) % Capacity];
+        if (block.end <= earliest || pressedAt >= block.endTime) break;
+        start = std::max(earliest, block.end - block.frames);
+        const double framesAfterPress = (block.endTime - pressedAt) * kVoiceRate;
+        if (framesAfterPress < static_cast<double>(block.end - start)) {
+            start = block.end - static_cast<size_t>(framesAfterPress);
+            break;
+        }
+    }
+    return start;
+}
+
+constexpr std::array<CaptureBlock, 2> kCaptureBoundaryTest {{{1440, 480, 1.03}, {960, 480, 1.02}}};
+// The press can fall before the most recent callback, before retained PCM, or after all captured PCM.
+static_assert(captureStart(kCaptureBoundaryTest, 3, 480, 1440, 1.01501) == 721);
+static_assert(captureStart(kCaptureBoundaryTest, 3, 600, 1440, 1.0) == 600);
+static_assert(captureStart(kCaptureBoundaryTest, 3, 480, 1440, 1.04) == 1440);
+
 }  // namespace
+
+// The capture callback owns the timeline. The control thread can read published
+// PCM for DSP calibration without locking or changing the recording boundary.
+class VoiceCheck::CaptureHistory {
+public:
+    void append(pw_stream* stream, const spa_data& data, size_t frames, bool muted) {
+        const double now = monotonicSeconds();
+        double endTime = now;
+        pw_time time {};
+        if (pw_stream_get_time_n(stream, &time, sizeof(time)) >= 0 && time.rate.denom != 0) {
+            const double graphTime = time.now * 1e-9;
+            const double delay = (std::max<int64_t>(0, time.delay) + static_cast<double>(time.buffered)) *
+                                 time.rate.num / time.rate.denom;
+            if (graphTime <= now && now - graphTime < 0.5 && delay < 0.5) endTime = graphTime - delay;
+        }
+        size_t end = this->end();
+        visitCaptureSamples(data, frames, [&](const uint8_t* input, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                uint16_t sample = 0;
+                if (!muted) std::memcpy(&sample, input + i * sizeof(sample), sizeof(sample));
+                samples_[end++ % samples_.size()].store(sample | (static_cast<uint32_t>(muted) << 16),
+                                                        std::memory_order_relaxed);
+            }
+        });
+        if (nextBlock_) {
+            const auto& previous = blocks_[(nextBlock_ - 1) % blocks_.size()];
+            const double duration = static_cast<double>(frames) / kVoiceRate;
+            const double expected = previous.endTime + duration;
+            if (endTime < expected && expected - now < duration) endTime = expected;
+        }
+        blocks_[nextBlock_++ % blocks_.size()] = {end, frames, endTime};
+        end_.store(end, std::memory_order_release);
+    }
+
+    size_t end() const { return end_.load(std::memory_order_acquire); }
+    size_t oldest() const { const size_t current = end(); return current - std::min(current, samples_.size()); }
+
+    uint32_t at(size_t frame) const { return samples_[frame % samples_.size()].load(std::memory_order_relaxed); }
+
+    size_t startAt(double pressedAt) const {
+        return captureStart(blocks_, nextBlock_, oldest(), end(), pressedAt);
+    }
+
+private:
+    std::array<std::atomic<uint32_t>, kCaptureHistoryFrames> samples_ {};
+    std::array<CaptureBlock, kCaptureHistoryFrames / 32> blocks_ {};
+    std::atomic<size_t> end_ {0};
+    size_t nextBlock_ = 0;
+};
 
 // Captured frames are published by the RT callback. The selected DSP runs on
 // the control thread and replaces only the published prefix, removing its fixed
@@ -156,14 +244,16 @@ public:
         return clip.noiseMode == mode_ && parameters(clip) == parameters_;
     }
 
-    bool warm(const std::atomic<int16_t>* history, size_t end) {
-        if (end < warmed_) return false;
-        size_t start = std::max(warmed_, end - std::min(end, voiceWarmFrames(mode_)));
+    bool canWarmThrough(size_t end) const { return end >= warmed_; }
+
+    bool warm(const CaptureHistory& history, size_t end) {
+        if (!canWarmThrough(end)) return false;
+        size_t start = std::max({warmed_, history.oldest(), end - std::min(end, voiceWarmFrames(mode_))});
         std::array<int16_t, 1024> input;
         while (start < end) {
             const size_t count = std::min(end - start, input.size());
             for (size_t i = 0; i < count; ++i)
-                input[i] = history[(start + i) % kTapHistoryFrames].load(std::memory_order_relaxed);
+                input[i] = static_cast<int16_t>(history.at(start + i));
             if (!processor_->process(instance_, input.data(), nullptr, count)) return false;
             start += count;
         }
@@ -611,18 +701,11 @@ void VoiceCheck::recordProcess(bool tap) {
             const uint64_t recording = recordingId_.load(std::memory_order_acquire);
             const bool captureTap = recordFromTap_.load(std::memory_order_acquire);
             const bool muted = tap && tapMute_.load(std::memory_order_acquire) != 0;
-            if (!recording || tap != captureTap) {
-                if (tap && !captureTap && !muted && framesInBuffer <= kTapHistoryFrames - kVoiceWarmFrames) {
-                    auto end = tapPrerollFrames_.load(std::memory_order_relaxed);
-                    visitCaptureSamples(d, framesInBuffer, [&](const uint8_t* samples, size_t length) {
-                        for (size_t i = 0; i < length; ++i) {
-                            int16_t sample;
-                            std::memcpy(&sample, samples + i * sizeof(sample), sizeof(sample));
-                            tapPreroll_[end++ % kTapHistoryFrames].store(sample, std::memory_order_relaxed);
-                        }
-                    });
-                    tapPrerollFrames_.store(end, std::memory_order_release);
-                }
+            auto* history = tap ? tapPreroll_.get() : captureHistory_.get();
+            const bool keep = recording && tap == captureTap;
+            if (history && framesInBuffer && (!keep || recordFrames_.load(std::memory_order_relaxed) == 0))
+                history->append(stream, d, framesInBuffer, muted);
+            if (!keep) {
                 pw_stream_queue_buffer(stream, buffer);
                 return;
             }
@@ -638,6 +721,7 @@ void VoiceCheck::recordProcess(bool tap) {
             }
             constexpr size_t sampleBytes = sizeof(int16_t);
             size_t frames = recordFrames_.load(std::memory_order_relaxed);
+            const size_t before = frames;
             const size_t count = std::min(framesInBuffer, kRecordFrames - frames);
             int peak = 0;
             const auto consume = [&](const uint8_t* samples, size_t length) {
@@ -649,7 +733,19 @@ void VoiceCheck::recordProcess(bool tap) {
                 std::memcpy(recordBuffer_.data() + frames, samples, length * sampleBytes);
                 frames += length;
             };
-            if (count > 0) {
+            if (history && frames == 0 && count > 0) {
+                const auto start = history->startAt(recordPressedAt_.load(std::memory_order_relaxed));
+                const auto end = std::min(history->end(), start + kRecordFrames);
+                if (tap && start != end) tapWarmEnd_ = start;
+                for (size_t i = start; i < end; ++i) {
+                    const uint32_t entry = history->at(i);
+                    const auto sample = static_cast<int16_t>(entry);
+                    recordBuffer_[frames] = sample;
+                    if (tap) tapMuteMask_[frames] = static_cast<uint8_t>(entry >> 16);
+                    peak = std::max(peak, std::abs(static_cast<int>(sample)));
+                    ++frames;
+                }
+            } else if (count > 0) {
                 if (tap) std::fill_n(tapMuteMask_.data() + frames, count, muted);
                 if (muted) {
                     std::fill_n(recordBuffer_.data() + frames, count, 0);
@@ -657,6 +753,8 @@ void VoiceCheck::recordProcess(bool tap) {
                 } else {
                     visitCaptureSamples(d, count, consume);
                 }
+            }
+            if (frames > before) {
                 int previous = levelPeak_.load(std::memory_order_relaxed);
                 // The only competing store clears the peak to zero.
                 if (peak > previous &&
@@ -847,14 +945,15 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
         lastCaptureBuffers_ = 0;
         captureBuffers_.store(0, std::memory_order_relaxed);
         captureProgressAt_ = 0.0;
-        auto* stream = connectRecording(true);
+        captureHistory_.reset(new (std::nothrow) CaptureHistory);
+        auto* stream = captureHistory_ ? connectRecording(true) : nullptr;
         if (stream && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
     }
     const bool ready = captureReady(requested.value_or(settings.noiseMode()), now);
     const bool sharedReady = ready && settings.readyForVoiceCheck();
-    const auto historyEnd = tapPrerollFrames_.load(std::memory_order_acquire);
-    const bool early = !sharedReady && requested && tapReady(settings.voiceTapSource, now) &&
-                       historyEnd >= voiceWarmFrames(*requested);
+    const bool early = !sharedReady && requested && tapReady(settings.voiceTapSource, now);
+    const auto historyEnd = tapPreroll_ ? tapPreroll_->end() : 0;
+    const bool prepareCandidate = !sharedReady && requested && tapPreroll_ && tapSource_ == settings.voiceTapSource;
     if (ready) nextRecordPrepare_ = now + 1.0;
     if (auto* stream = captureStream_.load(std::memory_order_relaxed)) {
         const auto state = pw_stream_get_state(stream, nullptr);
@@ -865,7 +964,7 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
         }
     }
     pw_thread_loop_unlock(loop_);
-    if (early && *requested != NoiseMode::Off) {
+    if (prepareCandidate && *requested != NoiseMode::Off) {
         if (earlyPrepareMode_ != requested) {
             earlyPrepareMode_ = requested;
             nextEarlyPrepare_ = 0.0;
@@ -873,9 +972,9 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
         VoiceClip clip;
         setRecordingNoise(clip, settings, *requested, profile);
         if (now >= nextEarlyPrepare_) {
-            if (!prepareEarlyCapture(clip, historyEnd)) nextEarlyPrepare_ = now + 1.0;
+            const auto warmEnd = historyEnd - std::min(historyEnd, kRecordRewindFrames);
+            if (!prepareEarlyCapture(clip, warmEnd)) nextEarlyPrepare_ = now + 1.0;
         }
-        return earlyRecording_ && earlyRecording_->matches(clip);
     } else {
         earlyRecording_.reset();
         earlyPrepareMode_.reset();
@@ -911,7 +1010,7 @@ void VoiceCheck::updateRecordingTap(const std::string& target, double now) {
     }
     if (now < tapRetryAt_) return;
     tapRetryAt_ = now + 1.0;
-    tapPreroll_.reset(new (std::nothrow) std::atomic<int16_t>[kTapHistoryFrames]);
+    tapPreroll_.reset(new (std::nothrow) CaptureHistory);
     if (!tapPreroll_) return;
     try {
         tapMuteMask_.resize(kRecordFrames);
@@ -937,7 +1036,6 @@ void VoiceCheck::destroyRecordingTap() {
         pw_stream_destroy(stream);
     }
     tapBuffers_.store(0, std::memory_order_relaxed);
-    tapPrerollFrames_.store(0, std::memory_order_relaxed);
     tapPreroll_.reset();
     earlyRecording_.reset();
     nextEarlyPrepare_ = 0.0;
@@ -964,6 +1062,7 @@ bool VoiceCheck::captureReady(NoiseMode mode, double now) {
     if (captureMatchingMode_ != mode) {
         captureMatchingMode_ = mode;
         captureMatchBuffers_ = buffers;
+        captureMatchAt_ = monotonicSeconds();
     }
     return buffers != captureMatchBuffers_;
 }
@@ -981,6 +1080,7 @@ void VoiceCheck::destroyStandbyRecording() {
         recordRoute_.reset();
         pw_stream_destroy(stream);
     }
+    captureHistory_.reset();
 }
 
 void VoiceCheck::cancelPreparation() {
@@ -993,12 +1093,13 @@ void VoiceCheck::cancelPreparation() {
 }
 
 bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const std::function<bool()>& canRecord,
-                                std::optional<NoiseMode> requested, const OutputProfile* profile) {
+                                std::optional<NoiseMode> requested, const OutputProfile* profile, double pressedAt) {
     exportedDirectory_.clear();
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden() || !settings.loaded) return false;
     if (recording()) return true;
     if (!loop_ || standbySourceName_ != settings.devices.defaultSourceName) return false;
+    if (pressedAt <= 0.0) pressedAt = monotonicSeconds();
     finishPlayback("record_requested", false);  // スピーカーから出した音を録らないように
     VoiceClip pending;
     pending.recordedAt = std::time(nullptr);
@@ -1031,21 +1132,21 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     recordDeadline_ = recordProgressAt_ + kVoiceMaxSec + kNoProgressSec;
     levelPeak_ = 0;
 
-    // The running stream starts keeping samples at the next callback. Only
-    // reuse the write position after any callback for the previous clip exits.
+    // The first callback takes the recording boundary from the prepared stream
+    // history, including audio that arrived while the click was being handled.
     pw_thread_loop_lock(loop_);
     const bool cancelled = hidden();
     int activationResult = 0;
     auto* stream = captureStream_.load(std::memory_order_relaxed);
-    if (!cancelled && captureOnDemand_ && settings.readyForVoiceCheck()) stream = connectRecording(false);
+    if (!cancelled && captureOnDemand_ && settings.readyForVoiceCheck() && !stream && !recordWriterActive_.load())
+        stream = connectRecording(false);
     const bool sharedReady = settings.readyForVoiceCheck() &&
-        (captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load() : captureReady(pending_.noiseMode, recordProgressAt_));
-    const auto historyEnd = tapPrerollFrames_.load(std::memory_order_acquire);
-    bool early = false;
-    if (!cancelled && !sharedReady && !captureOnDemand_ && requested && tapReady(settings.voiceTapSource, recordProgressAt_) &&
-        historyEnd >= voiceWarmFrames(*requested)) {
+        (captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load() :
+         captureReady(pending_.noiseMode, recordProgressAt_) && pressedAt >= captureMatchAt_);
+    const bool early = !cancelled && !sharedReady && !captureOnDemand_ && requested &&
+                       tapReady(settings.voiceTapSource, recordProgressAt_);
+    if (early) {
         setRecordingNoise(pending_, settings, *requested, profile);
-        early = *requested == NoiseMode::Off || (earlyRecording_ && earlyRecording_->matches(pending_));
     }
     if (!cancelled && sharedReady && !captureOnDemand_) {
         const spa_dict_item props[] = {{"frame-mic.voice-standby", "false"}};
@@ -1057,9 +1158,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
         recordFrames_.store(0, std::memory_order_relaxed);
         auto* route = early ? tapRoute_.get() : recordRoute_.get();
         if (route) route->resetHistory();
-        // Pre-roll is only for calibration. Publish the recording after taking
-        // its boundary so the audio callback can keep the first new samples.
-        if (early) tapWarmEnd_ = historyEnd;
+        recordPressedAt_.store(pressedAt, std::memory_order_relaxed);
         recordFromTap_.store(early, std::memory_order_release);
         pending_.id = nextId_++;
         recordingId_.store(pending_.id, std::memory_order_release);
@@ -1077,14 +1176,16 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
         std::string().swap(recordSourceName_);
         pending_ = {};
         if (cancelled) shutdown();
-        else error_ = VoiceError::Record;
+        else if (activationResult < 0) error_ = VoiceError::Record;
         return false;
     }
     error_ = VoiceError::None;
+    const bool noisePrepared = !early || pending_.noiseMode == NoiseMode::Off ||
+                               (earlyRecording_ && earlyRecording_->matches(pending_));
     diagnosticLog(LOG_NOTICE, "event=voice.record_started clip=%llu input=%s selected_noise=%s path=%s noise_prepared=%d",
                   static_cast<unsigned long long>(pending_.id),
                   !pending_.inputKnown ? "unknown" : pending_.externalMic ? "external" : "built_in",
-                  noiseModeName(pending_.noiseMode), early ? "pre_noise_tap" : "shared", true);
+                  noiseModeName(pending_.noiseMode), early ? "pre_noise_tap" : "shared", noisePrepared);
     return true;
 }
 
@@ -1093,14 +1194,15 @@ void VoiceCheck::stopRecording() {
 }
 
 bool VoiceCheck::prepareEarlyCapture(const VoiceClip& clip, size_t historyEnd) {
+    if (!tapPreroll_) return false;
     try {
-        if (!earlyRecording_ || !earlyRecording_->matches(clip)) {
+        if (!earlyRecording_ || !earlyRecording_->matches(clip) || !earlyRecording_->canWarmThrough(historyEnd)) {
             earlyRecording_.reset();
             auto candidate = std::make_unique<EarlyRecording>();
             if (!candidate->prepare(clip)) return false;
             earlyRecording_ = std::move(candidate);
         }
-        if (earlyRecording_->warm(tapPreroll_.get(), historyEnd)) return true;
+        if (earlyRecording_->warm(*tapPreroll_, historyEnd)) return true;
         earlyRecording_.reset();
         return false;
     } catch (const std::bad_alloc&) {
@@ -1109,8 +1211,15 @@ bool VoiceCheck::prepareEarlyCapture(const VoiceClip& clip, size_t historyEnd) {
 }
 
 bool VoiceCheck::processEarlyCapture(size_t frames, bool finish) {
-    if (pending_.noiseMode == NoiseMode::Off) return true;
-    return earlyRecording_ && earlyRecording_->warm(tapPreroll_.get(), tapWarmEnd_) &&
+    if (!frames || pending_.noiseMode == NoiseMode::Off) return true;
+    if (!earlyRecording_ || !earlyRecording_->matches(pending_) || !earlyRecording_->canWarmThrough(tapWarmEnd_)) {
+        if (!finish && nowSeconds() < nextEarlyPrepare_) return true;
+        if (!prepareEarlyCapture(pending_, tapWarmEnd_)) {
+            nextEarlyPrepare_ = nowSeconds() + 1.0;
+            return !finish;
+        }
+    }
+    return earlyRecording_->warm(*tapPreroll_, tapWarmEnd_) &&
            earlyRecording_->process(recordBuffer_.data(), frames, finish);
 }
 

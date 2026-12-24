@@ -33,8 +33,10 @@ LADSPA_Descriptor descriptor(unsigned long id, const char* label) {
         [](LADSPA_Handle handle, unsigned long count) {
             const auto& filter = *static_cast<Filter*>(handle);
             for (unsigned long i = 0; i < count; ++i) {
-                filter.output[i] = filter.input[i] < filter.minimumInput
-                    ? std::numeric_limits<float>::quiet_NaN() : filter.input[i] * 0.25f;
+                const float sample = filter.input[i];
+                if (sample < filter.minimumInput) filter.output[i] = std::numeric_limits<float>::quiet_NaN();
+                else if (filter.minimumInput == 0.0f && (sample == 0.25f || sample == 0.375f)) filter.output[i] = 0.0f;
+                else filter.output[i] = sample * 0.25f;
             }
         },
         nullptr, nullptr, nullptr,

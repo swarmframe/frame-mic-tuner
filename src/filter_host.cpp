@@ -297,19 +297,20 @@ struct CaptureProbe {
         if (switchNoise) {
             uint64_t frames = 0;
             uint64_t current = switchNoise(liveRequest.value, &frames);
-            // A stalled shared graph can stop both the warm probe and the DSP.
-            // Once the DSP has run, probe replacement must not restart its timer.
-            const bool established = lastDspFrames != 0 ||
-                (requestedEpoch[0] && requestedEpoch == health.publishedEpoch);
-            if (liveRequest.value && requestedWarm && liveInPath.value_or(!captureBypass) && established &&
-                LiveNoiseState{current}.available(1) && frames == lastDspFrames) {
+            // Monitor the selected graph even if its first DSP callback never
+            // ran. Probe replacement must not reset this deadline.
+            const bool monitorLive = liveInPath.value_or(!captureBypass && LiveNoiseState{current}.available(1));
+            if (liveRequest.value && requestedWarm && monitorLive && frames == lastDspFrames) {
                 ++dspStallChecks;
             } else {
                 dspStallChecks = 0;
             }
             lastDspFrames = frames;
             if (dspStallChecks >= kStallChecks) current &= ~(uint64_t{7} << 8);
-            dspStalled = dspStallChecks >= 5000 / kCheckMs;
+            if (dspStallChecks >= 5000 / kCheckMs) current |= kLiveNoiseStalled;
+            // Give the tracker a chance to restore the public input before
+            // restarting a graph that cannot be released through its policy.
+            dspStalled = dspStallChecks >= 6500 / kCheckMs;
             if (filters && current != livePublished) {
                 const auto value = std::to_string(current);
                 if (pw_metadata_set_property(filters, PW_ID_CORE, kLiveNoiseState, "Spa:String", value.c_str()) >= 0)

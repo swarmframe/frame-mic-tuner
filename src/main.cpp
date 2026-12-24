@@ -1990,7 +1990,7 @@ int runSelfTest() {
         double y = 0.0;
         model.recordWaiting = true;
         panel.render(config, model);
-        expect("Voice Check: a warming path cannot accept Record", !panel.buttonCenter(PanelAction::Record, x, y));
+        expect("Voice Check: a warming path can accept a Record request", panel.buttonCenter(PanelAction::Record, x, y, "start"));
         model.recordWaiting = false;
         panel.render(config, model);
         expect("Voice Check: a ready path can start recording", panel.buttonCenter(PanelAction::Record, x, y, "start"));
@@ -2674,6 +2674,13 @@ int runOverlay(const Options& options) {
     uint64_t drawnVersion = worker.snapshot(state);
     bool recordPrepared = false;
     bool debugRecordPending = false;
+    struct RecordRequest {
+        double pressedAt;
+        double deadline;
+        bool quickMode;
+        std::optional<NoiseMode> mode;
+    };
+    std::optional<RecordRequest> pendingRecord;
     std::optional<NoiseMode> pendingPanelNoise;
     const auto builtinInput = [&] {
         const auto& devices = state.devices;
@@ -2693,7 +2700,7 @@ int runOverlay(const Options& options) {
         PanelModel model;
         model.state = state;
         model.voice = voice.view();
-        model.recordWaiting = recordWaiting();
+        model.recordWaiting = pendingRecord.has_value();
         model.noiseSwitching = state.liveNoiseSwitching || (state.liveNoise && state.writesDone < noiseSwitchTicket);
         model.update = updater.status();
         model.updateNeedsRestart = updateNeedsRestart;
@@ -2958,23 +2965,30 @@ int runOverlay(const Options& options) {
                      endpoint->name.c_str(), endpoint->nodeName.c_str(), endpoint->nodeId);
         const uint64_t ticket = worker.request(MicCommand::setDefault(output, *endpoint));
         if (output) captureSettingsTicket = std::max(captureSettingsTicket, ticket);
-        else inputSwitchTicket = std::max(inputSwitchTicket, ticket);
+        else {
+            pendingRecord.reset();
+            inputSwitchTicket = std::max(inputSwitchTicket, ticket);
+        }
     };
     const auto panelIsVisible = [&] { return vr.panelVisible(); };
     const auto recordMode = [&]() -> std::optional<NoiseMode> {
         if (!builtinInput()) return {};
         return pendingPanelNoise.value_or(state.noiseMode());
     };
-    const auto startVoiceRecording = [&] {
-        const bool quickMode = config.tab == PanelTab::Quick;
-        const auto mode = recordMode();
-        return voice.startRecording(state, quickMode, panelIsVisible, mode, voiceOutputProfile());
+    const auto tryStartVoiceRecording = [&] {
+        if (!pendingRecord || !recordRouteReady()) return;
+        const auto mode = pendingRecord->mode ? pendingRecord->mode : recordMode();
+        if (voice.startRecording(state, pendingRecord->quickMode, panelIsVisible, mode,
+                                 voiceOutputProfile(), pendingRecord->pressedAt)) {
+            pendingRecord.reset();
+            dirty = true;
+        }
     };
     /**
      * パネルのボタンの操作を実行する（押したとき・一覧の中は離したとき）。
      * @param hit 押されたボタン
      */
-    const auto handleHit = [&](const PanelHit& hit) {
+    const auto handleHit = [&](const PanelHit& hit, double occurredAt = 0.0) {
         const PanelAction action = hit.action;
         switch (action) {
             case PanelAction::None:
@@ -3043,9 +3057,11 @@ int runOverlay(const Options& options) {
                 if (hit.key == "stop" && voice.recording()) {
                     std::fprintf(stderr, "[操作] 録音を止める\n");
                     voice.stopRecording();
-                } else if (hit.key == "start" && !voice.recording() && vr.panelVisible() && !recordWaiting()) {
+                } else if (hit.key == "start" && !voice.recording() && vr.panelVisible() && !pendingRecord) {
                     std::fprintf(stderr, "[操作] 録音\n");
-                    if (!startVoiceRecording()) voice.reportRecordUnavailable();
+                    pendingRecord = RecordRequest{occurredAt, nowSeconds() + kVoiceRecordRequestSec,
+                                                  config.tab == PanelTab::Quick, recordMode()};
+                    tryStartVoiceRecording();
                 }
                 break;
             case PanelAction::Play:
@@ -3066,6 +3082,7 @@ int runOverlay(const Options& options) {
                     voice.deleteRecording(id);
                     break;
                 }
+                pendingRecord.reset();
                 if (voice.playingId() == id) {
                     std::fprintf(stderr, "[操作] 再生を止める\n");
                     voice.stopPlayback();
@@ -3134,6 +3151,7 @@ int runOverlay(const Options& options) {
         if (voice.busy()) std::fprintf(stderr, "[声] パネルが閉じたので、録音・再生を止めます\n");
         voice.stopRecording();
         voice.stopPlayback();
+        pendingRecord.reset();
         recordPrepared = debugRecordPending = false;
         finishAnyDrag();
         panel.pointerLeave();
@@ -3219,7 +3237,16 @@ int runOverlay(const Options& options) {
         if (debugRecordPending && !recordWaiting() && vr.panelVisible()) {
             debugRecordPending = false;
             std::fprintf(stderr, "[声] 確認用: パネルが開いたので録音を始めます\n");
-            startVoiceRecording();
+            pendingRecord = RecordRequest{0.0, nowSeconds() + kVoiceRecordRequestSec,
+                                          config.tab == PanelTab::Quick, recordMode()};
+        }
+        if (visible && pendingRecord) {
+            tryStartVoiceRecording();
+            if (pendingRecord && nowSeconds() >= pendingRecord->deadline) {
+                pendingRecord.reset();
+                voice.reportRecordUnavailable();
+                dirty = true;
+            }
         }
 
         for (const PointerInput& input : events.pointer) {
@@ -3241,7 +3268,7 @@ int runOverlay(const Options& options) {
                         sentSteadyDb = -1.0;
                         sendSteadyDb(panel.displayedSteadyDb(), false);
                     }
-                    handleHit(hit);
+                    handleHit(hit, input.occurredAt);
                     dirty = true;
                     break;
                 }

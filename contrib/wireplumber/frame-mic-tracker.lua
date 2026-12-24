@@ -44,6 +44,7 @@ local LIVE_CAPTURE = "frame_mic_live_noise_capture"
 local LIVE_FILTER = "frame-mic-tuner-live-noise"
 local LIVE_REQUEST = "frame-mic.live-noise-request"
 local LIVE_STATE = "frame-mic.live-noise-state"
+local LIVE_STALLED = 1 << 7
 local LIVE_IN_PATH = "frame-mic.live-noise-in-path"
 local SILENCE_SOURCE = "frame_mic_protected_silence"
 watched_nodes[LIVE_SOURCE], watched_nodes[LIVE_CAPTURE] = true, true
@@ -814,6 +815,13 @@ local function watch_recording_route ()
     return true
   end
   verify_warm_route (routes, warm_input, probe, ec_playback_linked)
+  if not bypass_filters and selected_ns == LIVE_SOURCE and state.keep_warm and
+      (live_metadata_int (find_metadata ("filters"), LIVE_STATE) & LIVE_STALLED) ~= 0 then
+    bypass_filters = true
+    Log.warning ("frame-mic-diag event=route.bypassed reason=live_dsp_stalled")
+    apply_all (recording)
+    return true
+  end
   if recording and real_count == 0 then
     -- Keep ownership through short relinks. A paused stream can be ignored
     -- for PCM checks, but its retained link still protects the warm policy.

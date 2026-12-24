@@ -127,6 +127,41 @@ int main(int argc, char** argv) {
         run(300);
         ok &= check(apply(fftV2).applied(fftV2), "The requested filter did not return after recovering");
 
+        input.fill(0.0f);
+        run(100);
+        ok &= check(silent() && apply(fftV2).applied(fftV2), "Real digital silence falsely failed the DSP");
+        input.fill(0.25f);
+        input.back() = 0.375f;
+        run(85);
+        ok &= check(apply(fftV2).active() == 3 && apply(fftV2).failed() == 4 && output.back() == 0.09375f,
+                    "A DSP that emitted finite zeros over audible input did not fail over");
+        input.fill(0.1f);
+        run(300);
+        ok &= check(apply(fftV2).applied(fftV2), "The DSP could not recover after its output went silent");
+
+        for (int i = 0; i < 10; ++i) {
+            input.fill(0.25f);
+            input.back() = 0.375f;
+            run(6);
+            input.fill(0.0f);
+            run(6);
+        }
+        ok &= check(apply(fftV2).active() != 4 && apply(fftV2).failed() == 4,
+                    "Short utterances separated by silence failed to detect a silent DSP");
+
+        const auto legacy = LiveNoiseRequest::make(3, 6);
+        apply(legacy);
+        input.fill(0.1f);
+        run(50);
+        input.fill(0.25f);
+        input.back() = 0.375f;
+        apply(fftV2);
+        for (int i = 0; i < 80; ++i) {
+            run(1);
+            ok &= check(output.back() == 0.09375f && apply(fftV2).active() == 3,
+                        "A silent candidate interrupted the working denoiser");
+        }
+
         if (!state.available(2)) {
             descriptor.activate(instance);
             apply(missing);

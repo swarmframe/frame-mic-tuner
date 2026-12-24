@@ -64,8 +64,10 @@ struct Algorithm {
     size_t cursor = 0, historyFrames = 0;
     unsigned long strength = kNoPort, vad = kNoPort, grace = kNoPort, latency = kNoPort;
     float actualLatency = 0;
+    unsigned silentOutputFrames = 0;
+    const unsigned silentOutputLimit;
 
-    explicit Algorithm(unsigned rate) : history(rate / 4 + 2) {}
+    explicit Algorithm(unsigned rate) : history(rate / 4 + 2), silentOutputLimit(rate / 2) {}
 
     ~Algorithm() {
         if (instance) {
@@ -140,7 +142,24 @@ struct Algorithm {
         } else {
             return false;
         }
-        return std::all_of(output.begin(), output.begin() + count, [](float sample) { return std::isfinite(sample); });
+        bool silent = true;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!std::isfinite(output[i])) return false;
+            silent &= output[i] == 0.0f;
+        }
+        // A configured voice gate may legitimately emit exact zeros. Digital
+        // silence from the microphone is also normal and must never fail a DSP.
+        const bool gated = vad != kNoPort && controls[vad] > 0.0f;
+        if (!instance || gated || !silent || !count) {
+            silentOutputFrames = 0;
+            return true;
+        }
+        const auto [min, max] = std::minmax_element(input.begin(), input.begin() + count);
+        // A DC offset may also be removed intentionally. Require audible
+        // variation, even at a quiet level, to accumulate failure evidence.
+        constexpr float kMinimumSignalRange = 6.0f / 32768.0f;
+        if (*max - *min >= kMinimumSignalRange) silentOutputFrames += count;
+        return silentOutputFrames < silentOutputLimit;
     }
 
     void remember(float sample) {
@@ -501,7 +520,7 @@ struct Switcher {
             if (!incoming) continue;
             incoming->remember(incoming->output[i]);
             if (candidateFrames <= warmFrames + rate / 4) ++candidateFrames;
-            if (candidateFrames <= readyAt || latency != aligned) continue;
+            if (candidateFrames <= readyAt || latency != aligned || incoming->silentOutputFrames) continue;
             if (outgoing) {
                 const float amount = static_cast<float>(std::min(++fadePosition, fadeLength)) / fadeLength;
                 const float next = incoming->delayed(target - incoming->actualLatency);

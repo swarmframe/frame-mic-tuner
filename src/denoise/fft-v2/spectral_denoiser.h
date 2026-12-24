@@ -104,6 +104,7 @@ private:
     };
 
     void processFrame() noexcept;
+    [[gnu::cold, gnu::noinline]] void applyColdNoiseGain(float balance) noexcept;
     [[gnu::cold, gnu::noinline]] void rememberMuteProfile() noexcept;
     [[gnu::cold, gnu::noinline]] void applyResumeGain() noexcept;
     void reduceCoherentNoise(bool transient) noexcept;
@@ -113,7 +114,7 @@ private:
     void attenuatePop(int center) noexcept;
     void analyze() noexcept;
     void synthesize() noexcept;
-    void fft(bool inverse) noexcept;
+    template <bool Inverse> void fft() noexcept;
     void resetNoiseEstimator() noexcept;
     void updateGains(bool completeLevelDrop) noexcept;
     void updateAirflow() noexcept;
@@ -271,6 +272,15 @@ private:
     bool levelDropChecked_ = false;
     int muteResumeHops_ = 0;
     bool muteProfileKnown_ = false;
+    bool coldAfterSilence_ = false;
     Bins muteGain_;
     Bands muteNoise_;
+    struct MaskWeights {
+        float air;
+        float body;
+        float pitch;
+        float rumble;
+        float low;
+    };
+    std::array<MaskWeights, kMaxBins> maskWeights_;
 };

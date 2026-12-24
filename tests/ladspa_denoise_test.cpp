@@ -137,6 +137,28 @@ void checkXiphActivation(const char* plugin) {
             "XiphRNN warmup leaked into the recording");
 }
 
+void checkFftV2ColdSilence(const char* plugin) {
+    constexpr int quietSeconds = 5;
+    constexpr double first = quietSeconds;
+    Audio noise = whiteNoise((quietSeconds + 1) * kRate, 0.01f, 1337);
+    std::fill_n(noise.begin(), quietSeconds * kRate, 0.0f);
+    const auto output = process(plugin, noise, 480);
+    const double attenuation = level(noise, output, first, first + 0.2);
+
+    Audio foreground(noise.size());
+    auto mixed = noise;
+    for (size_t i = quietSeconds * kRate; i < foreground.size(); ++i) {
+        const double phase = 2 * kPi * 190 * i / kRate;
+        foreground[i] = 0.009f * (std::sin(phase) + 0.36 * std::sin(2 * phase) + 0.21 * std::sin(4 * phase));
+        mixed[i] += foreground[i];
+    }
+    const auto withForeground = process(plugin, mixed, 480);
+    const double foregroundChange = level(foreground, withForeground, first, first + 0.2, true);
+    std::printf("cold_silence_first_200ms_noise_db=%.3f foreground_db=%.3f\n", attenuation, foregroundChange);
+    require(attenuation < -1.2, "FFT-v2 passed cold broadband noise after digital silence");
+    require(foregroundChange > -0.7, "FFT-v2 attenuated the cold foreground onset");
+}
+
 void checkFft(const char* legacy, const char* v2) {
     Audio input(12 * kRate);
     Audio tone(input.size());
@@ -1385,6 +1407,11 @@ int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::strcmp(argv[1], "--cold-modulation") == 0) {
             checkColdModulation(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::strcmp(argv[1], "--fft-v2-cold-silence") == 0) {
+            pluginUnderTest = argv[2];
+            checkFftV2ColdSilence(argv[2]);
             return 0;
         }
         if (argc == 3 && std::strcmp(argv[1], "--motor-airflow") == 0) {

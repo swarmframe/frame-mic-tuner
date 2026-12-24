@@ -344,7 +344,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         std::string_view voiceTapSource;
     };
     const auto traceInputs = [&](const auto& trace, const std::vector<Link>& incoming, FilterPath downstream,
-                                 int depth, bool allowPaused = false) -> std::optional<FilterPath> {
+                                 int depth, bool allowPaused = false, bool preNoiseOnly = false) -> std::optional<FilterPath> {
         std::optional<FilterPath> commonPath;
         for (const Link& link : incoming) {
             if (!link.active && !(allowPaused && link.paused)) continue;
@@ -354,10 +354,11 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
             if (source->name != kMicSource) {
                 if (depth == 0) return std::nullopt;
                 const bool live = source->name == kLiveNoiseSource;
-                if (live && activeLiveNoise == 0) return std::nullopt;
+                if (live && activeLiveNoise == 0 && !preNoiseOnly) return std::nullopt;
                 if (live && (path.liveNoise || path.noise != NoiseMode::Off)) return std::nullopt;
                 path.liveNoise |= live;
-                const NoiseMode filter = live ? static_cast<NoiseMode>(activeLiveNoise) : filterMode(source->name);
+                const NoiseMode filter = live ? (preNoiseOnly ? NoiseMode::Off : static_cast<NoiseMode>(activeLiveNoise))
+                                              : filterMode(source->name);
                 if (filter != NoiseMode::Off) {
                     if (path.noise != NoiseMode::Off) return std::nullopt;
                     path.noise = filter;
@@ -397,7 +398,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
                     }
                     path.voiceTapSource = tapSource;
                 }
-                const auto traced = trace(trace, *upstream, path, depth - 1, allowPaused);
+                const auto traced = trace(trace, *upstream, path, depth - 1, allowPaused, preNoiseOnly);
                 if (!traced) return std::nullopt;
                 path = *traced;
             }
@@ -482,6 +483,10 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation);
         graph.livePath = path && path->liveNoise;
         if (path) graph.voiceTapSource = path->voiceTapSource;
+        else if (activeLiveNoise == 0) {
+            const auto tap = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation, true);
+            if (tap && tap->liveNoise) graph.voiceTapSource = tap->voiceTapSource;
+        }
         if (graph.route == NoiseRoute::Idle && path && path->noise == mode) graph.route = NoiseRoute::Prepared;
     }
     return graph;

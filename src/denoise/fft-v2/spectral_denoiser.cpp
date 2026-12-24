@@ -216,7 +216,14 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     for (int half = hop_ / 2; half >= 2; half /= 2) {
         for (int j = 0; j < half; ++j) twiddle_[half + j] = twiddle_[2 * (half + j)];
     }
-    for (int k = 0; k < bins_; ++k) bandIndex_[k] = k * bands_ / bins_;
+    for (int k = 0; k < bins_; ++k) {
+        bandIndex_[k] = k * bands_ / bins_;
+        const float hz = k * binHz_;
+        const float air = confidence(hz, 5000.0f, 9500.0f);
+        maskWeights_[k] = {air, confidence(hz, 100.0f, 250.0f) * (1.0f - air),
+                           confidence(hz, 90.0f, 170.0f), 1.0f - confidence(hz, 145.0f, 260.0f),
+                           1.0f - confidence(hz, 35.0f, 115.0f)};
+    }
     bitReverse_[0] = 0;
     for (int i = 1; i < hop_; ++i) {
         bitReverse_[i] = (bitReverse_[i / 2] / 2) + (i % 2) * hop_;
@@ -231,6 +238,7 @@ void SpectralDenoiserV2::reset() noexcept {
     popCenter_ = 0;
     popVoice_ = popPresence_ = 0;
     silent_ = 0;
+    coldAfterSilence_ = false;
     muteResumeHops_ = 0;
     muteProfileKnown_ = false;
     position_ = 0;
@@ -1335,6 +1343,8 @@ void SpectralDenoiserV2::processFrame() noexcept {
             resetNoiseEstimator();
         }
     } else {
+        if (silent_ >= startupHoldHops_ && age_ < startupHoldHops_ && !muteProfileKnown_)
+            coldAfterSilence_ = true;
         silent_ = 0;
     }
     if (energy > 0) analyze();
@@ -1356,7 +1366,13 @@ void SpectralDenoiserV2::processFrame() noexcept {
         if (!transient && floorGain_ < 1.0f) applyResumeGain();
         --muteResumeHops_;
     } else if (energy > 0 && !transient && floorGain_ < 1.0f) {
-        for (int k = 0; k < bins_; ++k) spectrum_[k] *= std::max(gain_[k], floorGain_);
+        if (coldAfterSilence_) {
+            const float balance = std::min(firstHalfEnergy, secondHalfEnergy) /
+                                  std::max(firstHalfEnergy, secondHalfEnergy);
+            applyColdNoiseGain(balance);
+        } else {
+            for (int k = 0; k < bins_; ++k) spectrum_[k] *= std::max(gain_[k], floorGain_);
+        }
     }
     if (energy > 0) {
         synthesize();
@@ -1372,6 +1388,37 @@ void SpectralDenoiserV2::processFrame() noexcept {
     removeRumbleTone();
     removeMainsHum();
     std::copy_n(input_.begin() + hop_, hop_, input_.begin());
+}
+
+void SpectralDenoiserV2::applyColdNoiseGain(float balance) noexcept {
+    // Digital silence supplies no noise spectrum. Until the estimator has
+    // observations, only attenuate broadband, steady energy. Leave partial
+    // windows and spectrally concentrated onsets to the foreground guards.
+    const float steady = confidence(balance, 0.65f, 0.9f);
+    Bins power;
+    float sum = 0.0f, squaredPower = 0.0f;
+    if (steady > 0.0f) {
+        for (int k = 0; k < bins_; ++k) {
+            const float bin = std::norm(spectrum_[k]);
+            power[k] = bin;
+            sum += bin;
+            squaredPower += bin * bin;
+        }
+    }
+    const float spread = squaredPower > 0.0f ? sum * sum / (bins_ * squaredPower) : 0.0f;
+    const float amount = steady * confidence(spread, 0.30f, 0.45f) *
+        (1.0f - confidence(static_cast<float>(age_), startupHoldHops_, startupHops_));
+    if (amount == 0.0f) {
+        for (int k = 0; k < bins_; ++k) spectrum_[k] *= std::max(gain_[k], floorGain_);
+        return;
+    }
+    const float mean = sum / bins_;
+    for (int k = 0; k < bins_; ++k) {
+        const float peak = std::max({power[k], power[std::max(0, k - 1)], power[std::min(bins_ - 1, k + 1)]});
+        const float retain = confidence(peak, 3.0f * mean, 6.0f * mean);
+        const float coldGain = 1.0f - 0.3f * amount * (1.0f - retain);
+        spectrum_[k] *= std::max(floorGain_, std::min(gain_[k], coldGain));
+    }
 }
 
 void SpectralDenoiserV2::rememberMuteProfile() noexcept {
@@ -1601,7 +1648,7 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
         block_ = (block_ + 1) % kHistory;
         std::fill_n(history_[block_].begin(), bins_, kNoMinimum);
     }
-    if (age_ < std::max(fricativeFadeHops_, kSeedHops)) ++age_;
+    if (age_ < std::max(fricativeFadeHops_, kSeedHops) && ++age_ == startupHops_) coldAfterSilence_ = false;
 }
 
 void SpectralDenoiserV2::updateAirflow() noexcept {
@@ -1667,7 +1714,7 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
             const int end = std::min(bins_, k + radius + 1);
             return (prefix[end] - prefix[lo]) / (end - lo);
         };
-        const float hz = k * binHz_;
+        const auto& weights = maskWeights_[k];
         const float ratio = recentRatio[k];
         const float local = average(recent, detailRadius_);
         const float wide = average(recent, 3 * detailRadius_);
@@ -1682,9 +1729,8 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
 
         // An unvoiced breath may never form a peak. Confirm a sustained
         // lift over 75 ms, but follow its envelope on the 28 ms path.
-        const float air = confidence(hz, 5000.0f, 9500.0f);
-        const float body = confidence(hz, 100.0f, 250.0f) * (1.0f - air);
-        const float breath = body * confidence(average(slow, detailRadius_), 1.09f, 1.50f) *
+        const float air = weights.air;
+        const float breath = weights.body * confidence(average(slow, detailRadius_), 1.09f, 1.50f) *
             confidence(local, 0.89f, 1.47f) * (0.42f + 0.56f * confidence(ratio, 0.70f, 1.68f));
 
         // Keep short clicks and high fricatives ahead of the slow path.
@@ -1700,16 +1746,16 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
         // subtractor so broadband compensation does not erase them too.
         const float lift = smoothed_[k] / (target[k] * compensation);
         const float sustained = tone[k] * std::max({confidence(lift, 0.71f, 1.45f),
-            (1.0f - motorPresence_) * confidence(hz, 90.0f, 170.0f) * (1.0f - air),
-            ramp * (1.0f - confidence(hz, 145.0f, 260.0f))});
+            (1.0f - motorPresence_) * weights.pitch * (1.0f - air), ramp * weights.rumble});
         float protectedGain = std::max({detail, breath, attackGain, peak, sustained});
         if (settled < 1.0f) {
             const float first = confidence(local, 1.0f, 1.52f) * confidence(ratio, 0.36f, 1.04f);
             protectedGain = std::max(protectedGain, first * (1.0f - settled));
         }
-        const float low = (1.0f - confidence(hz, 35.0f, 115.0f)) * (1.0f - confidence(lift, 1.55f, 5.50f));
+        const float low = weights.low * (1.0f - confidence(lift, 1.55f, 5.50f));
         protectedGain *= 1.0f - low * settled;
         if (fricative > 0.0f) {
+            const float hz = k * binHz_;
             const float band = confidence(hz, 1000.0f, 2200.0f) * (1.0f - confidence(hz, 6000.0f, 8500.0f));
             protectedGain = std::max(protectedGain, fricative * band);
         }
@@ -1738,7 +1784,7 @@ void SpectralDenoiserV2::analyze() noexcept {
         spectrum_[j] = a + b;
         spectrum_[j + 1] = a - b;
     }
-    fft(false);
+    fft<false>();
 }
 
 void SpectralDenoiserV2::synthesize() noexcept {
@@ -1755,7 +1801,7 @@ void SpectralDenoiserV2::synthesize() noexcept {
         spectrum_[j] = positive[i] + second;
         spectrum_[j + 1] = positive[i] - second;
     }
-    fft(true);
+    fft<true>();
 
     const float scale = 1.0f / frame_;
     for (int i = 0; i < hop_; ++i) {
@@ -1764,12 +1810,12 @@ void SpectralDenoiserV2::synthesize() noexcept {
     }
 }
 
-void SpectralDenoiserV2::fft(bool inverse) noexcept {
+template <bool Inverse>
+void SpectralDenoiserV2::fft() noexcept {
     const auto stage = [&](int half) {
         for (int k = 0; k < frame_; k += 2 * half) {
             auto* even = spectrum_.data() + k;
-            if (inverse) butterflies<true>(even, even + half, twiddle_.data() + half, half);
-            else butterflies<false>(even, even + half, twiddle_.data() + half, half);
+            butterflies<Inverse>(even, even + half, twiddle_.data() + half, half);
         }
     };
     // Give the compiler fixed trip counts for the shortest stages.

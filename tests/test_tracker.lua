@@ -978,3 +978,18 @@ advance (1000)
 assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source") and
     stores.default[ids[loopback]]["target.object"] == "frame_mic_fft_v3_source",
     "restore the preceding public target when the new source stops delivering PCM during handoff")
+
+add_node (live_capture, "Audio/Sink", "live-filter")
+audio.objects[ids[live_source]].properties["frame-mic.live-noise.protocol"] = "2"
+set ("frame-mic.noise-mode", 4)
+link (raw, live_capture)
+link (live_source, loopback)
+assert (enabled (live_source) and protected_target (capture, live) == live,
+    "the cold DSP must own the public input before injecting a stall")
+probe_properties["frame-mic.capture-health"] = "stalled"
+probe_properties["frame-mic.capture-epoch"] = nil
+-- The host reports no DSP callback, even though the shared nodes and links exist.
+stores.filters[0]["frame-mic.live-noise-state"] = tostring (1 << 7)
+advance (250)
+assert (not enabled (live_source) and protected_target (capture, bare) == bare,
+    "a cold linked DSP that never delivers PCM must release the game to a working input")

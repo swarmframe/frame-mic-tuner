@@ -21,6 +21,7 @@ struct pw_stream_events;
 
 constexpr int kVoiceRate = 48000;          ///< 録音・再生のサンプリングレート（mono・int16）
 constexpr double kVoiceMaxSec = 10.0;      ///< 1 回の録音の上限（秒）
+constexpr double kVoiceRecordRequestSec = 3.0;
 constexpr size_t kVoiceHistory = 5;        ///< 残す件数
 constexpr int kWaveBins = 160;             ///< 小さい波形の本数
 
@@ -103,7 +104,7 @@ public:
      */
     bool startRecording(const MicState& settings, bool quickMode = false,
                         const std::function<bool()>& canRecord = {}, std::optional<NoiseMode> requested = {},
-                        const OutputProfile* profile = nullptr);
+                        const OutputProfile* profile = nullptr, double pressedAt = 0.0);
 
     /**
      * 録音を止めて、録った音を履歴のいちばん上に入れる（6 件目ならいちばん古いものを消す）。
@@ -158,6 +159,7 @@ public:
 private:
     class RecordingNoiseRoute;
     class EarlyRecording;
+    class CaptureHistory;
     struct StreamFailure {
         const char* reason = nullptr;
         char detail[160] = {};
@@ -177,11 +179,14 @@ private:
     unsigned lastCaptureBuffers_ = 0;
     unsigned captureMatchBuffers_ = 0;
     std::optional<NoiseMode> captureMatchingMode_;
+    double captureMatchAt_ = 0.0;
     double captureProgressAt_ = 0.0;
     bool captureOnDemand_ = false;
     std::string standbySourceName_;
     double nextRecordPrepare_ = 0.0;
     std::vector<int16_t> recordBuffer_;
+    std::unique_ptr<CaptureHistory> captureHistory_;
+    std::atomic<double> recordPressedAt_ {0.0};
     std::atomic<size_t> recordFrames_ {0};
     size_t lastRecordFrames_ = 0;
     StreamFailure recordFailure_;
@@ -195,8 +200,7 @@ private:
     double tapProgressAt_ = 0.0;
     double tapRetryAt_ = 0.0;
     std::string tapSource_;
-    std::unique_ptr<std::atomic<int16_t>[]> tapPreroll_;
-    std::atomic<size_t> tapPrerollFrames_ {0};
+    std::unique_ptr<CaptureHistory> tapPreroll_;
     size_t tapWarmEnd_ = 0;
     double nextEarlyPrepare_ = 0.0;
     std::optional<NoiseMode> earlyPrepareMode_;

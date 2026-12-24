@@ -176,6 +176,8 @@ if(BUILD_TESTING)
     $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v2> $<TARGET_FILE:frame-mic-xiphrnn>)
   add_test(NAME fft-v2-adaptation COMMAND ladspa-denoise-test
     --fft-v2-adaptation $<TARGET_FILE:frame-mic-fft-v2>)
+  add_test(NAME fft-v2-cold-silence COMMAND ladspa-denoise-test
+    --fft-v2-cold-silence $<TARGET_FILE:frame-mic-fft-v2>)
   add_test(NAME ladspa-denoise-fft-v3 COMMAND ladspa-denoise-test
     $<TARGET_FILE:frame-mic-denoise> $<TARGET_FILE:frame-mic-fft-v3>)
   add_test(NAME fft-v3-cold-modulation COMMAND ladspa-denoise-test
