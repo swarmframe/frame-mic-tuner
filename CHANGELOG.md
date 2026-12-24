@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 (2026-12-24)
+
+- **Less high-pitched background noise.** **FFT-v2** now quiets steady whines, even while you speak softly.
+- **A new menu for noise filters.** Find your earphone and speaker presets in **Simple Mode**, and pick a filter from the **Noise filter** menu in **Advanced Mode**.
+- **Easier Voice check comparisons.** Clips are now numbered so you can tell your takes apart. Choose **Delete** to remove any clip from the list.
+
 ## 0.5.0 (2026-12-23)
 
 - **Two new noise filters.** In **Fine-tune**, choose **FFT-v2** to quiet changing background sounds, like a fan speeding up, while helping breaths and whispers come through. You can also try **XiphRNN** for voice chat.
