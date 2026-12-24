@@ -568,7 +568,7 @@ const pw_stream_events& VoiceCheck::playEvents() {
     return events;
 }
 
-pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
+pw_stream* VoiceCheck::connectStream(const char* name, bool capture, bool standby) {
     pw_properties* props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY,
                                              capture ? "Capture" : "Playback", PW_KEY_NODE_NAME, name,
                                              PW_KEY_NODE_DESCRIPTION, "Frame Mic Tuner", PW_KEY_APP_NAME,
@@ -581,10 +581,10 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
     // A recording can be prepared before activation. Match it to the input
     // that was ready when it was prepared; playback still uses the default.
     if (capture) {
-        if (pw_properties_set(props, "frame-mic.voice-standby", "true") < 0 ||
+        if (pw_properties_set(props, "frame-mic.voice-standby", standby ? "true" : "false") < 0 ||
             (!standbySourceName_.empty() &&
              (pw_properties_set(props, PW_KEY_TARGET_OBJECT, standbySourceName_.c_str()) < 0 ||
-              pw_properties_set(props, "node.follow-default-target", "false") < 0 ||
+              pw_properties_set(props, "node.dont-move", "true") < 0 ||
               pw_properties_set(props, "node.dont-fallback", "true") < 0))) {
             pw_properties_free(props);
             return nullptr;
@@ -620,16 +620,27 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
     return stream;
 }
 
+pw_stream* VoiceCheck::connectRecording(bool standby) {
+    auto* stream = connectStream("frame-mic-tuner-record", true, standby);
+    if (stream) {
+        captureStream_.store(stream, std::memory_order_release);
+        recordRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_));
+        if (recordRoute_) recordRoute_->attach(stream);
+    }
+    return stream;
+}
+
 bool VoiceCheck::prepareRecording(const MicState& settings) {
     if (!settings.readyForVoiceCheck()) return false;
     if (recording()) return true;
     const double now = nowSeconds();
     const auto& source = settings.devices.defaultSourceName;
     const bool sourceChanged = standbySourceName_ != source;
-    const bool shouldRun = settings.captureWarmRequired ||
-        (!source.empty() && !settings.devices.defaultInputKey.empty() &&
-         !isBuiltinMic(settings.devices.defaultInputKey));
-    const bool policyChanged = sourceChanged || standbyRunning_ != shouldRun;
+    const auto& input = settings.devices.defaultInputKey;
+    const bool onDemand = source.empty() || !isBuiltinMic(input.empty() ? source : input);
+    const bool shouldRun = settings.captureWarmRequired && !onDemand;
+    const bool policyChanged = sourceChanged || standbyRunning_ != shouldRun || captureOnDemand_ != onDemand;
+    if (onDemand && !policyChanged && loop_ && recordBuffer_.size() == kRecordFrames) return true;
     if (!policyChanged && captureStream_ == nullptr && now < nextRecordPrepare_) return false;
     if (!ensureLoop()) {
         nextRecordPrepare_ = now + 1.0;
@@ -647,18 +658,19 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
     pw_thread_loop_lock(loop_);
     if (policyChanged) destroyStandbyRecording();
     standbyRunning_ = shouldRun;
+    captureOnDemand_ = onDemand;
+    // Even a connected, inactive stream can trigger a Bluetooth profile change.
+    if (onDemand) {
+        pw_thread_loop_unlock(loop_);
+        return true;
+    }
     if (captureStream_ == nullptr) {
         nextRecordPrepare_ = now + 1.0;
         lastCaptureBuffers_ = 0;
         captureBuffers_.store(0, std::memory_order_relaxed);
         captureProgressAt_ = 0.0;
-        auto* stream = connectStream("frame-mic-tuner-record", true);
-        captureStream_.store(stream, std::memory_order_release);
-        if (stream) {
-            recordRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_));
-            if (recordRoute_) recordRoute_->attach(stream);
-            if (standbyRunning_ && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
-        }
+        auto* stream = connectRecording(true);
+        if (stream && standbyRunning_ && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
     }
     const bool ready = captureReady(settings, now);
     if (ready) nextRecordPrepare_ = now + 1.0;
@@ -708,12 +720,13 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden() || !settings.readyForVoiceCheck()) return false;
     if (recording()) return true;
-    if (!captureStream_ || standbySourceName_ != settings.devices.defaultSourceName) return false;
+    if (!loop_ || (!captureOnDemand_ && !captureStream_) ||
+        standbySourceName_ != settings.devices.defaultSourceName) return false;
     finishPlayback("record_requested", false);  // スピーカーから出した音を録らないように
     VoiceClip pending;
     pending.recordedAt = std::time(nullptr);
     pending.quickMode = quickMode;
-    pending.noiseMode = settings.noiseMode();
+    pending.noiseMode = settings.activeLiveNoise.value_or(settings.noiseMode());
     pending.nsParamsKnown = settings.nsParams.vadKnown && settings.nsParams.graceKnown;
     pending.nsVad = settings.nsParams.vad;
     pending.nsGrace = settings.nsParams.grace;
@@ -728,7 +741,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     pending.inputKnown = !devices.defaultInputKey.empty();
     pending.externalMic = pending.inputKnown && !isBuiltinMic(devices.defaultInputKey);
     if (pending.inputKnown && !pending.externalMic && (settings.noiseSelection > 0 || settings.nsKnown))
-        pending.selectedNoiseMode = pending.noiseMode;
+        pending.selectedNoiseMode = settings.noiseMode();
     std::string sourceName;
     try {
         pending.outputName = output != nullptr ? output->name : devices.defaultOutputKey;
@@ -752,8 +765,9 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     const bool cancelled = hidden();
     int activationResult = 0;
     auto* stream = captureStream_.load(std::memory_order_relaxed);
-    const bool ready = captureReady(settings, recordProgressAt_);
-    if (!cancelled && ready) {
+    if (!cancelled && captureOnDemand_) stream = connectRecording(false);
+    const bool ready = captureOnDemand_ ? stream != nullptr : captureReady(settings, recordProgressAt_);
+    if (!cancelled && ready && !captureOnDemand_) {
         const spa_dict_item props[] = {{"frame-mic.voice-standby", "false"}};
         const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
         activationResult = pw_stream_update_properties(stream, &dict);
@@ -815,7 +829,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     recordFrames_.store(0, std::memory_order_relaxed);
     const spa_dict_item props[] = {{"frame-mic.voice-standby", "true"}};
     const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
-    if (failed || failure.reason || pw_stream_update_properties(stream, &dict) < 0 ||
+    if (captureOnDemand_ || failed || failure.reason || pw_stream_update_properties(stream, &dict) < 0 ||
         (!standbyRunning_ && pw_stream_set_active(stream, false) < 0)) {
         destroyStandbyRecording();
         nextRecordPrepare_ = 0.0;
@@ -946,6 +960,7 @@ void VoiceCheck::shutdown() {
     }
     nextRecordPrepare_ = 0.0;
     standbySourceName_.clear();
+    captureOnDemand_ = false;
     std::vector<int16_t>().swap(recordBuffer_);
 }
 

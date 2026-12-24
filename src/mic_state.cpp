@@ -603,9 +603,12 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     graph.preparesCapture = preparesCapture;
     graph.warmRequired = warmRequired;
     graph.voiceStandby = voiceStandby;
+    // Recording readiness follows the audio on the verified path. The request
+    // still needs its own acknowledgement before it can replace the saved mode.
+    const bool liveFlow = graph.livePath && liveNoise.active() &&
+        (captureStatus == "switching" || captureStatus == "fallback" || captureStatus == "failed");
     if (warmRequired && warmRequested && !flowingProbe.empty() &&
-        (!liveRequest.value || !graph.livePath || liveNoise.applied(liveRequest)) &&
-        (captureStatus.empty() || captureStatus == "ready" || (graph.livePath && captureStatus == "fallback"))) {
+        (captureStatus.empty() || captureStatus == "ready" || liveFlow)) {
         const bool flow = std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
             const auto source = nodes.find(link.output);
             return link.active && link.input == flowingProbe && source != nodes.end() &&
@@ -1394,7 +1397,7 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
         : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
     const bool unavailable = initial.liveNoise.available(static_cast<int>(NoiseMode::Off)) &&
                              !initial.liveNoise.available(selection);
-    if (unavailable && !initial.captureProtected) return error;
+    if (unavailable) return error;
     const auto previous = readNoiseSelection();
     if (!previous) return MicError::WriteNs;
     if (onlyIfChanged && previous->current == selection && previous->saved == selection &&
@@ -1402,17 +1405,15 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
          (initial.liveNoise.applied(initial.liveRequest) && initial.livePath && initial.allFrameRecordersLive) ||
          (!initial.warmRequired && initial.frameRecorders.empty()))) return MicError::None;
     using namespace std::chrono;
-    const bool saveProtection = initial.captureProtected && mode != NoiseMode::Off;
-    const auto saveIfCurrent = [&](bool saved = false) {
+    const auto saveIfCurrent = [&] {
         const auto actual = readNoiseSelection();
-        return actual && actual->current == selection && (saved ? actual->saved == selection : saveNoiseSelection(selection));
+        return actual && actual->current == selection &&
+            (actual->saved == selection || saveNoiseSelection(selection));
     };
     if (setNoiseSelection(selection).ok()) {
-        if (saveProtection && !saveIfCurrent()) return MicError::WriteNs;
-        if (unavailable) return error;
         if (!initial.warmRequired && initial.frameRecorders.empty()) {
             // An on-demand or external input has no live Frame audio to switch.
-            if (saveProtection || saveIfCurrent()) return MicError::None;
+            if (saveIfCurrent()) return MicError::None;
         } else {
             const auto deadline = steady_clock::now() + seconds(4);
             do {
@@ -1426,22 +1427,32 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
                         !graph.liveRequest.value && !initial.liveRequest.value;
                     if ((sameRequest || legacy) && graph.liveNoise.failed() == selection) break;
                     if ((sameRequest || legacy) && graph.liveNoise.active() == selection &&
-                        graph.livePath && graph.allFrameRecordersLive && saveIfCurrent(saveProtection)) return MicError::None;
+                        graph.livePath && graph.allFrameRecordersLive && saveIfCurrent()) return MicError::None;
                 }
                 std::this_thread::sleep_for(milliseconds(100));
             } while (steady_clock::now() < deadline);
             if (!initial.warmRequired) {
                 const auto graph = readNoiseGraph(mode);
-                if (graph.readable && graph.frameRecorders.empty() && saveIfCurrent(saveProtection)) return MicError::None;
+                if (graph.readable && graph.frameRecorders.empty() && saveIfCurrent()) return MicError::None;
             }
         }
     }
 
     const auto actual = readNoiseSelection();
-    // Restoring a former Off setting would send raw audio after a failed
-    // enable. Keep an enabled request protected across service restarts.
-    if ((!initial.captureProtected || mode == NoiseMode::Off) && actual &&
-        actual->current == selection && previous->current != selection) setNoiseSelection(previous->current);
+    if (actual && actual->current == selection && previous->current != selection) {
+        if (!initial.captureProtected || previous->current != static_cast<int>(NoiseMode::Off)) {
+            setNoiseSelection(previous->current);
+        } else {
+            // After a failed enable from Off, remember the already working
+            // denoiser if it has taken over. Report the failed selection.
+            const auto running = readNoiseGraph(mode);
+            const int backup = running.liveNoise.active();
+            if (running.warmReady && running.liveNoise.failed() == selection &&
+                backup > static_cast<int>(NoiseMode::Off) && setNoiseSelection(backup).ok()) {
+                saveNoiseSelection(backup);
+            }
+        }
+    }
     return error;
 }
 

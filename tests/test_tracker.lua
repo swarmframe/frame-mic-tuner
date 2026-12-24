@@ -806,6 +806,12 @@ live_active (5)
 advance (750)
 assert (status () == "ready" and epoch () == live_epoch)
 
+set ("frame-mic.noise-mode", 6)
+stores.filters[0]["frame-mic.live-noise-state"] = tostring (122 | (5 << 8) | (6 << 12) | ((live_request () >> 3) << 16))
+advance (250)
+assert (status () == "fallback" and epoch () == live_epoch,
+    "a failed switch with a healthy denoiser must leave the capture route ready")
+
 local capture = "alsa_loopback_stream." .. raw
 local function target (name, protocol)
   return { properties = { ["node.name"] = name }, get_associated_proxy = function ()

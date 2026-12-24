@@ -165,7 +165,7 @@ private:
     uint64_t nextId_ = 1;
     uint64_t nextClipNumber_ = 1;
 
-    // One stream is reused for the visible panel's entire capture session.
+    // A built-in standby stream can be reused while the panel remains open.
     std::atomic<pw_stream*> captureStream_ {nullptr};
     std::atomic<uint64_t> recordingId_ {0};
     std::atomic<bool> recordWriterActive_ {false};
@@ -173,6 +173,7 @@ private:
     unsigned lastCaptureBuffers_ = 0;
     double captureProgressAt_ = 0.0;
     bool standbyRunning_ = false;
+    bool captureOnDemand_ = false;
     std::string standbySourceName_;
     double nextRecordPrepare_ = 0.0;
     std::vector<int16_t> recordBuffer_;
@@ -201,6 +202,7 @@ private:
      * @return 使えるなら true
      */
     bool ensureLoop();
+    pw_stream* connectRecording(bool standby);  // Called with the control loop locked.
     void destroyStandbyRecording();  // Called with the control loop locked.
     bool captureReady(const MicState& settings, double now);  // Control loop locked.
 
@@ -225,7 +227,7 @@ private:
      * @param capture 録音なら true、再生なら false
      * @return ストリーム。失敗したら nullptr
      */
-    pw_stream* connectStream(const char* name, bool capture);
+    pw_stream* connectStream(const char* name, bool capture, bool standby = true);
 };
 
 /**

@@ -568,12 +568,12 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   warm_signature = signature
   warm_links = signature and linked or {}
   set_warm_epoch (metadata, warm_epoch or "pending")
-  if live_failed then
+  if live_failed and active == 0 then
     set_capture_status (metadata, "failed")
-  elseif using_live and not (live_ack and active == requested_noise) then
+  elseif using_live and not live_failed and not (live_ack and active == requested_noise) then
     set_capture_status (metadata, active == 0 and "pending" or "switching")
   elseif warm_epoch and probe.status == "flowing" and probe.epoch == warm_epoch then
-    local degraded = noise_fallback or ec_fallback or stock_noise_failed or bypass_filters or bypass_echo
+    local degraded = live_failed or noise_fallback or ec_fallback or stock_noise_failed or bypass_filters or bypass_echo
     if mode == 1 and requested_noise ~= 1 then
       set_capture_status (metadata, "bypass")
     else

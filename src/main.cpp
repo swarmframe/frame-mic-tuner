@@ -2781,13 +2781,8 @@ int runOverlay(const Options& options) {
             outputSync.dismissNotice();
             const auto profile = config.outputs.find(panel.viewedOutputKey());
             const double strength = profile == config.outputs.end() ? kSteadyDbDefault : profile->second.steadyDb;
-            const auto ticket = writeViewed(MicCommand::noiseMode(mode, strength));
-            if (ticket && state.liveNoiseProtected && mode != NoiseMode::Off) {
-                // Keep a requested protection across panel restarts even
-                // when the DSP cannot confirm the selection yet.
-                changeViewedProfile([&](OutputProfile& p) { p.setNoiseMode(mode); });
-            }
-            return;
+            writeViewed(MicCommand::noiseMode(mode, strength));
+            return;  // OutputSync saves the mode after the worker confirms it.
         }
         changeViewedProfile([&](OutputProfile& profile) {
             if (viewingLive()) writeViewed(MicCommand::noiseMode(mode, profile.steadyDb));

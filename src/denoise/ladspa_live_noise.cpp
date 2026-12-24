@@ -22,6 +22,7 @@ constexpr int kOff = 1;
 constexpr int kValve = 2;
 constexpr int kLegacy = 3;
 constexpr int kFftV2 = 4;
+constexpr int kXiph = 5;
 constexpr int kExperimental = 6;
 constexpr unsigned kBlock = 1024;
 constexpr auto kNoPort = std::numeric_limits<unsigned long>::max();
@@ -147,8 +148,10 @@ struct Switcher {
     std::atomic<uint64_t> processedFrames {0};
     unsigned available = 1U << kOff;
     int current = 0, candidate = 0, failed = 0;
+    int standby = 0;
     LiveNoiseRequest selection;
     unsigned rate, fadeLength, fadePosition = 0, remaining = 0;
+    unsigned standbyFrames = 0;
     unsigned retryFrames = 0;
     float latency = 0;
 
@@ -183,16 +186,27 @@ struct Switcher {
     }
 
     bool has(int mode) const { return mode >= kOff && mode <= kExperimental && (available & (1U << mode)); }
+
+    int backupMode() const {
+        for (const int mode : {kFftV2, kLegacy, kXiph, kValve, kExperimental}) {
+            if (has(mode)) return mode;
+        }
+        return 0;
+    }
+
     void publish() {
-        const uint64_t state = available | (current << 8) | (failed << 12) |
+        // Off can pass PCM during startup. Confirm it only when the standby
+        // is ready to handle a subsequent enable without a cold gap.
+        const int active = current == kOff && standby && standbyFrames ? 0 : current;
+        const uint64_t state = available | (active << 8) | (failed << 12) |
             (static_cast<uint64_t>(selection.generation()) << 16);
         if (status.load(std::memory_order_relaxed) != state) status.store(state, std::memory_order_release);
     }
 
     void reset() {
-        current = candidate = failed = 0;
+        current = candidate = failed = standby = 0;
         selection = {};
-        remaining = fadePosition = retryFrames = 0;
+        remaining = fadePosition = retryFrames = standbyFrames = 0;
         for (auto& algorithm : algorithms) {
             if (algorithm.instance && algorithm.descriptor->activate) algorithm.descriptor->activate(algorithm.instance);
             algorithm.resetDelay();
@@ -201,13 +215,17 @@ struct Switcher {
         publish();
     }
 
-    void startCandidate(int mode) {
-        candidate = mode;
-        algorithms[mode].resetDelay();
+    unsigned warmupFrames(int mode) const {
         const unsigned warmFrames = mode == kOff ? 0 : mode == kFftV2 ? rate * 65 / 100 :
             mode == kExperimental ? rate * 5 / 4 : rate / 4;
         // The first frames out of the delay line still belong to the unready DSP.
-        remaining = warmFrames + static_cast<unsigned>(std::lround(latency));
+        return warmFrames + static_cast<unsigned>(std::lround(latency));
+    }
+
+    void startCandidate(int mode) {
+        candidate = mode;
+        algorithms[mode].resetDelay();
+        remaining = warmupFrames(mode);
     }
 
     void select(LiveNoiseRequest next) {
@@ -216,12 +234,43 @@ struct Switcher {
         // Finish an audible fade before starting another, unless it would keep
         // sending unfiltered audio after the user enabled noise suppression.
         if (fadePosition && mode && current != kOff && candidate != kOff) return;
-        if (mode != kOff && (current == kOff || !mode)) current = 0;
         selection = next;
         candidate = failed = 0;
         remaining = fadePosition = retryFrames = 0;
-        if (mode && !has(mode)) failed = mode;
-        else if (mode && mode != current) startCandidate(mode);
+        if (!mode) {
+            current = standby = 0;
+            return;
+        }
+        if (mode == kOff) {
+            if (!current && !standby) {
+                standby = backupMode();
+                if (standby) {
+                    algorithms[standby].resetDelay();
+                    standbyFrames = warmupFrames(standby);
+                }
+            }
+        } else if (standby) {
+            // Only explicit Off sends unfiltered audio. On enable, reuse the
+            // denoiser that has already processed the same input behind Off.
+            current = standbyFrames == 0 ? standby : 0;
+            if (!current && mode == standby) {
+                candidate = mode;
+                remaining = standbyFrames;
+            }
+            standby = 0;
+        } else if (current == kOff) {
+            current = 0;
+        }
+        if (!has(mode)) {
+            failed = mode;
+            // Persisted modes can outlive a library or a system update.
+            // Only a confirmed missing filter takes this cold-start path.
+            if (!current) {
+                if (const int backup = backupMode()) startCandidate(backup);
+            }
+        } else if (mode != current && !candidate) {
+            startCandidate(mode);
+        }
     }
 
     bool process(int mode, const float* input, unsigned count) {
@@ -250,6 +299,10 @@ struct Switcher {
             }
             auto* output = ports[Output] + offset;
             const auto* input = ports[Input] + offset;
+            if (standby) {
+                if (process(standby, input, count)) standbyFrames -= std::min(standbyFrames, count);
+                else standbyFrames = warmupFrames(standby);
+            }
             const bool currentValid = current && process(current, input, count);
             const bool candidateValid = candidate && process(candidate, input, count);
             if (currentValid) {
@@ -266,10 +319,10 @@ struct Switcher {
                 if (candidateValid) {
                     blend(output, count);
                 } else {
-                    failed = candidate;
+                    failed = selection.mode();
                     candidate = 0;
                     fadePosition = 0;
-                    retryFrames = rate * 2;
+                    if (has(failed)) retryFrames = rate * 2;
                 }
             }
             publish();
@@ -293,10 +346,14 @@ struct Switcher {
             output[index] = (1.0f - mix) * output[index] + mix * next[index];
         }
         if (fadePosition >= fadeLength) {
+            if (candidate == kOff && current > kOff) {
+                standby = current;
+                standbyFrames = 0;
+            }
             current = candidate;
             candidate = 0;
             fadePosition = 0;
-            failed = 0;
+            if (current == selection.mode()) failed = 0;
         }
     }
 };

@@ -81,7 +81,9 @@ OutputProfile liveProfile(const MicState& state, const OutputProfile& base) {
     if (state.nsKnown && (state.hasNoiseSelector ||
                           (!checksNoiseRoute(base.noiseMode()) &&
                            (!state.steadyMissing || base.noiseMode() != NoiseMode::FftLegacy)))) {
-        live.setNoiseMode(state.noiseMode());
+        const auto mode = state.noiseMode();
+        if (!state.liveNoiseProtected || !state.captureWarmRequired || state.activeLiveNoise == mode)
+            live.setNoiseMode(mode);
     }
     if (state.nsParams.vadKnown && state.nsParams.graceKnown) {
         live.nsVad = clampNsVad(state.nsParams.vad);

@@ -53,16 +53,32 @@ int main(int argc, char** argv) {
     bool ok = check(silent(), "The unconfigured filter leaked input");
     apply(off);
     run(15);
+    ok &= check(!apply(off).applied(off) && output.back() == 0.1f,
+                "A cold Off request must pass audio and wait for its standby before confirming readiness");
+    run(60);
     ok &= check(apply(off).applied(off) && output.back() == 0.1f, "An explicit Off request must pass audio");
     const float latency = controls.back();
     apply(fft);
     run(1);
-    ok &= check(silent() && !apply(fft).applied(fft), "Enabling noise suppression leaked the Off output");
-    run(124);
-    ok &= check(silent() && !apply(fft).applied(fft), "Cold FFT audio escaped before warmup and delay");
-    run(10);
+    ok &= check(apply(fft).active() == 4 && !apply(fft).applied(fft) && output.back() != 0.1f,
+                "Enabling noise suppression did not immediately use the already-warmed denoiser");
+    run(135);
     ok &= check(apply(fft).applied(fft), "The FFT algorithm did not take over after warmup");
     ok &= check(controls.back() == latency, "Switching changed the filter latency");
+
+    apply(off);
+    run(8);
+    ok &= check(apply(off).applied(off) && output.back() == 0.1f, "Switching Off did not return to unfiltered audio");
+    apply(fft);
+    run(1);
+    ok &= check(apply(fft).applied(fft), "Re-enabling the last filter required a second warmup");
+
+    descriptor.activate(instance);
+    apply(fft);
+    run(125);
+    ok &= check(silent() && !apply(fft).applied(fft), "Cold FFT audio escaped before warmup and delay");
+    run(10);
+    ok &= check(apply(fft).applied(fft), "The cold-start FFT never became active");
 
     apply(fftV2);
     run(5);
@@ -98,6 +114,9 @@ int main(int argc, char** argv) {
         descriptor.activate(instance);
         run(10);
         ok &= check(silent() && apply(missing).active() == 0, "An unavailable cold-start mode leaked audio");
+        run(70);
+        ok &= check(apply(missing).active() == 4 && apply(missing).failed() == 2 && !apply(missing).applied(missing),
+                    "An unavailable saved mode prevented a working denoiser from restoring capture");
     }
 
     descriptor.activate(instance);
