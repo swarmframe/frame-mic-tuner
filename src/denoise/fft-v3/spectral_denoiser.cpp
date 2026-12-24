@@ -1522,6 +1522,11 @@ void SpectralDenoiserV3::processFrame() noexcept {
     const bool levelDrop = energy < 0.35f * frameEnergy_;
     const bool completeLevelDrop = levelDrop &&
         firstHalfEnergy >= 0.35f * secondHalfEnergy && secondHalfEnergy >= 0.35f * firstHalfEnergy;
+    // Require a sharp drop from a clearly voiced sound. Quiet mouth
+    // activity alone can produce a similarly concentrated upper-band burst.
+    const bool possibleHighFrequencyPop = upperBandTransient && !fullBandTransient && !pop &&
+        (pitchHold_ || bassHold_) && peakEdges > 0.85f * edgeEnergy &&
+        frameEnergy_ > frame_ * (0.004f * 0.004f) && energy < 0.04f * frameEnergy_;
     frameEnergy_ += smoothStep_ * (energy - frameEnergy_);
     if (!levelDrop) levelDropChecked_ = false;
     abruptRiseHops_ = abruptRise ? blockHops_ : std::max(0, abruptRiseHops_ - 1);
@@ -1593,11 +1598,7 @@ void SpectralDenoiserV3::processFrame() noexcept {
         resetPhaseHistory();
         voicedSupport_ *= 0.93f;
     }
-    if (transient && floorGain_ < 1.0f) {
-        const bool possibleHighFrequencyPop = !pop && levelDrop &&
-            upperBandTransient && peakEdges > 0.85f * edgeEnergy;
-        applyTransientGains(possibleHighFrequencyPop);
-    }
+    if (transient && floorGain_ < 1.0f) applyTransientGains(possibleHighFrequencyPop);
     if (energy > 0 && !transient && floorGain_ < 1.0f) {
         for (int k = 0; k < bins_; ++k) spectrum_[k] *= gain_[k];
     }

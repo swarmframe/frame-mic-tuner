@@ -701,7 +701,8 @@ void checkFftVoiceTailPop(const char* v3) {
                 input[start + i] += burst[start + i];
             }
             auto output = process(v3, input, 513);
-            require(std::equal(clean.audio.begin(), clean.audio.begin() + start, output.audio.begin()),
+            const int voiceEnd = 134 * kRate / 100 + clean.delay;
+            require(std::equal(clean.audio.begin(), clean.audio.begin() + voiceEnd, output.audio.begin()),
                     "filter changed the preceding speech while repairing a tail pop");
             for (int i = start; i < start + length; ++i) {
                 output.audio[i + output.delay] -= clean.audio[i + clean.delay];
@@ -1086,12 +1087,18 @@ void checkFftSoftVoiceDetail(const char* v2) {
     constexpr double duration = 1.55;
     auto background = whiteNoise(5 * kRate, 1.0f, 8);
     shapeNoise(background, 680);
-    setRms(background, 0.0001f);
+    setRms(background, 0.00007f);
+    const auto hiss = whiteNoise(background.size(), 0.00001f, 65);
+    auto room = whiteNoise(background.size(), 1.0f, 146);
+    shapeNoise(room, 550, true);
+    shapeNoise(room, 2100);
+    setRms(room, 0.00002f);
+    for (std::size_t i = 0; i < background.size(); ++i) background[i] += hiss[i] + room[i];
     auto detail = whiteNoise(background.size(), 1.0f, 11);
     shapeNoise(detail, 3100, true);
     shapeNoise(detail, 3100, true);
     shapeNoise(detail, 8500);
-    setRms(detail, 0.00022f);
+    setRms(detail, 0.0001f);
     auto mix = background;
     double phase = 0;
     for (int i = 0; i < duration * kRate; ++i) {
