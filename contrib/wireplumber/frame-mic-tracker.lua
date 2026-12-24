@@ -10,7 +10,7 @@
 --     wpctl settings --save frame-mic.echo-cancel false       # エコー除去を切る（すぐ反映・再起動後も残る）
 --     wpctl settings --save frame-mic.noise-suppression true  # ノイズ除去を入れる
 --     wpctl settings --save frame-mic.auto-gain false         # エコー除去の自動音量調整を切る
---   PipeWire の再起動は要らない。常時ウォーム時、録音中のノイズ除去モードの変更はアイドルまで待つ。
+--   The live filter switches algorithms without moving the recording streams.
 -- - エコー除去は、出力によらず本体（echo_cancel_*）だけを使い、予備（echo_cancel_fallback_*、SteamOS 20261015 から）は
 --   使わない。Valve は Frame のスピーカー以外の出力で予備を使い、その消す音の側を今の出力の手前に入れるが、
 --   USB-C のドングルではそこから出力へのつながりが動き出せず、音が全部出なくなった（0.3.4）。予備のマイクの側だけを
@@ -44,6 +44,7 @@ local LIVE_CAPTURE = "frame_mic_live_noise_capture"
 local LIVE_FILTER = "frame-mic-tuner-live-noise"
 local LIVE_REQUEST = "frame-mic.live-noise-request"
 local LIVE_STATE = "frame-mic.live-noise-state"
+local SILENCE_SOURCE = "frame_mic_protected_silence"
 watched_nodes[LIVE_SOURCE], watched_nodes[LIVE_CAPTURE] = true, true
 for mode, filter in pairs (NS_FILTERS) do
   ns_modes[filter.source] = mode
@@ -62,6 +63,52 @@ local function noise_mode ()
   if Settings.get_boolean ("frame-mic.steady-noise") then return 3 end
   return Settings.get_boolean ("frame-mic.noise-suppression") and 2 or 1
 end
+local linking = require ("linking-utils")
+local silence_source = LocalNode ("adapter", {
+  ["factory.name"] = "support.null-audio-sink",
+  ["node.name"] = SILENCE_SOURCE,
+  ["node.description"] = "Frame Mic Tuner protected silence",
+  ["node.virtual"] = "true",
+  -- Use the null sink's monitor and leave its input disconnected. A stream
+  -- is selectable by this hook without becoming a default playback device.
+  ["media.class"] = "Stream/Input/Audio",
+  ["node.autoconnect"] = "false",
+  ["state.restore-props"] = "false",
+  ["state.restore-target"] = "false",
+  ["adapter.auto-port-config"] = "{ mode = dsp monitor = true position = preserve }",
+  ["audio.position"] = "MONO",
+})
+if silence_source then silence_source:activate (Feature.Proxy.BOUND) end
+
+-- Protect the input leg of the existing public loopback. A healthy route
+-- links straight to the live DSP as before, with no extra node or buffering.
+SimpleEventHook {
+  name = "frame-mic-protect-capture",
+  after = "linking/get-filter-from-target",
+  before = "linking/prepare-link",
+  interests = { EventInterest { Constraint { "event.type", "=", "select-target" } } },
+  execute = function (event)
+    local _, om, _, props, flags, target = linking:unwrap_select_target_event (event)
+    local name = props ["node.name"]
+    local target_name = target and target.properties ["node.name"]
+    if name ~= BUILTIN_CAPTURE_LOOPBACK and (target_name ~= BUILTIN_SOURCE or
+        props ["media.class"] ~= "Stream/Input/Audio" or props ["node.virtual"] == "true" or flags.has_defined_target) then
+      return
+    end
+    if target_name == LIVE_SOURCE then
+      local node = target:get_associated_proxy ("node")
+      if node and node.properties ["frame-mic.live-noise.protocol"] == "2" then return end
+    end
+    if noise_mode () == 1 then return end
+    -- Drive the existing loopback with silence when the DSP is missing.
+    -- A missing silence node must leave the input unlinked, never on raw PCM.
+    local silence = silence_source and om:lookup {
+      type = "SiLinkable", Constraint { "node.name", "=", SILENCE_SOURCE },
+    }
+    flags.can_passthrough = false
+    event:set_data ("target", silence)
+  end,
+}:register ()
 -- 自動音量調整なしのエコー除去のノードと、マイク側の smart filter の名前（同じファイル）
 local OWN_EC_SOURCE = "frame_mic_ec_source"
 local OWN_EC_SINK = "frame_mic_ec_sink"
@@ -121,6 +168,7 @@ local trial_mode, trial_base, trial_generation, applied_trial = 0, 0, 0, 0
 local frame_recorders = {}
 local selected_ec, selected_ns
 local live_pair
+local live_request_metadata
 local requested_noise, policy_noise, requested_echo
 local echo_enabled
 local echo_deferred = false
@@ -138,6 +186,11 @@ local function set_capture_status (metadata, value)
   if metadata and metadata:find (0, CAPTURE_STATUS_KEY) ~= value then
     metadata:set (0, CAPTURE_STATUS_KEY, "Spa:String", value)
   end
+end
+
+local function live_metadata_int (metadata, key)
+  local value = metadata and math.tointeger (tonumber ((metadata:find (0, key))))
+  return value and value > 0 and value or 0
 end
 
 -- フィルターのノード（Valve の設定で steamos.mic_filter = true が付いているもの）
@@ -471,9 +524,13 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   if not state.keep_warm then return end
   local signature, linked = nil, {}
   local metadata = find_metadata ("filters")
-  local live_state = metadata and tonumber ((metadata:find (0, LIVE_STATE))) or 0
+  local live_state = live_metadata_int (metadata, LIVE_STATE)
+  local request = live_metadata_int (metadata, LIVE_REQUEST)
   local using_live = selected_ns == LIVE_SOURCE
-  local mode = bypass_filters and 1 or (using_live and ((live_state >> 8) & 7) or policy_noise)
+  local active = (live_state >> 8) & 7
+  local live_ack = request > 0 and (request & 7) == requested_noise and (live_state >> 16) == (request >> 3)
+  local live_failed = using_live and live_ack and ((live_state >> 12) & 7) == requested_noise
+  local mode = bypass_filters and 1 or (using_live and requested_noise or policy_noise)
   local echo_active = echo_enabled and not bypass_filters and not bypass_echo
   if warm_input and microphone_generation and mode ~= 0
       and (not echo_active or not requested_echo or selected_ec or ec_fallback)
@@ -502,17 +559,22 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   end
   if signature and signature ~= warm_signature then
     warm_generation = warm_generation + 1
-    warm_epoch = ("%d/%d/%s"):format (mode, warm_generation, signature)
+    -- The live DSP measures its own warmup. The probe certifies topology and
+    -- flow once, so switching DSP on unchanged links needs no second warmup.
+    warm_epoch = ("%d/%d/%s"):format (using_live and 1 or mode, warm_generation, signature)
   elseif not signature then
     warm_epoch = nil
   end
   warm_signature = signature
   warm_links = signature and linked or {}
   set_warm_epoch (metadata, warm_epoch or "pending")
-  if warm_epoch and probe.status == "flowing" and probe.epoch == warm_epoch then
-    local live_failed = using_live and mode ~= requested_noise and ((live_state >> 12) & 7) == requested_noise
-    local degraded = live_failed or noise_fallback or ec_fallback or stock_noise_failed or bypass_filters or bypass_echo
-    if mode == 1 and requested_noise ~= 1 and (not using_live or live_failed) then
+  if live_failed then
+    set_capture_status (metadata, "failed")
+  elseif using_live and not (live_ack and active == requested_noise) then
+    set_capture_status (metadata, active == 0 and "pending" or "switching")
+  elseif warm_epoch and probe.status == "flowing" and probe.epoch == warm_epoch then
+    local degraded = noise_fallback or ec_fallback or stock_noise_failed or bypass_filters or bypass_echo
+    if mode == 1 and requested_noise ~= 1 then
       set_capture_status (metadata, "bypass")
     else
       set_capture_status (metadata, degraded and "fallback" or "ready")
@@ -559,6 +621,7 @@ local function watch_recording_route ()
     apply_all (recording)
     return true
   end
+  verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   if recording and real_count == 0 then
     -- Keep ownership through short relinks. A paused stream can be ignored
     -- for PCM checks, but its retained link still protects the warm policy.
@@ -571,7 +634,6 @@ local function watch_recording_route ()
     apply_all (false)
     return true
   end
-  verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   -- Count module startup independently of application capture lifetimes.
   -- A first recorder arriving during registration is not a filter failure.
   if state.keep_warm and microphone_generation and
@@ -632,6 +694,8 @@ local function watch_recording_route ()
         bypass_echo = true
         Log.warning ("frame-mic-diag event=route.pcm_stalled action=bypass_echo")
         apply_all ()
+      elseif selected_ns == LIVE_SOURCE and requested_noise ~= 1 then
+        if warm_retry_checks == 0 then restart_warm_probe () end
       elseif not bypass_filters then
         bypass_filters = true
         Log.warning ("frame-mic-diag event=route.pcm_stalled action=bypass_filters")
@@ -722,13 +786,20 @@ local function watch_recording_route ()
   else
     route_failures = route_failures + 1
     if route_failures >= (state.keep_warm and ROUTE_STARTUP_CHECKS or ROUTE_CONFIRM_CHECKS) then
+      if selected_ns == LIVE_SOURCE and requested_noise ~= 1 and ec_ok then
+        -- Rescan a broken route with backoff. Disabling the live filter here
+        -- used to hand the public input to the raw mic while a game was open.
+        route_failures = 0
+        if warm_retry_checks == 0 then restart_warm_probe () end
+        return true
+      end
       if not ec_ok or not ns_ok then
         if not ec_ok then
           if selected_ec then ec_fallback = true else bypass_echo = true end
         end
-        if not ns_ok and selected_ns == LIVE_SOURCE then
+        if not ns_ok and selected_ns == LIVE_SOURCE and requested_noise == 1 then
           bypass_filters = true
-        elseif not ns_ok then
+        elseif not ns_ok and selected_ns ~= LIVE_SOURCE then
           if stock_noise_failed then backup_noise_failed = true
           elseif selected_ns then noise_fallback = true
           else stock_noise_failed = true end
@@ -790,10 +861,11 @@ apply_all = function (recording)
     local generation = props and (props ["object.serial"] or props ["object.id"])
     if watched_nodes[name] and generation then
       live_nodes[name] = { generation = generation, state = node:get_state (),
-        passive = props ["node.passive"] == "true" }
+        passive = props ["node.passive"] == "true", protocol = props ["frame-mic.live-noise.protocol"] }
     end
   end
-  local next_live_pair = node_generation (live_nodes, { LIVE_SOURCE, LIVE_CAPTURE })
+  local next_live_pair = live_nodes[LIVE_SOURCE] and live_nodes[LIVE_SOURCE].protocol == "2"
+      and node_generation (live_nodes, { LIVE_SOURCE, LIVE_CAPTURE }) or nil
   local live_changed = next_live_pair ~= live_pair
   live_pair = next_live_pair
   local trial = not live_pair and trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
@@ -958,9 +1030,13 @@ apply_all = function (recording)
     set_disabled (metadata, id, "false")
   end
   local warm_value = can_warm and "true" or "false"
-  local live_value = live_pair and tostring (requested_noise) or "0"
-  if metadata:find (0, LIVE_REQUEST) ~= live_value then
-    metadata:set (0, LIVE_REQUEST, "Spa:String", live_value)
+  local live_request = live_metadata_int (metadata, LIVE_REQUEST)
+  if live_changed or metadata ~= live_request_metadata or (live_request >> 3) == 0
+      or (live_request & 7) ~= requested_noise then
+    local generation = ((live_request >> 3) % 0xffffffff) + 1
+    live_request_metadata = metadata
+    metadata:set (0, LIVE_REQUEST, "Spa:String", tostring ((generation << 3) | requested_noise))
+    if keep_warm and live_pair then set_capture_status (metadata, "switching") end
   end
   if metadata:find (0, WARM_KEY) ~= warm_value then
     metadata:set (0, WARM_KEY, "Spa:String:JSON", warm_value)
@@ -973,7 +1049,8 @@ apply_all = function (recording)
       for node_id, disabled in pairs (expected) do
         if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
       end
-      Core.update_properties { ["frame-mic.tracker-ready"] = "true", ["frame-mic.capture-preflight"] = "true" }
+      Core.update_properties { ["frame-mic.tracker-ready"] = "true", ["frame-mic.capture-preflight"] = "true",
+        ["frame-mic.capture-protected"] = "true" }
       tracker_ready, ready_metadata = true, metadata
       Log.notice ("frame-mic-diag level=notice event=tracker.ready stage=metadata_readback")
     end)

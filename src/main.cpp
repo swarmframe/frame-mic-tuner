@@ -2653,7 +2653,7 @@ int runOverlay(const Options& options) {
         model.state = state;
         model.voice = voice.view();
         model.recordWaiting = recordWaiting();
-        model.noiseSwitching = state.liveNoise && state.writesDone < noiseSwitchTicket;
+        model.noiseSwitching = state.liveNoiseSwitching || (state.liveNoise && state.writesDone < noiseSwitchTicket);
         model.update = updater.status();
         model.updateNeedsRestart = updateNeedsRestart;
         model.activeOutputKey = outputSync.activeKey();
@@ -2781,8 +2781,13 @@ int runOverlay(const Options& options) {
             outputSync.dismissNotice();
             const auto profile = config.outputs.find(panel.viewedOutputKey());
             const double strength = profile == config.outputs.end() ? kSteadyDbDefault : profile->second.steadyDb;
-            writeViewed(MicCommand::noiseMode(mode, strength));
-            return;  // OutputSync saves the live mode after the worker confirms it.
+            const auto ticket = writeViewed(MicCommand::noiseMode(mode, strength));
+            if (ticket && state.liveNoiseProtected && mode != NoiseMode::Off) {
+                // Keep a requested protection across panel restarts even
+                // when the DSP cannot confirm the selection yet.
+                changeViewedProfile([&](OutputProfile& p) { p.setNoiseMode(mode); });
+            }
+            return;
         }
         changeViewedProfile([&](OutputProfile& profile) {
             if (viewingLive()) writeViewed(MicCommand::noiseMode(mode, profile.steadyDb));

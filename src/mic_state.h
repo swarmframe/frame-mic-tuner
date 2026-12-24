@@ -177,6 +177,8 @@ struct MicState {
     bool captureWarmRequired = false;
     bool captureWarmReady = false;
     bool liveNoise = false;
+    bool liveNoiseProtected = false;
+    bool liveNoiseSwitching = false;
     std::optional<NoiseMode> activeLiveNoise;
     bool readyForVoiceCheck() const { return loaded && (!captureWarmRequired || captureWarmReady); }
     std::string pendingNoiseOutput;  ///< Saved output profile whose noise-mode write is unresolved.

@@ -131,7 +131,6 @@ pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& li
 }
 
 struct CaptureProbe {
-    using SwitchNoise = unsigned (*)(unsigned);
     pw_core* core;
     pw_registry* registry;
     pw_metadata* filters = nullptr;
@@ -145,15 +144,19 @@ struct CaptureProbe {
     unsigned retryDelay = 0;
     CaptureEpoch requestedEpoch {};
     void* liveLibrary = nullptr;
-    SwitchNoise switchNoise = nullptr;
-    unsigned liveRequest = 0, livePublished = 0;
+    LiveNoiseControl switchNoise = nullptr;
+    LiveNoiseRequest liveRequest;
+    uint64_t livePublished = 0;
+    uint64_t lastDspFrames = 0;
+    unsigned dspStallChecks = 0;
+    bool dspStalled = false;
 
     explicit CaptureProbe(pw_core* connection)
         : core(connection), registry(pw_core_get_registry(core, PW_VERSION_REGISTRY, 0)) {
         if (const char* directory = std::getenv("LADSPA_PATH")) {
             const auto path = std::string(directory) + "/" + kLiveNoisePlugin;
             liveLibrary = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (liveLibrary) switchNoise = reinterpret_cast<SwitchNoise>(dlsym(liveLibrary, "frame_mic_live_noise"));
+            if (liveLibrary) switchNoise = reinterpret_cast<LiveNoiseControl>(dlsym(liveLibrary, kLiveNoiseControl));
         }
         if (!registry) return;
         static const pw_registry_events events = {
@@ -206,9 +209,13 @@ struct CaptureProbe {
                     }
                 }
                 if (!key || std::string_view(key) == kLiveNoiseRequest) {
-                    const auto requested = value ? std::string_view(value) : std::string_view{};
-                    probe.liveRequest = key && requested.size() == 1 && requested[0] >= '1' && requested[0] <= '6'
-                        ? static_cast<unsigned>(requested[0] - '0') : 0;
+                    probe.liveRequest = key && value ? LiveNoiseRequest::parse(value) : LiveNoiseRequest{};
+                    // During an update the previously installed tracker can
+                    // still send a mode with no generation until it reloads.
+                    const std::string_view legacy = key && value ? value : "";
+                    if (!probe.liveRequest.value && legacy.size() == 1 && legacy[0] >= '1' && legacy[0] <= '6')
+                        probe.liveRequest = LiveNoiseRequest::make(legacy[0] - '0', 1);
+                    if (probe.switchNoise) probe.switchNoise(probe.liveRequest.value, nullptr);
                 }
                 if (key && std::string_view(key) == kLiveNoiseState) probe.livePublished = LiveNoiseState::parse(value ? value : "").value;
                 return 0;
@@ -226,16 +233,29 @@ struct CaptureProbe {
         requestedWarm = false;
         requestedProbeRetry = 0;
         requestedEpoch = {};
-        liveRequest = livePublished = 0;
+        liveRequest = {};
+        livePublished = 0;
+        if (switchNoise) switchNoise(0, nullptr);
     }
 
     void update() {
         if (switchNoise) {
-            const unsigned current = switchNoise(liveRequest);
+            uint64_t frames = 0;
+            uint64_t current = switchNoise(liveRequest.value, &frames);
+            // Only diagnose a stopped DSP when the warm probe has proven
+            // the same topology is still linked and delivering PCM.
+            if (liveRequest.value && requestedWarm && requestedEpoch[0] && requestedEpoch == health.publishedEpoch &&
+                health.health == "flowing" && frames == lastDspFrames) {
+                ++dspStallChecks;
+            } else {
+                dspStallChecks = 0;
+            }
+            lastDspFrames = frames;
+            if (dspStallChecks >= kStallChecks) current &= ~(uint64_t{7} << 8);
+            dspStalled = dspStallChecks >= 5000 / kCheckMs;
             if (filters && current != livePublished) {
-                char value[16];
-                std::snprintf(value, sizeof(value), "%u", current);
-                if (pw_metadata_set_property(filters, PW_ID_CORE, kLiveNoiseState, "Spa:String", value) >= 0)
+                const auto value = std::to_string(current);
+                if (pw_metadata_set_property(filters, PW_ID_CORE, kLiveNoiseState, "Spa:String", value.c_str()) >= 0)
                     livePublished = current;
             }
         }
@@ -310,12 +330,23 @@ int runFilterHost(const char* configPath) {
         spa_hook coreListener {};
         pw_core_add_listener(core, &coreListener, &coreEvents, &connection);
         CaptureProbe probe(core);
-        auto* timer = pw_loop_add_timer(loop, [](void* data, uint64_t) { static_cast<CaptureProbe*>(data)->update(); }, &probe);
+        struct Tick {
+            CaptureProbe& probe;
+            pw_main_loop* loop;
+        } tick {probe, mainLoop};
+        auto* timer = pw_loop_add_timer(loop, [](void* data, uint64_t) {
+            auto& tick = *static_cast<Tick*>(data);
+            tick.probe.update();
+            if (tick.probe.dspStalled) {
+                std::fprintf(stderr, "frame-mic-diag event=filters.dsp_stalled action=restart_host\n");
+                pw_main_loop_quit(tick.loop);
+            }
+        }, &tick);
         if (timer) {
             timespec interval {0, kCheckMs * 1000000L};
             timespec start {0, 1};
             if (pw_loop_update_timer(loop, timer, &start, &interval, false) >= 0) {
-                result = pw_main_loop_run(mainLoop) < 0 || connection.disconnected ? 1 : 0;
+                result = pw_main_loop_run(mainLoop) < 0 || connection.disconnected || probe.dspStalled ? 1 : 0;
             }
             pw_loop_destroy_source(loop, timer);
         } else {

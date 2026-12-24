@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
@@ -19,12 +21,15 @@ namespace {
 constexpr int kOff = 1;
 constexpr int kValve = 2;
 constexpr int kLegacy = 3;
+constexpr int kFftV2 = 4;
 constexpr int kExperimental = 6;
 constexpr unsigned kBlock = 1024;
 constexpr auto kNoPort = std::numeric_limits<unsigned long>::max();
-static_assert(std::atomic<unsigned>::is_always_lock_free);
-std::atomic<unsigned> request {0};
-std::atomic<unsigned> status {0};
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+std::atomic<uint64_t> request {0};
+struct Switcher;
+std::mutex instancesMutex;
+std::list<Switcher*> instances;
 
 enum Port : unsigned long {
     Input, Output, Vad, Grace, LegacyStrength, V2Strength, V3Strength, Latency, PortCount
@@ -111,27 +116,40 @@ struct Algorithm {
         cursor = 0;
     }
 
-    void process(const float* samples, unsigned count) {
+    bool process(const float* samples, unsigned count, bool passthrough) {
         if (instance) {
-            std::copy_n(samples, count, input.data());
+            std::transform(samples, samples + count, input.begin(), [](float sample) {
+                return std::isfinite(sample) ? sample : 0.0f;
+            });
             descriptor->run(instance, count);
-        } else {
+        } else if (passthrough) {
             std::copy_n(samples, count, output.data());
+        } else {
+            return false;
         }
-        if (delay.empty()) return;
+        if (!std::all_of(output.begin(), output.begin() + count, [](float sample) { return std::isfinite(sample); })) {
+            resetDelay();
+            return false;
+        }
+        if (delay.empty()) return true;
         for (unsigned index = 0; index < count; ++index) {
             std::swap(output[index], delay[cursor]);
             if (++cursor == delay.size()) cursor = 0;
         }
+        return true;
     }
 };
 
 struct Switcher {
     std::array<Algorithm, kExperimental + 1> algorithms;
     std::array<float*, PortCount> ports {};
+    std::atomic<uint64_t> status {0};
+    std::atomic<uint64_t> processedFrames {0};
     unsigned available = 1U << kOff;
-    int current = 0, candidate = 0, failed = 0, lastRequest = 0;
+    int current = 0, candidate = 0, failed = 0;
+    LiveNoiseRequest selection;
     unsigned rate, fadeLength, fadePosition = 0, remaining = 0;
+    unsigned retryFrames = 0;
     float latency = 0;
 
     explicit Switcher(unsigned long sampleRate)
@@ -155,14 +173,26 @@ struct Switcher {
         for (int mode = kOff; mode <= kExperimental; ++mode)
             if (has(mode)) algorithms[mode].align(latency);
         publish();
+        const std::lock_guard lock(instancesMutex);
+        instances.push_back(this);
+    }
+
+    ~Switcher() {
+        const std::lock_guard lock(instancesMutex);
+        instances.remove(this);
     }
 
     bool has(int mode) const { return mode >= kOff && mode <= kExperimental && (available & (1U << mode)); }
-    void publish() const { status.store(available | (current << 8) | (failed << 12), std::memory_order_release); }
+    void publish() {
+        const uint64_t state = available | (current << 8) | (failed << 12) |
+            (static_cast<uint64_t>(selection.generation()) << 16);
+        if (status.load(std::memory_order_relaxed) != state) status.store(state, std::memory_order_release);
+    }
 
     void reset() {
-        current = candidate = failed = lastRequest = 0;
-        remaining = fadePosition = 0;
+        current = candidate = failed = 0;
+        selection = {};
+        remaining = fadePosition = retryFrames = 0;
         for (auto& algorithm : algorithms) {
             if (algorithm.instance && algorithm.descriptor->activate) algorithm.descriptor->activate(algorithm.instance);
             algorithm.resetDelay();
@@ -171,75 +201,102 @@ struct Switcher {
         publish();
     }
 
-    void select(int mode) {
-        if (!mode || mode == lastRequest || fadePosition) return;
-        lastRequest = mode;
-        candidate = failed = 0;
-        if (!has(mode)) {
-            failed = mode;
-            // A missing candidate leaves the current filter running. Only
-            // choose a backup here if this is the initial start.
-            if (!current) current = has(kValve) ? kValve : has(kLegacy) ? kLegacy : kOff;
-        } else if (!current) {
-            current = mode;
-        } else if (mode != current) {
-            candidate = mode;
-            algorithms[candidate].resetDelay();
-            remaining = mode == kExperimental ? rate * 5 / 4 : rate / 4;
-        }
-        publish();
+    void startCandidate(int mode) {
+        candidate = mode;
+        algorithms[mode].resetDelay();
+        const unsigned warmFrames = mode == kOff ? 0 : mode == kFftV2 ? rate * 65 / 100 :
+            mode == kExperimental ? rate * 5 / 4 : rate / 4;
+        // The first frames out of the delay line still belong to the unready DSP.
+        remaining = warmFrames + static_cast<unsigned>(std::lround(latency));
     }
 
-    void process(int mode, const float* input, unsigned count) {
+    void select(LiveNoiseRequest next) {
+        if (next.value == selection.value) return;
+        const int mode = next.mode();
+        // Finish an audible fade before starting another, unless it would keep
+        // sending unfiltered audio after the user enabled noise suppression.
+        if (fadePosition && mode && current != kOff && candidate != kOff) return;
+        if (mode != kOff && (current == kOff || !mode)) current = 0;
+        selection = next;
+        candidate = failed = 0;
+        remaining = fadePosition = retryFrames = 0;
+        if (mode && !has(mode)) failed = mode;
+        else if (mode && mode != current) startCandidate(mode);
+    }
+
+    bool process(int mode, const float* input, unsigned count) {
         auto& algo = algorithms[mode];
+        const auto setControl = [&](unsigned long index, Port port, float maximum) {
+            if (index != kNoPort && ports[port] && std::isfinite(*ports[port]))
+                algo.controls[index] = std::clamp(*ports[port], 0.0f, maximum);
+        };
         if (algo.strength != kNoPort) {
             const Port port = mode == kLegacy ? LegacyStrength : mode == kExperimental ? V3Strength : V2Strength;
-            if (ports[port]) algo.controls[algo.strength] = *ports[port];
+            setControl(algo.strength, port, 40.0f);
         }
-        if (algo.vad != kNoPort && ports[Vad]) algo.controls[algo.vad] = *ports[Vad];
-        if (algo.grace != kNoPort && ports[Grace]) algo.controls[algo.grace] = *ports[Grace];
-        algo.process(input, count);
+        setControl(algo.vad, Vad, 100.0f);
+        setControl(algo.grace, Grace, 2000.0f);
+        return algo.process(input, count, mode == kOff);
     }
 
     void run(unsigned long frames) {
         if (!ports[Input] || !ports[Output]) return;
         for (unsigned long offset = 0; offset < frames;) {
             const auto count = static_cast<unsigned>(std::min<unsigned long>(kBlock, frames - offset));
-            select(static_cast<int>(request.load(std::memory_order_acquire)));
+            select({request.load(std::memory_order_acquire)});
+            if (retryFrames && !candidate) {
+                retryFrames -= std::min(retryFrames, count);
+                if (!retryFrames) startCandidate(selection.mode());
+            }
             auto* output = ports[Output] + offset;
-            if (current) {
-                const auto* input = ports[Input] + offset;
-                process(current, input, count);
-                if (candidate) process(candidate, input, count);
+            const auto* input = ports[Input] + offset;
+            const bool currentValid = current && process(current, input, count);
+            const bool candidateValid = candidate && process(candidate, input, count);
+            if (currentValid) {
                 std::copy_n(algorithms[current].output.data(), count, output);
-                if (candidate) blend(output, count);
             } else {
+                if (current && !candidate) {
+                    failed = selection.mode();
+                    if (has(failed)) retryFrames = rate / 4;
+                }
+                current = 0;
                 std::fill_n(output, count, 0.0f);
             }
+            if (candidate) {
+                if (candidateValid) {
+                    blend(output, count);
+                } else {
+                    failed = candidate;
+                    candidate = 0;
+                    fadePosition = 0;
+                    retryFrames = rate * 2;
+                }
+            }
+            publish();
             offset += count;
         }
+        processedFrames.fetch_add(frames, std::memory_order_relaxed);
     }
 
     void blend(float* output, unsigned count) {
         const auto& next = algorithms[candidate].output;
-        if (!std::all_of(next.begin(), next.begin() + count, [](float sample) { return std::isfinite(sample); })) {
-            failed = candidate;
-            candidate = 0;
-            fadePosition = 0;
-            publish();
-            return;
-        }
         const auto warm = std::min(remaining, count);
         remaining -= warm;
+        if (warm == count) return;
+        if (!current) fadePosition = fadeLength;
         for (unsigned index = warm; index < count; ++index) {
+            if (fadePosition == fadeLength) {
+                output[index] = next[index];
+                continue;
+            }
             const float mix = static_cast<float>(std::min(++fadePosition, fadeLength)) / fadeLength;
-            output[index] += mix * (next[index] - output[index]);
+            output[index] = (1.0f - mix) * output[index] + mix * next[index];
         }
         if (fadePosition >= fadeLength) {
             current = candidate;
             candidate = 0;
             fadePosition = 0;
-            publish();
+            failed = 0;
         }
     }
 };
@@ -256,6 +313,7 @@ const LADSPA_Descriptor kDescriptor = {
     0x46ad05, "frame_mic_live_noise", kHardRtCapable, "Frame Mic Tuner live noise suppression",
     "Swarmframe", "MIT", PortCount, kPorts, kNames, kHints, nullptr,
     [](const LADSPA_Descriptor*, unsigned long rate) -> LADSPA_Handle {
+        if (rate < 8000 || rate > 384000) return nullptr;
         try { return new Switcher(rate); } catch (const std::bad_alloc&) { return nullptr; }
     },
     [](LADSPA_Handle handle, unsigned long port, float* data) {
@@ -264,10 +322,7 @@ const LADSPA_Descriptor kDescriptor = {
     [](LADSPA_Handle handle) { static_cast<Switcher*>(handle)->reset(); },
     [](LADSPA_Handle handle, unsigned long frames) { static_cast<Switcher*>(handle)->run(frames); },
     nullptr, nullptr, nullptr,
-    [](LADSPA_Handle handle) {
-        delete static_cast<Switcher*>(handle);
-        status.store(0, std::memory_order_release);
-    },
+    [](LADSPA_Handle handle) { delete static_cast<Switcher*>(handle); },
 };
 
 }  // namespace
@@ -276,7 +331,11 @@ extern "C" __attribute__((visibility("default"))) const LADSPA_Descriptor* ladsp
     return index == 0 ? &kDescriptor : nullptr;
 }
 
-extern "C" __attribute__((visibility("default"))) unsigned frame_mic_live_noise(unsigned mode) {
-    request.store(mode, std::memory_order_release);
-    return status.load(std::memory_order_acquire);
+extern "C" __attribute__((visibility("default"))) uint64_t frame_mic_live_noise_v2(uint64_t selection, uint64_t* frames) {
+    request.store(selection, std::memory_order_release);
+    // A graph replacement can briefly leave two instances alive. Only the
+    // primary drives readback until it is destroyed. Audio callbacks use no lock.
+    const std::lock_guard lock(instancesMutex);
+    if (frames) *frames = instances.empty() ? 0 : instances.front()->processedFrames.load(std::memory_order_relaxed);
+    return instances.empty() ? 0 : instances.front()->status.load(std::memory_order_acquire);
 }

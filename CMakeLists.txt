@@ -133,7 +133,7 @@ target_link_libraries(frame-mic-xiphrnn PRIVATE m)
 add_library(frame-mic-live-noise MODULE src/denoise/ladspa_live_noise.cpp)
 set_target_properties(frame-mic-live-noise PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_compile_options(frame-mic-live-noise PRIVATE -Wall -Wextra)
-target_link_libraries(frame-mic-live-noise PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(frame-mic-live-noise PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 include(CTest)
 if(BUILD_TESTING)

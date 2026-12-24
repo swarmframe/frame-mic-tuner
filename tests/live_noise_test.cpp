@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace {
 
@@ -21,7 +23,7 @@ int main(int argc, char** argv) {
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!check(library != nullptr, library ? "" : dlerror())) return 1;
     auto describe = reinterpret_cast<const LADSPA_Descriptor* (*)(unsigned long)>(dlsym(library, "ladspa_descriptor"));
-    auto select = reinterpret_cast<unsigned (*)(unsigned)>(dlsym(library, "frame_mic_live_noise"));
+    auto select = reinterpret_cast<LiveNoiseControl>(dlsym(library, kLiveNoiseControl));
     if (!check(describe && select, "Could not load the live filter interface")) return 1;
     const auto& descriptor = *describe(0);
     auto instance = descriptor.instantiate(&descriptor, 48000);
@@ -38,32 +40,83 @@ int main(int argc, char** argv) {
     const auto run = [&](unsigned blocks) {
         for (unsigned i = 0; i < blocks; ++i) descriptor.run(instance, input.size());
     };
-    select(1);
+    const auto silent = [&] {
+        return std::all_of(output.begin(), output.end(), [](float value) { return value == 0.0f; });
+    };
+    const auto off = LiveNoiseRequest::make(1, 1);
+    const auto fft = LiveNoiseRequest::make(6, 2);
+    const auto fftV2 = LiveNoiseRequest::make(4, 3);
+    const auto xiph = LiveNoiseRequest::make(5, 4);
+    const auto apply = [&](LiveNoiseRequest requested) { return LiveNoiseState{select(requested.value, nullptr)}; };
+
+    run(1);
+    bool ok = check(silent(), "The unconfigured filter leaked input");
+    apply(off);
     run(15);
-    bool ok = check(LiveNoiseState{select(1)}.active() == 1, "The initial mode did not produce audio");
+    ok &= check(apply(off).applied(off) && output.back() == 0.1f, "An explicit Off request must pass audio");
     const float latency = controls.back();
-    select(6);
+    apply(fft);
+    run(1);
+    ok &= check(silent() && !apply(fft).applied(fft), "Enabling noise suppression leaked the Off output");
     run(124);
-    ok &= check(LiveNoiseState{select(6)}.active() == 1, "The old algorithm stopped while the candidate warmed");
-    ok &= check(std::all_of(output.begin(), output.end(), [](float value) { return value == 0.1f; }),
-                "Prewarming changed the running output");
-    run(3);
-    ok &= check(LiveNoiseState{select(6)}.active() == 6, "The new algorithm did not take over a running filter");
+    ok &= check(silent() && !apply(fft).applied(fft), "Cold FFT audio escaped before warmup and delay");
+    run(10);
+    ok &= check(apply(fft).applied(fft), "The FFT algorithm did not take over after warmup");
     ok &= check(controls.back() == latency, "Switching changed the filter latency");
 
-    select(4);
+    apply(fftV2);
     run(5);
-    select(5);
+    ok &= check(apply(fftV2).active() == 6 && !apply(fftV2).applied(fftV2),
+                "A healthy denoiser must stay active during warmup");
+    apply(xiph);
     run(20);
-    ok &= check(LiveNoiseState{select(5)}.active() == 6, "A superseded request took over");
-    run(7);
-    ok &= check(LiveNoiseState{select(5)}.active() == 5, "The latest request did not take over");
+    ok &= check(apply(xiph).active() == 6, "A superseded request took over");
+    run(15);
+    ok &= check(apply(xiph).applied(xiph), "The latest request did not take over");
+    ok &= check(!apply(xiph).applied(LiveNoiseRequest::make(5, 5)), "A stale acknowledgement matched a new request");
 
-    select(7);
+    auto replacement = descriptor.instantiate(&descriptor, 48000);
+    ok &= check(replacement && apply(xiph).applied(xiph), "Instantiating a second graph reset the active status");
+    if (replacement) {
+        descriptor.activate(replacement);
+        descriptor.cleanup(replacement);
+        ok &= check(apply(xiph).applied(xiph), "Destroying another graph erased the active status");
+    }
+    uint64_t processedFrames = 0;
+    select(xiph.value, &processedFrames);
     run(1);
-    const LiveNoiseState failed {select(7)};
-    ok &= check(failed.active() == 5 && failed.failed() == 7, "An unavailable mode replaced the working output");
+    uint64_t advancedFrames = 0;
+    select(xiph.value, &advancedFrames);
+    ok &= check(advancedFrames - processedFrames == input.size(), "The DSP heartbeat did not track the active instance");
+
+    if (!apply(xiph).available(2)) {
+        const auto missing = LiveNoiseRequest::make(2, 6);
+        apply(missing);
+        run(1);
+        ok &= check(apply(missing).active() == 5 && apply(missing).failed() == 2,
+                    "An unavailable mode replaced the working denoiser");
+        descriptor.activate(instance);
+        run(10);
+        ok &= check(silent() && apply(missing).active() == 0, "An unavailable cold-start mode leaked audio");
+    }
+
+    descriptor.activate(instance);
+    apply(off);
+    run(15);
+    input.fill(std::numeric_limits<float>::quiet_NaN());
+    run(1);
+    ok &= check(silent() && apply(off).failed() == 1, "The current algorithm emitted non-finite PCM");
     descriptor.cleanup(instance);
+    ok &= check(apply(off).value == 0, "The retired instance still published status");
+    for (int i = 0; i < 50; ++i) {
+        instance = descriptor.instantiate(&descriptor, 48000);
+        if (!check(instance != nullptr, "The plugin could not be recreated")) {
+            ok = false;
+            break;
+        }
+        descriptor.activate(instance);
+        descriptor.cleanup(instance);
+    }
     dlclose(library);
     return ok ? 0 : 1;
 }

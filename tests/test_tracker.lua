@@ -9,6 +9,12 @@ function Interest (value) return value end
 Constraint, EventInterest = Interest, Interest
 local hooks = {}
 function SimpleEventHook (hook) return { register = function () hooks[hook.name] = hook.execute end } end
+package.preload["linking-utils"] = function ()
+  return { unwrap_select_target_event = function (_, event)
+    return nil, event.om, nil, event.props, event.flags, event.target
+  end }
+end
+function LocalNode () return { activate = function () end } end
 Feature = { Proxy = { BOUND = 1 }, Metadata = { DATA = 1 << 16 } }
 Features = { PipewireObject = { MINIMAL = 1 | (1 << 4) } }
 local messages = {}
@@ -764,15 +770,20 @@ local live_capture, live_source = "frame_mic_live_noise_capture", "frame_mic_liv
 set ("frame-mic.noise-mode", 4)
 add_node (live_capture, "Audio/Sink", "live-filter")
 add_node (live_source, "Audio/Source", "live-filter", true)
+audio.objects[ids[live_source]].properties["frame-mic.live-noise.protocol"] = "2"
+set ("frame-mic.noise-mode", 4)
+local function live_request ()
+  return tonumber (stores.filters[0]["frame-mic.live-noise-request"])
+end
 local function live_active (mode)
-  stores.filters[0]["frame-mic.live-noise-state"] = tostring (122 | (mode << 8))
+  stores.filters[0]["frame-mic.live-noise-state"] = tostring (122 | (mode << 8) | ((live_request () >> 3) << 16))
 end
 live_active (4)
 link (raw, live_capture)
 link (live_source, loopback)
 advance (250)
 local live_epoch = epoch ()
-assert (live_epoch:match ("^4/"))
+assert (live_epoch:match ("^1/"))
 probe_properties["frame-mic.capture-epoch"] = live_epoch
 advance (250)
 assert (status () == "ready")
@@ -780,7 +791,9 @@ add_node ("live-switch-game", "Stream/Input/Audio", nil, false, mic)
 link (mic, "live-switch-game")
 set ("frame-mic.noise-mode", 6)
 assert (settings["frame-mic.noise-deferred"] == 0 and enabled (live_source))
-assert (stores.filters[0]["frame-mic.live-noise-request"] == "6" and epoch () == live_epoch)
+assert ((live_request () & 7) == 6 and epoch () == live_epoch)
+advance (250)
+assert (status () == "switching", "the old DSP cannot acknowledge a new request")
 live_active (6)
 advance (250)
 assert (status () == "ready" and epoch () == live_epoch)
@@ -788,7 +801,35 @@ audio.objects[ids["live-switch-game"]].state = "suspended"
 link (mic, "live-switch-game", "paused")
 set ("frame-mic.noise-mode", 5)
 assert (settings["frame-mic.noise-deferred"] == 0 and enabled (live_source))
-assert (stores.filters[0]["frame-mic.live-noise-request"] == "5")
+assert ((live_request () & 7) == 5)
 live_active (5)
 advance (750)
 assert (status () == "ready" and epoch () == live_epoch)
+
+local capture = "alsa_loopback_stream." .. raw
+local function target (name, protocol)
+  return { properties = { ["node.name"] = name }, get_associated_proxy = function ()
+    return { properties = { ["node.name"] = name, ["frame-mic.live-noise.protocol"] = protocol } }
+  end }
+end
+local silence = target ("frame_mic_protected_silence")
+local function protected_target (name, initial, explicit)
+  local event = {
+    props = { ["node.name"] = name, ["media.class"] = "Stream/Input/Audio" },
+    om = { lookup = function () return silence end },
+    flags = { has_defined_target = explicit },
+    target = initial,
+    set_data = function (self, _, chosen) self.target = chosen end,
+  }
+  hooks["frame-mic-protect-capture"] (event)
+  return event.target
+end
+local bare = target (raw)
+local live = target (live_source, "2")
+assert (protected_target (capture, live) == live, "the hot path must keep the standard link")
+assert (protected_target (capture, bare) == silence, "a missing DSP must mute the public input")
+assert (protected_target (capture, target (live_source)) == silence, "an older DSP can fail open")
+assert (protected_target ("startup-game", bare) == silence, "automatic startup must not select the raw Frame input")
+assert (protected_target ("other-device", bare, true) == bare, "preserve an explicit hardware target")
+set ("frame-mic.noise-mode", 1)
+assert (protected_target (capture, bare) == bare, "an explicit Off request permits the ordinary path")
