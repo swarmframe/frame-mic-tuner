@@ -22,6 +22,7 @@ version="$(python3 scripts/version.py show)"
 cmake -G Ninja -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build "$build_dir"
 ctest --test-dir "$build_dir" --output-on-failure
+lua5.4 tests/test_tracker.lua contrib/wireplumber/frame-mic-tracker.lua
 python3 -B -m unittest discover -s tests
 
 # 安定版 SteamOS（glibc 2.39）でも起動するか: 要求する glibc の版が 2.38 を超えていたら止める

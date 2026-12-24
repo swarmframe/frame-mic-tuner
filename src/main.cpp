@@ -1633,9 +1633,11 @@ int runSelfTest() {
         expect("XiphRNN: PCM from a disconnected probe does not confirm the warm route",
                parseNoiseRoute(NoiseMode::XiphRnn, warmPath + warmProbe + "]") == NoiseRoute::Idle);
         const auto certifiedWarmPath = [&](const std::string& epoch, const std::string& acknowledgement,
-                                           const char* upstreamState = "active") {
+                                           const char* upstreamState = "active", const char* status = "ready") {
             std::string policy = warmPolicy;
             policy.insert(policy.rfind(']'), ",{\"subject\":0,\"key\":\"frame-mic.capture-epoch\",\"value\":\"" + epoch + "\"}");
+            policy.insert(policy.rfind(']'), std::string(",{\"subject\":0,\"key\":\"frame-mic.capture-status\",\"value\":\"") +
+                          status + "\"}");
             std::string probe = warmProbe;
             probe.insert(probe.find("}}}"), ",\"frame-mic.capture-epoch\":\"" + acknowledgement + "\"");
             return graph + policy + probe + link(1, 5, upstreamState) + link(6, 2) + link(3, 11) + "]";
@@ -1649,6 +1651,8 @@ int runSelfTest() {
         expect("XiphRNN: even an acknowledged epoch expires when a link is replaced or stops",
                parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath(replaced, replaced)) == NoiseRoute::Idle &&
                parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath(epoch, epoch, "paused")) == NoiseRoute::Idle);
+        expect("XiphRNN: an acknowledged probe alone can't certify a pending route",
+               parseNoiseRoute(NoiseMode::XiphRnn, certifiedWarmPath(epoch, epoch, "active", "pending")) == NoiseRoute::Idle);
         expect("XiphRNN: a broken link never confirms an idle mode switch",
                parseNoiseRoute(NoiseMode::XiphRnn, graph + link(1, 5, "paused") + link(6, 2, "error") + "]") ==
                    NoiseRoute::Idle);

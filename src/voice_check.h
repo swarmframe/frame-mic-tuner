@@ -135,10 +135,10 @@ public:
     bool update();
 
     /** @return 録音中か再生中なら true（描き直しを速くする） */
-    bool busy() const { return recordStream_ != nullptr || playStream_ != nullptr; }
+    bool busy() const { return recording() || playStream_ != nullptr; }
 
     /** @return 録音中なら true */
-    bool recording() const { return recordStream_ != nullptr; }
+    bool recording() const { return recordingId_ != 0; }
 
     /** @return 再生中の id（再生していなければ 0） */
     uint64_t playingId() const { return playStream_ != nullptr && playClip_ ? playClip_->id : 0; }
@@ -165,11 +165,13 @@ private:
     uint64_t nextId_ = 1;
     uint64_t nextClipNumber_ = 1;
 
-    // process runs on the data loop. Publish buffers before activating the
-    // stream and retain them until PipeWire has destroyed the stream.
-    std::atomic<pw_stream*> recordStream_ {nullptr};
-    std::atomic<pw_stream*> standbyRecordStream_ {nullptr};
-    std::atomic<bool> standbyHasPcm_ {false};
+    // One stream is reused for the visible panel's entire capture session.
+    std::atomic<pw_stream*> captureStream_ {nullptr};
+    std::atomic<uint64_t> recordingId_ {0};
+    std::atomic<bool> recordWriterActive_ {false};
+    std::atomic<unsigned> captureBuffers_ {0};
+    unsigned lastCaptureBuffers_ = 0;
+    double captureProgressAt_ = 0.0;
     bool standbyRunning_ = false;
     std::string standbySourceName_;
     double nextRecordPrepare_ = 0.0;
@@ -200,6 +202,7 @@ private:
      */
     bool ensureLoop();
     void destroyStandbyRecording();  // Called with the control loop locked.
+    bool captureReady(const MicState& settings, double now);  // Control loop locked.
 
     void finishRecording(const char* reason, bool failed);
     void finishPlayback(const char* reason, bool failed);

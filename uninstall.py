@@ -188,6 +188,25 @@ def check_tracker_start(fragment):
                    "the Frame Mic Tuner tracker at WirePlumber startup", timeout=8)
 
 
+def capture_startup_settled(objects):
+    filters = shared.metadata(objects, "filters") or {}
+    status = filters.get("frame-mic.capture-status")
+    # Older trackers don't publish capture readiness. Keep their startup behavior.
+    if status is None:
+        return shared.tracker_ready(objects)
+    if status in ("disabled", "fallback"):
+        return True
+    if status != "ready" or not (epoch := filters.get("frame-mic.capture-epoch")):
+        return False
+    return any(obj.get("type") == "PipeWire:Interface:Node"
+               and obj["info"].get("state") == "running"
+               and props.get("node.name") == "frame-mic-tuner-capture-health"
+               and props.get("frame-mic.capture-warm") in (True, "true")
+               and props.get("frame-mic.capture-health") == "flowing"
+               and props.get("frame-mic.capture-epoch") == epoch
+               for obj in objects if (props := shared.node_props(obj)))
+
+
 def stage_native_config(fragment, runtime):
     """Give the next WirePlumber start a writable view without the failing fragment."""
     wp_config = fragment.parent.parent
@@ -1159,6 +1178,7 @@ def main():
     modes.add_argument("--stage-native-config", nargs=2, type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--tracker-active", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--run-filters", type=Path, help=argparse.SUPPRESS)
+    modes.add_argument("--wait-capture-startup", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     home, current, state_path = shared.user_paths()
 
@@ -1196,6 +1216,14 @@ def main():
             return 0
         shared.log("frame-mic-diag level=warning event=filters.skipped reason=tracker_not_ready")
         return 1
+
+    if args.wait_capture_startup:
+        try:
+            shared.wait_for_graph(capture_startup_settled, "initial microphone capture readiness", timeout=10)
+        except (shared.OperationError, ValueError) as error:
+            # Leave the audio services running so the tracker can continue to recover.
+            shared.log(f"frame-mic-diag level=warning event=filters.startup_unverified detail={error}")
+        return 0
 
     if args.run_filters:
         objects = shared.graph()

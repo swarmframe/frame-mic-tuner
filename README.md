@@ -137,7 +137,7 @@ A change made this way (or by an aux button) is noticed while the panel is open,
 
 With the built-in mic selected, the filter service keeps one capture stream running through the selected filters. Voice check, local games, and Steam Remote Play can share the same already-running source. The warm stream releases the hardware when you select an external mic, disable prewarming, or stop the filter service. Continuous capture and filtering use power even when no game is listening. For the shortest PCVR push-to-talk startup, the streaming connection and the game's capture should stay open while push-to-talk gates transmission. A game or host that starts capturing on the key press still has its own stream startup time.
 
-Prewarming runs in the background. Once the selected noise filter is in the capture path, the voice check connects and waits for its first audio buffer before enabling Record. It discards samples until you press Record. Games can open the microphone independently of these checks. If a filter is temporarily unavailable, the tracker keeps a usable route and retries the selected filter while capture is idle.
+The filter service starts prewarming before SteamVR. Once the selected chain is linked and has processed fresh audio, games can connect directly to it and reuse it across microphone toggles. Voice check also connects in advance and keeps the same stream while the panel is open, discarding samples outside recordings. A filter error or sustained loss of the selected path can activate a fallback, and the tracker retries the selected filter while capture is idle.
 
 ## Troubleshooting
 

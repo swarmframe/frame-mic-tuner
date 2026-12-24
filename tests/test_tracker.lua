@@ -562,14 +562,40 @@ select_source ("external-mic")
 assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and not enabled ("echo_cancel_sink"))
 select_source (mic)
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("echo_cancel_sink"))
+local function status () return stores.filters[0]["frame-mic.capture-status"] end
+local function epoch () return stores.filters[0]["frame-mic.capture-epoch"] end
+local function admission_blocked (name, target)
+  local blocked = false
+  hooks["frame-mic-admit-ready-capture"] ({
+    get_data = function () return { get_associated_proxy = function () return audio.objects[ids[target]] end } end,
+    get_subject = function () return { get_associated_proxy = function () return audio.objects[ids[name]] end } end,
+    stop_processing = function () blocked = true end,
+  })
+  return blocked
+end
 audio:remove (ids.frame_mic_fft_v3_capture)
-assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("ns_source") and
-    stores.filters[0]["frame-mic.capture-epoch"] == "pending",
-    "keep the device and continuity route hot while the configured filter registers")
+assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and not enabled ("ns_source") and
+    epoch () == "pending", "keep the device hot without selecting fallback during module registration")
+add_node ("early-game", "Stream/Input/Audio", nil, false, mic)
+assert (admission_blocked ("early-game", mic) and not admission_blocked (probe, mic),
+    "early clients must wait on the shared route while the warm probe can run")
+advance (1000)
+assert (not enabled ("ns_source") and status () == "pending")
 add_node ("frame_mic_fft_v3_capture", "Audio/Sink", "fft")
 audio.objects[ids.frame_mic_fft_v3_capture].properties["node.passive"] = "true"
-link (raw, "frame_mic_fft_v3_capture")
+audio.objects[ids.echo_cancel_capture].properties["node.link-group"] = "stock-echo"
+audio.objects[ids.echo_cancel_source].properties["node.link-group"] = "stock-echo"
+link (raw, "echo_cancel_capture")
+link ("echo_cancel_source", "frame_mic_fft_v3_capture")
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("frame_mic_fft_v3_source"))
+advance (250)
+assert (epoch ():match ("^6/") and status () == "pending" and admission_blocked ("early-game", mic),
+    "an active graph without PCM for its own epoch must keep clients pending")
+probe_properties["frame-mic.capture-epoch"] = epoch ()
+advance (250)
+assert (status () == "ready" and not admission_blocked ("early-game", mic))
+streams:remove (ids["early-game"])
+audio:remove (ids["early-game"])
 probe_properties["frame-mic.capture-health"] = "stalled"
 advance (500)
 logged ("event=route.pcm_stalled action=release_warm_capture", 1)
@@ -596,23 +622,31 @@ assert (stores.filters[0]["frame-mic.capture-warm"] == "false",
     "closing the app must not immediately reactivate the warm consumer that just stalled")
 audio:remove (ids[raw])
 add_node (raw, "Audio/Source")
-link (raw, "frame_mic_fft_v3_capture")
+link (raw, "echo_cancel_capture")
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true",
     "a fresh physical mic node can start the warm route again")
 
 -- Publish a new epoch only for the selected, linked route. A game opening
 -- or closing its recorder on an already-warm source must keep that epoch.
-local function epoch () return stores.filters[0]["frame-mic.capture-epoch"] end
 set ("frame-mic.echo-cancel", false)
+link (raw, "frame_mic_fft_v3_capture")
 probe_properties["frame-mic.capture-warm"] = "true"
 probe_properties["frame-mic.capture-health"] = "flowing"
 advance (250)
 local fft_epoch = epoch ()
 assert (fft_epoch:match ("^6/"), "the FFT path should be published before the game opens capture")
+probe_properties["frame-mic.capture-epoch"] = fft_epoch
+advance (250)
+assert (status () == "ready")
 add_node ("ptt-epoch", "Stream/Input/Audio", nil, false, mic)
 link (mic, "ptt-epoch")
 advance (250)
 assert (epoch () == fft_epoch and enabled ("frame_mic_fft_v3_source"))
+assert (status () == "ready" and not admission_blocked ("ptt-epoch", mic))
+set ("frame-mic.echo-cancel", true)
+assert (not enabled ("echo_cancel_sink") and epoch () == fft_epoch,
+    "changing the echo setting must not relink an active game")
+set ("frame-mic.echo-cancel", false)
 set ("frame-mic.noise-mode", 2)
 assert (settings["frame-mic.noise-deferred"] == 2 and enabled ("frame_mic_fft_v3_source"),
     "a regular noise-mode change must also avoid interrupting the game")
@@ -630,13 +664,21 @@ link ("ns_source", loopback)
 advance (250)
 local stock_epoch = epoch ()
 assert (stock_epoch:match ("^2/"), "the real RNN links should publish a stock epoch")
+probe_properties["frame-mic.capture-epoch"] = stock_epoch
+advance (250)
+assert (status () == "ready")
 link ("ns_source", loopback)
 advance (250)
 assert (epoch ():match ("^2/") and epoch () ~= stock_epoch, "replacement links need fresh PCM")
+assert (status () == "pending", "PCM from the earlier epoch cannot reopen capture")
+probe_properties["frame-mic.capture-epoch"] = epoch ()
+advance (250)
+assert (status () == "ready")
 
 -- An unlinked warm client must time out and recover without a game opening.
 links:remove (probe)
-advance (2000)
+assert (status () == "pending", "a removed shared link revokes readiness before the next poll")
+advance (5000)
 assert (stores.filters[0]["frame-mic.capture-warm"] == "false" and epoch () == "pending")
 logged ("event=route.warm_timeout action=release_warm_capture", 1)
 advance (2000)
@@ -651,3 +693,18 @@ link (mic, "frame-mic-tuner-record")
 set ("frame-mic.noise-mode", 6)
 assert (settings["frame-mic.noise-deferred"] == 0 and enabled ("frame_mic_fft_v3_source"),
     "the voice check's standby stream must not keep a noise mode change waiting")
+
+audio:remove (ids.frame_mic_fft_v3_capture)
+advance (4750)
+assert (status () == "pending" and not enabled ("ns_source"), "missing modules must get their full startup time")
+advance (250)
+assert (status () == "fallback" and enabled ("ns_source"), "a sustained missing module can use the stock fallback")
+logged ("event=route.fallback reason=module_startup_timeout", 1)
+add_node ("frame_mic_fft_v3_capture", "Audio/Sink", "fft")
+link (raw, "frame_mic_fft_v3_capture")
+link ("frame_mic_fft_v3_source", loopback)
+advance (250)
+assert (status () == "pending" and epoch ():match ("^6/") and not enabled ("ns_source"))
+probe_properties["frame-mic.capture-epoch"] = epoch ()
+advance (250)
+assert (status () == "ready", "module registration must restore the preferred path before another recorder opens")

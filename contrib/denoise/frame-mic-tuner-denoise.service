@@ -2,13 +2,15 @@
 Description=Frame Mic Tuner mic filters (noise suppression and echo cancellation without auto gain)
 # PipeWire の別のプロセス（クライアント）として動く。PipeWire が止まると一緒に止まり、動き出すと一緒に動く
 After=pipewire.service wireplumber.service
+Before=steamvr.service
 BindsTo=pipewire.service wireplumber.service
 
 [Service]
 ExecCondition=/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --tracker-active
 ExecStart=:/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --run-filters "@CONFIG_PATH@"
+ExecStartPost=/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --wait-capture-startup
 Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=pipewire.service wireplumber.service
+WantedBy=pipewire.service wireplumber.service steamvr.service

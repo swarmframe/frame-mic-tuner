@@ -469,6 +469,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     bool keepWarm = false;
     bool internalDefault = false;
     std::string epoch;
+    std::string captureStatus;
     std::string flowingProbe;
     std::string probeEpoch;
     bool voiceStandby = false;
@@ -500,6 +501,9 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
                     (value->boolean || value->text == "true")) warmRequested = true;
                 if (name->text == "filters" && key->text == "frame-mic.capture-epoch" && value->isString()) {
                     epoch = value->text;
+                }
+                if (name->text == "filters" && key->text == "frame-mic.capture-status" && value->isString()) {
+                    captureStatus = value->text;
                 }
             }
         }
@@ -564,7 +568,8 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     graph.preparesCapture = preparesCapture;
     graph.warmRequired = warmRequired;
     graph.voiceStandby = voiceStandby;
-    if (warmRequired && warmRequested && !flowingProbe.empty()) {
+    if (warmRequired && warmRequested && !flowingProbe.empty() &&
+        (captureStatus.empty() || captureStatus == "ready")) {
         const bool flow = std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
             const auto source = nodes.find(link.output);
             return link.active && link.input == flowingProbe && source != nodes.end() &&
@@ -1325,7 +1330,7 @@ bool saveNoiseSelection(int selection) {
 
 NoiseRoute waitForNoiseRoute(NoiseMode mode, const NoiseGraph& before, bool requirePrepared) {
     using namespace std::chrono;
-    const auto deadline = steady_clock::now() + milliseconds(requirePrepared ? 1800 : 750);
+    const auto deadline = steady_clock::now() + milliseconds(requirePrepared ? 3500 : 750);
     NoiseRoute route;
     do {
         const NoiseGraph now = readNoiseGraph(mode);
@@ -1428,7 +1433,7 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::
         const bool changing = before.noiseMode() != mode;
         const bool v3Switch = changing && (before.noiseMode() == NoiseMode::FftV3 || mode == NoiseMode::FftV3);
         if (v3Switch && !before.hasNoiseDeferral) return MicError::WriteNoiseNeedsRestart;
-        if (v3Switch && isFft(mode) && strengthDb) {
+        if (changing && isFft(mode) && strengthDb) {
             const SteadyParams target = readSteadyParams(mode);
             if (!target.nodeKnown) return MicError::WriteFftUnavailable;
             if (needSteadyWrite(target, *strengthDb, true, {})) {

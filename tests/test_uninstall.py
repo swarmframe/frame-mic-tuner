@@ -1806,6 +1806,28 @@ with open(sys.argv[1], "r+b") as source:
                 removal.main()
             execv.assert_called_once_with(self.binary, [str(self.binary), "--run-filter-host", str(self.denoise)])
 
+    def test_startup_waits_for_capture_outcome(self):
+        status = {"subject": 0, "key": "frame-mic.capture-status", "value": "pending"}
+        epoch = {"subject": 0, "key": "frame-mic.capture-epoch", "value": "4/2/61,62"}
+        metadata = {"props": {"metadata.name": "filters"}, "metadata": [status, epoch]}
+        props = {"node.name": "frame-mic-tuner-capture-health", "frame-mic.capture-warm": True,
+                 "frame-mic.capture-health": "flowing", "frame-mic.capture-epoch": "4/1/52,53"}
+        probe = {"type": "PipeWire:Interface:Node", "info": {"state": "running", "props": props}}
+        self.assertFalse(removal.capture_startup_settled([metadata, probe]))
+        status["value"] = "ready"
+        self.assertFalse(removal.capture_startup_settled([metadata]))
+        self.assertFalse(removal.capture_startup_settled([metadata, probe]))
+        props["frame-mic.capture-epoch"] = epoch["value"]
+        self.assertTrue(removal.capture_startup_settled([metadata, probe]))
+        for result in ("fallback", "disabled"):
+            with self.subTest(result=result):
+                status["value"] = result
+                self.assertTrue(removal.capture_startup_settled([metadata]))
+        metadata["metadata"].clear()
+        self.assertFalse(removal.capture_startup_settled([metadata]))
+        legacy_tracker = {"type": "PipeWire:Interface:Client", "info": {"props": {shared.TRACKER_READY: True}}}
+        self.assertTrue(removal.capture_startup_settled([metadata, legacy_tracker]))
+
     def test_uninstall_removes_plugins_and_unit_without_persistent_settings_metadata(self):
         objects = [obj for obj in self.native_audio_graph()
                    if obj.get("props", {}).get("metadata.name") != "persistent-sm-settings"]

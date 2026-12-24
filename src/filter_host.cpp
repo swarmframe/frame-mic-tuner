@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -19,22 +20,25 @@ constexpr char kEpochKey[] = "frame-mic.capture-epoch";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
 constexpr unsigned kStallChecks = 4;
+constexpr unsigned kSampleRate = 48000;
 using CaptureEpoch = std::array<char, 1024>;
 
 struct CaptureHealth {
     pw_stream* stream = nullptr;
-    std::atomic<unsigned> buffers {0};
-    unsigned lastBuffers = 0;
+    std::atomic<unsigned> frames {0};
+    unsigned lastFrames = 0;
+    unsigned epochStartFrames = 0;
     unsigned stalled = 0;
     std::string_view health = "waiting";
     bool flowing = false;
     CaptureEpoch requestedEpoch {}, publishedEpoch {};
 
     void check(const CaptureEpoch& epoch) {
-        const unsigned current = buffers.load(std::memory_order_relaxed);
-        const bool advanced = current != lastBuffers;
+        const unsigned current = frames.load(std::memory_order_relaxed);
+        const bool advanced = current != lastFrames;
         const bool epochChanged = epoch != requestedEpoch;
         requestedEpoch = epoch;
+        if (epochChanged || !flowing) epochStartFrames = current;
         const char* next = "waiting";
         if (pw_stream_get_state(stream, nullptr) == PW_STREAM_STATE_STREAMING) {
             if (advanced) {
@@ -48,12 +52,16 @@ struct CaptureHealth {
             stalled = 0;
             flowing = false;
         }
-        lastBuffers = current;
+        lastFrames = current;
         CaptureEpoch confirmed {};
         if (std::string_view(next) == "flowing" && !epochChanged && requestedEpoch[0] != '\0') {
-            // A new epoch needs a buffer after the timer sampled its baseline.
-            // Keep the acknowledgement through short gaps once that buffer arrived.
-            if (advanced || publishedEpoch == requestedEpoch) confirmed = requestedEpoch;
+            // Warm the filter with fresh frames from this graph. FFT-Experimental
+            // has a longer initial adaptation and fricative protection window.
+            const unsigned warmFrames = epoch[0] == '6' && epoch[1] == '/'
+                ? kSampleRate * 5 / 4 : kSampleRate / 4;
+            if (current - epochStartFrames >= warmFrames) confirmed = requestedEpoch;
+        } else if (std::string_view(next) == "stalled") {
+            epochStartFrames = current;
         }
         if (next == health && confirmed == publishedEpoch) return;
         const spa_dict_item props[] = {{kHealthKey, next}, {kEpochKey, confirmed.data()}};
@@ -88,8 +96,12 @@ pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& li
             if (!buffer) return;
             const auto* audio = buffer->buffer;
             if (audio && audio->n_datas && audio->datas && audio->datas[0].chunk && audio->datas[0].chunk->size) {
-                // Count delivered buffers, including silence. Never read or retain samples.
-                health.buffers.fetch_add(1, std::memory_order_relaxed);
+                // Count delivered frames, including real silence. Never retain samples.
+                const auto& data = audio->datas[0];
+                if (!(data.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+                    const auto bytes = data.chunk->size < data.maxsize ? data.chunk->size : data.maxsize;
+                    health.frames.fetch_add(bytes / sizeof(int16_t), std::memory_order_relaxed);
+                }
             }
             pw_stream_queue_buffer(health.stream, buffer);
         };
@@ -101,7 +113,7 @@ pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& li
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     spa_audio_info_raw format {};
     format.format = SPA_AUDIO_FORMAT_S16;
-    format.rate = 48000;
+    format.rate = kSampleRate;
     format.channels = 1;
     format.position[0] = SPA_AUDIO_CHANNEL_MONO;
     const spa_pod* params[] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &format)};
@@ -190,15 +202,16 @@ struct CaptureProbe {
     }
 
     void update() {
-        if (!health.stream || runningWarm != requestedWarm ||
-            pw_stream_get_state(health.stream, nullptr) == PW_STREAM_STATE_ERROR) {
+        const auto state = health.stream ? pw_stream_get_state(health.stream, nullptr) : PW_STREAM_STATE_UNCONNECTED;
+        if (runningWarm != requestedWarm || state == PW_STREAM_STATE_ERROR ||
+            state == PW_STREAM_STATE_UNCONNECTED) {
             if (retryDelay && runningWarm == requestedWarm) {
                 --retryDelay;
                 return;
             }
             if (health.stream) pw_stream_destroy(health.stream);
-            health.buffers.store(0, std::memory_order_relaxed);
-            health.lastBuffers = health.stalled = 0;
+            health.frames.store(0, std::memory_order_relaxed);
+            health.lastFrames = health.epochStartFrames = health.stalled = 0;
             health.health = "waiting";
             health.flowing = false;
             health.requestedEpoch = health.publishedEpoch = {};
@@ -238,22 +251,42 @@ int runFilterHost(const char* configPath) {
     }
 
     auto* core = pw_context_connect(context, nullptr, 0);
+    int result = 1;
     if (core) {
+        struct ConnectionState {
+            pw_main_loop* loop;
+            bool disconnected = false;
+        } connection {mainLoop};
+        static const pw_core_events coreEvents = [] {
+            pw_core_events events {};
+            events.version = PW_VERSION_CORE_EVENTS;
+            events.error = [](void* data, uint32_t id, int, int result, const char*) {
+                if (id != PW_ID_CORE || (result != -EPIPE && result != -ECONNRESET)) return;
+                auto& connection = *static_cast<ConnectionState*>(data);
+                connection.disconnected = true;
+                pw_main_loop_quit(connection.loop);
+            };
+            return events;
+        }();
+        spa_hook coreListener {};
+        pw_core_add_listener(core, &coreListener, &coreEvents, &connection);
         CaptureProbe probe(core);
         auto* timer = pw_loop_add_timer(loop, [](void* data, uint64_t) { static_cast<CaptureProbe*>(data)->update(); }, &probe);
         if (timer) {
             timespec interval {0, kCheckMs * 1000000L};
             timespec start {0, 1};
-            pw_loop_update_timer(loop, timer, &start, &interval, false);
+            if (pw_loop_update_timer(loop, timer, &start, &interval, false) >= 0) {
+                result = pw_main_loop_run(mainLoop) < 0 || connection.disconnected ? 1 : 0;
+            }
+            pw_loop_destroy_source(loop, timer);
         } else {
             std::fprintf(stderr, "frame-mic-diag event=filters.capture_probe_unavailable\n");
         }
-        pw_main_loop_run(mainLoop);
-        if (timer) pw_loop_destroy_source(loop, timer);
+        spa_hook_remove(&coreListener);
     }
     if (core) pw_core_disconnect(core);
     pw_context_destroy(context);
     pw_main_loop_destroy(mainLoop);
     pw_deinit();
-    return core ? 0 : 1;
+    return result;
 }

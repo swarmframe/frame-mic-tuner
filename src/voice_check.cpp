@@ -21,6 +21,7 @@
 #include <new>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -29,7 +30,8 @@ constexpr size_t kRecordFrames = static_cast<size_t>(kVoiceMaxSec * kVoiceRate);
 constexpr size_t kMinClipFrames = static_cast<size_t>(0.2 * kVoiceRate);
 static_assert(std::atomic<pw_stream*>::is_always_lock_free &&
               std::atomic<size_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free &&
-              std::atomic<bool>::is_always_lock_free);
+              std::atomic<bool>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free &&
+              std::atomic<unsigned>::is_always_lock_free);
 /** 再生を出し切ってから drained が来なくても片付けるまでの秒数。 */
 constexpr double kDrainTimeoutSec = 2.0;
 /** 接続待ちや、音声データが来なくなったときに待つ長さ（秒）。 */
@@ -130,7 +132,16 @@ public:
     }
 
     void observeStart() noexcept {
-        if (!history_.first()) observeChange();
+        if (!history_.first()) observeRecordedRoute();
+    }
+
+    void resetHistory() noexcept { history_ = {}; }
+
+    bool matches(const MicState& settings) noexcept {
+        const auto& route = currentRoute();
+        if (!route) return false;
+        if (!settings.captureWarmRequired) return route->externalSource == settings.devices.defaultSourceName;
+        return route->noiseMode == settings.noiseMode();
     }
 
     const char* firstRouteLabel() const { return label(history_.first()); }
@@ -140,10 +151,9 @@ public:
     }
 
     const char* observeEnd() noexcept {
-        auto route = currentRoute();
-        const char* end = label(route);
-        history_.observe(std::move(route));
-        return end;
+        const auto& route = currentRoute();
+        remember(route);
+        return label(route);
     }
 
 private:
@@ -152,10 +162,13 @@ private:
         return route->noiseMode ? noiseModeName(*route->noiseMode) : "bypass";
     }
 
-    std::optional<RecordingRoute> currentRoute() const noexcept {
-        if (!valid_) return std::nullopt;
+    const std::optional<RecordingRoute>& currentRoute() noexcept {
         const uint32_t recorderId = pw_stream_get_node_id(stream_);
-        if (recorderId == PW_ID_ANY) return std::nullopt;
+        if (routeCached_ && cachedRecorder_ == recorderId) return cachedRoute_;
+        cachedRoute_.reset();
+        cachedRecorder_ = recorderId;
+        routeCached_ = true;
+        if (!valid_ || recorderId == PW_ID_ANY) return cachedRoute_;
         try {
             std::vector<NoiseRouteLink> links;
             links.reserve(links_.size());
@@ -164,15 +177,29 @@ private:
                     links.push_back({std::to_string(link.output), std::to_string(link.input), link.active});
                 }
             }
-            return traceRecordingRoute(nodes_, links, std::to_string(recorderId));
+            cachedRoute_ = traceRecordingRoute(nodes_, links, std::to_string(recorderId));
         } catch (const std::bad_alloc&) {
-            return std::nullopt;
+            cachedRoute_.reset();
         }
+        return cachedRoute_;
     }
 
     void observeChange() noexcept {
+        routeCached_ = false;
+        observeRecordedRoute();
+    }
+
+    void observeRecordedRoute() noexcept {
         if (valid_ && history_.consistent() && frames_.load(std::memory_order_acquire) > 0) {
-            history_.observe(currentRoute());
+            remember(currentRoute());
+        }
+    }
+
+    void remember(const std::optional<RecordingRoute>& route) noexcept {
+        try {
+            history_.observe(route);
+        } catch (const std::bad_alloc&) {
+            history_.observe(std::nullopt);
         }
     }
 
@@ -321,6 +348,9 @@ private:
     std::map<uint32_t, Link> links_;
     RecordingRouteHistory history_;
     bool valid_ = true;
+    bool routeCached_ = false;
+    uint32_t cachedRecorder_ = PW_ID_ANY;
+    std::optional<RecordingRoute> cachedRoute_;
 };
 
 float peakToDb(float peak) {
@@ -376,22 +406,22 @@ const pw_stream_events& VoiceCheck::recordEvents() {
         };
         e.process = [](void* data) {
             auto* self = static_cast<VoiceCheck*>(data);
-            auto* stream = self->recordStream_.load(std::memory_order_acquire);
-            bool recording = stream != nullptr;
-            if (!stream) stream = self->standbyRecordStream_.load(std::memory_order_acquire);
-            if (!stream) {
-                // Record may have taken ownership between the two loads.
-                stream = self->recordStream_.load(std::memory_order_acquire);
-                recording = stream != nullptr;
-            }
+            auto* stream = self->captureStream_.load(std::memory_order_acquire);
             if (stream == nullptr) return;
+            const uint64_t recording = self->recordingId_.load(std::memory_order_acquire);
             pw_buffer* buffer = pw_stream_dequeue_buffer(stream);
             if (buffer == nullptr) return;
             if (buffer->buffer != nullptr && buffer->buffer->n_datas > 0 && buffer->buffer->datas != nullptr) {
                 const spa_data& d = buffer->buffer->datas[0];
                 if (d.data != nullptr && d.chunk != nullptr && d.maxsize > 0) {
+                    if (d.chunk->size >= sizeof(int16_t)) self->captureBuffers_.fetch_add(1, std::memory_order_relaxed);
                     if (!recording) {
-                        if (d.chunk->size >= sizeof(int16_t)) self->standbyHasPcm_.store(true, std::memory_order_release);
+                        pw_stream_queue_buffer(stream, buffer);
+                        return;
+                    }
+                    self->recordWriterActive_.store(true);
+                    if (self->recordingId_.load() != recording) {
+                        self->recordWriterActive_.store(false, std::memory_order_release);
                         pw_stream_queue_buffer(stream, buffer);
                         return;
                     }
@@ -431,6 +461,7 @@ const pw_stream_events& VoiceCheck::recordEvents() {
                         }
                         self->recordFrames_.store(frames, std::memory_order_release);
                     }
+                    self->recordWriterActive_.store(false, std::memory_order_release);
                 }
             }
             pw_stream_queue_buffer(stream, buffer);
@@ -542,13 +573,15 @@ pw_stream* VoiceCheck::connectStream(const char* name, bool capture) {
 
 bool VoiceCheck::prepareRecording(const MicState& settings) {
     if (!settings.readyForVoiceCheck()) return false;
-    if (recordStream_ != nullptr) return true;
+    if (recording()) return true;
     const double now = nowSeconds();
     const auto& source = settings.devices.defaultSourceName;
     const bool sourceChanged = standbySourceName_ != source;
-    const bool shouldRun = settings.captureWarmRequired;
+    const bool shouldRun = settings.captureWarmRequired ||
+        (!source.empty() && !settings.devices.defaultInputKey.empty() &&
+         !isBuiltinMic(settings.devices.defaultInputKey));
     const bool policyChanged = sourceChanged || standbyRunning_ != shouldRun;
-    if (!policyChanged && standbyRecordStream_ == nullptr && now < nextRecordPrepare_) return false;
+    if (!policyChanged && captureStream_ == nullptr && now < nextRecordPrepare_) return false;
     if (!ensureLoop()) {
         nextRecordPrepare_ = now + 1.0;
         return false;
@@ -565,23 +598,23 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
     pw_thread_loop_lock(loop_);
     if (policyChanged) destroyStandbyRecording();
     standbyRunning_ = shouldRun;
-    if (standbyRecordStream_ == nullptr) {
+    if (captureStream_ == nullptr) {
         nextRecordPrepare_ = now + 1.0;
-        recordFrames_.store(0, std::memory_order_relaxed);
-        standbyHasPcm_.store(false, std::memory_order_relaxed);
+        lastCaptureBuffers_ = 0;
+        captureBuffers_.store(0, std::memory_order_relaxed);
+        captureProgressAt_ = 0.0;
         auto* stream = connectStream("frame-mic-tuner-record", true);
-        standbyRecordStream_.store(stream, std::memory_order_release);
+        captureStream_.store(stream, std::memory_order_release);
         if (stream) {
             recordRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_));
             if (recordRoute_) recordRoute_->attach(stream);
             if (standbyRunning_ && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
         }
     }
-    bool ready = false;
-    if (auto* stream = standbyRecordStream_.load(std::memory_order_relaxed)) {
+    const bool ready = captureReady(settings, now);
+    if (ready) nextRecordPrepare_ = now + 1.0;
+    if (auto* stream = captureStream_.load(std::memory_order_relaxed)) {
         const auto state = pw_stream_get_state(stream, nullptr);
-        ready = standbyRunning_ ? state == PW_STREAM_STATE_STREAMING && standbyHasPcm_.load(std::memory_order_acquire)
-                               : state == PW_STREAM_STATE_PAUSED;
         if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED ||
             (!ready && now >= nextRecordPrepare_ + kNoProgressSec)) {
             destroyStandbyRecording();
@@ -592,15 +625,29 @@ bool VoiceCheck::prepareRecording(const MicState& settings) {
     return ready;
 }
 
+bool VoiceCheck::captureReady(const MicState& settings, double now) {
+    auto* stream = captureStream_.load(std::memory_order_relaxed);
+    if (!stream) return false;
+    const auto state = pw_stream_get_state(stream, nullptr);
+    if (!standbyRunning_) return state == PW_STREAM_STATE_PAUSED;
+    const unsigned buffers = captureBuffers_.load(std::memory_order_relaxed);
+    if (buffers != lastCaptureBuffers_) {
+        lastCaptureBuffers_ = buffers;
+        captureProgressAt_ = now;
+    }
+    return state == PW_STREAM_STATE_STREAMING && captureProgressAt_ > 0 &&
+           now - captureProgressAt_ < kNoProgressSec && recordRoute_ && recordRoute_->matches(settings);
+}
+
 void VoiceCheck::destroyStandbyRecording() {
-    if (auto* stream = standbyRecordStream_.exchange(nullptr)) {
+    if (auto* stream = captureStream_.exchange(nullptr)) {
         recordRoute_.reset();
         pw_stream_destroy(stream);
     }
 }
 
 void VoiceCheck::cancelPreparation() {
-    if (!standbyRecordStream_) return;
+    if (recording() || !captureStream_) return;
     pw_thread_loop_lock(loop_);
     destroyStandbyRecording();
     pw_thread_loop_unlock(loop_);
@@ -611,8 +658,8 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     exportedDirectory_.clear();
     const auto hidden = [&] { return canRecord && !canRecord(); };
     if (hidden() || !settings.readyForVoiceCheck()) return false;
-    if (recordStream_ != nullptr) return true;
-    if (!standbyRecordStream_ || standbySourceName_ != settings.devices.defaultSourceName) return false;
+    if (recording()) return true;
+    if (!captureStream_ || standbySourceName_ != settings.devices.defaultSourceName) return false;
     finishPlayback("record_requested", false);  // スピーカーから出した音を録らないように
     VoiceClip pending;
     pending.recordedAt = std::time(nullptr);
@@ -653,12 +700,10 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     // For the warmed mic, the running stream switches from discarding samples
     // to keeping them. Retain its writable buffer until the callback has stopped.
     pw_thread_loop_lock(loop_);
-    bool cancelled = hidden();
+    const bool cancelled = hidden();
     int activationResult = 0;
-    auto* stream = standbyRecordStream_.load(std::memory_order_relaxed);
-    const auto streamState = pw_stream_get_state(stream, nullptr);
-    const bool ready = standbyRunning_ ? streamState == PW_STREAM_STATE_STREAMING && standbyHasPcm_.load(std::memory_order_acquire)
-                                      : streamState == PW_STREAM_STATE_PAUSED;
+    auto* stream = captureStream_.load(std::memory_order_relaxed);
+    const bool ready = captureReady(settings, recordProgressAt_);
     if (!cancelled && ready) {
         const spa_dict_item props[] = {{"frame-mic.voice-standby", "false"}};
         const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
@@ -666,14 +711,13 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     }
     if (!cancelled && ready && activationResult >= 0) {
         recordFailure_ = {};
-        nextRecordPrepare_ = 0.0;
-        recordStream_.store(stream, std::memory_order_release);
-        standbyRecordStream_.store(nullptr, std::memory_order_release);
-        if (!standbyRunning_) activationResult = pw_stream_set_active(stream, true);
-        cancelled = hidden();
-        if (recordStream_ != nullptr && (cancelled || activationResult < 0)) {
-            recordRoute_.reset();
-            pw_stream_destroy(recordStream_.exchange(nullptr));
+        recordFrames_.store(0, std::memory_order_relaxed);
+        if (recordRoute_) recordRoute_->resetHistory();
+        pending_.id = nextId_++;
+        recordingId_.store(pending_.id, std::memory_order_release);
+        if (!standbyRunning_ && (activationResult = pw_stream_set_active(stream, true)) < 0) {
+            recordingId_.store(0);
+            destroyStandbyRecording();
         }
     }
     pw_thread_loop_unlock(loop_);
@@ -681,14 +725,13 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
         diagnosticLog(LOG_WARNING, "event=voice.setup_failed stream=record stage=activate code=%d detail=%s",
                       activationResult, std::strerror(-activationResult));
     }
-    if (recordStream_ == nullptr) {
+    if (!recording()) {
         std::string().swap(recordSourceName_);
         pending_ = {};
         if (cancelled) shutdown();
         else error_ = VoiceError::Record;
         return false;
     }
-    pending_.id = nextId_++;
     error_ = VoiceError::None;
     diagnosticLog(LOG_NOTICE, "event=voice.record_started clip=%llu input=%s selected_noise=%s",
                   static_cast<unsigned long long>(pending_.id),
@@ -702,28 +745,36 @@ void VoiceCheck::stopRecording() {
 }
 
 void VoiceCheck::finishRecording(const char* reason, bool failed) {
-    if (recordStream_ == nullptr) return;
+    if (!recording()) return;
     pw_thread_loop_lock(loop_);
-    const bool hasClip = recordFrames_.load(std::memory_order_acquire) >= kMinClipFrames;
-    const uint32_t nodeId = pw_stream_get_node_id(recordStream_);
+    auto* stream = captureStream_.load(std::memory_order_relaxed);
+    recordingId_.store(0);
+    // Wait on the control thread only for a copy already in progress. A
+    // callback that hasn't started copying checks its recording ID again.
+    while (recordWriterActive_.load()) std::this_thread::yield();
+    const size_t count = recordFrames_.load(std::memory_order_acquire);
+    const uint32_t nodeId = pw_stream_get_node_id(stream);
     const StreamFailure failure = recordFailure_;
     const char* startMode = "unverified";
     const char* endMode = "unverified";
     std::optional<RecordingRoute> verifiedRoute;
-    if (recordRoute_ && !failure.reason && hasClip) {
+    if (recordRoute_ && !failure.reason && count >= kMinClipFrames) {
         endMode = recordRoute_->observeEnd();
         startMode = recordRoute_->firstRouteLabel();
         verifiedRoute = recordRoute_->takeVerifiedRoute();
     }
-    recordRoute_.reset();
-    pw_stream_destroy(recordStream_.exchange(nullptr));
+    recordFrames_.store(0, std::memory_order_relaxed);
+    const spa_dict_item props[] = {{"frame-mic.voice-standby", "true"}};
+    const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
+    if (failed || failure.reason || pw_stream_update_properties(stream, &dict) < 0 ||
+        (!standbyRunning_ && pw_stream_set_active(stream, false) < 0)) {
+        destroyStandbyRecording();
+        nextRecordPrepare_ = 0.0;
+    }
     pw_thread_loop_unlock(loop_);
 
-    // Move the capture state into local owners only after callbacks have stopped.
-    auto samples = std::exchange(recordBuffer_, {});
     auto pending = std::exchange(pending_, {});
     const auto sourceName = std::exchange(recordSourceName_, {});
-    const size_t count = recordFrames_.load(std::memory_order_acquire);
     if (verifiedRoute && verifiedRoute->noiseMode) {
         const bool expectedBuiltin = pending.inputKnown && !pending.externalMic;
         pending.inputKnown = true;
@@ -758,13 +809,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     std::shared_ptr<VoiceClip> clip;
     try {
         clip = std::make_shared<VoiceClip>(std::move(pending));
-        // Compact short clips and transfer the buffer directly for long ones.
-        if (count >= kRecordFrames * 3 / 4) {
-            samples.resize(count);
-            clip->samples = std::move(samples);
-        } else {
-            clip->samples.assign(samples.begin(), samples.begin() + count);
-        }
+        clip->samples.assign(recordBuffer_.begin(), recordBuffer_.begin() + count);
         buildWave(*clip);
         clip->number = nextClipNumber_;
         clips_.push_front(clip);
@@ -863,7 +908,7 @@ bool VoiceCheck::update() {
     const char* playFailure = nullptr;
     pw_thread_loop_lock(loop_);
     const double now = nowSeconds();
-    if (recordStream_ != nullptr) {
+    if (recording()) {
         const size_t frames = recordFrames_.load(std::memory_order_acquire);
         if (frames != lastRecordFrames_) {
             lastRecordFrames_ = frames;
@@ -939,7 +984,7 @@ VoiceView VoiceCheck::view() {
     view.error = error_;
     view.exportedDirectory = exportedDirectory_;
     if (loop_ == nullptr) return view;
-    view.recording = recordStream_ != nullptr;
+    view.recording = recording();
     if (view.recording) {
         const size_t frames = recordFrames_.load(std::memory_order_relaxed);
         view.recordSec = static_cast<double>(frames) / kVoiceRate;
