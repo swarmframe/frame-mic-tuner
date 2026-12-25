@@ -6,6 +6,10 @@ Every FFT-v3 algorithm or tuning change must satisfy both audio quality goals be
 
 These requirements apply only when modifying FFT-v3 code under `src/denoise/fft-v3/`, including its subdirectories. In a change that spans multiple versions, apply them only to the FFT-v3 portion.
 
+## Future algorithm direction
+
+The current FFT approach has reached the point where further tuning is unlikely to yield substantial improvements. FFT-experimental (v3) will retire the FFT-based denoiser entirely and replace it with a new, FFT-free algorithm. Treat this as a breaking redesign and build the denoising pipeline from scratch. Evaluate the replacement against the quality goals, thresholds, and benchmarks below and the repository-wide baseline.
+
 ## Industry-leading noise suppression for home VR
 
 FFT-v3 must deliver industry-leading noise suppression for home VR. Suppress computer fans, white noise, air purifiers, and other common household background noise, including fan noise from the VR headset itself, close to the microphone. Preserve the clarity, timbre, and dynamics of the original voice during ordinary speech. Keep the output clean and natural across speech levels and during pauses.
@@ -25,7 +29,7 @@ FFT-v3 must meet every applicable threshold below while satisfying both audio qu
 | Whisper loss in the mid band | ≤ 0.7 dB |
 | Weak breath loss in the mid band | ≤ 2.5 dB |
 
-## Algorithm requirements
+## Current FFT implementation requirements
 
 - You must validate two-microphone separation offline before changing the audio chain. Check microphone spacing, interchannel coherence, and gain differences. Where the channels provide usable separation, use both before mono mixing and estimate separate interchannel transfer responses for the mouth and the headset fan. Preserve the mouth response, steer a null toward the fan, and use interchannel coherence to estimate room noise. Preserve the existing EQ response and keep echo cancellation stable. Use the mono path when the channels are effectively identical.
 - You must maintain long-term profiles for multiple noise states, including their spectra, variation, and harmonics. Update profiles only on high-confidence noise-only segments, freeze updates when exhalation is suspected, and keep profiles through digital silence for fast matching when input resumes. If fan speed is available, pass it from the host through a control port and keep file I/O off the real-time audio thread.
@@ -41,7 +45,7 @@ You must judge residual noise and the fidelity of the intended sound in the same
 
 ## Efficiency and benchmark requirements
 
-Every FFT-v3 algorithm or tuning change must at least match pre-change FFT-v3 processing efficiency within the benchmark limits. You must use a real-input FFT and schedule pitch correlation and low-frequency scans on different hops. On the target headset, measure average, P99, and worst per-hop processing time.
+Every FFT-v3 algorithm or tuning change must at least match pre-change FFT-v3 processing efficiency within the benchmark limits. In the current FFT implementation, use a real-input FFT and schedule pitch correlation and low-frequency scans on different hops. On the target headset, measure average, P99, and worst processing time per hop or equivalent processing unit.
 
 For every FFT-v3 algorithm or tuning change, you must run the full benchmark suite on the candidate, pre-change FFT-v3, and the frozen `fft-v2-baseline` under the same conditions. Use pre-change FFT-v3 for regression decisions. Set a very small non-inferiority margin for each metric before running the benchmarks. Compute paired confidence intervals for differences between the candidate and pre-change FFT-v3 using the same clips or matched runs.
 
