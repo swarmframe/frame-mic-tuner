@@ -188,6 +188,7 @@ void outputSelfTests(const Expect& expect) {
         Config config;
         config.outputsSaved = true;
         config.outputs[kBuiltinSpeakerKey] = speakerFirst;
+        config.outputs[kBuiltinSpeakerKey].autoGain = false;
         config.outputs[kAb13xKey] = earFirst;
         MicState state = stateWith(frame, true, false);
         sync.update(state, config, "2026-10-10");
@@ -207,9 +208,15 @@ void outputSelfTests(const Expect& expect) {
 
         FakeWorker restartedWorker;
         OutputSync restarted(restartedWorker.request());
-        restarted.update(stateWith(frame, true, false), config, "2026-10-10");
-        expect("Restarting the panel reapplies the saved fallback",
-               restartedWorker.commands.size() == 1 && restartedWorker.commands.front().mode == NoiseMode::FftV2);
+        MicState previous = stateWith(frame, true, false);
+        previous.gainKnown = previous.gain = true;
+        restarted.update(previous, config, "2026-10-10");
+        expect("Restarting the panel reapplies the saved fallback with gain still disabled",
+               restartedWorker.commands.size() == 1 && restartedWorker.commands.front().mode == NoiseMode::FftV2 &&
+                   restartedWorker.commands.front().autoGain == false);
+        expect("Undo cannot restore gain from an older snapshot",
+               restarted.undo(config) && restartedWorker.commands.back().autoGain == false &&
+                   !config.outputs.at(kBuiltinSpeakerKey).autoGain);
     }
     {
         FakeWorker worker;

@@ -252,7 +252,9 @@ bool OutputSync::undo(Config& config) {
     }
     OutputProfile profile = it->second;
     profile.echo = notice_.previous.echo;
-    profile.autoGain = notice_.previous.autoGain;
+    // Undo may restore echo cancellation, but an old snapshot must never
+    // re-enable gain on an output where the user disabled it.
+    profile.autoGain = profile.autoGain && notice_.previous.autoGain;
     profile.nsVad = notice_.previous.nsVad;
     profile.nsGrace = notice_.previous.nsGrace;
     profile.setNoiseMode(notice_.previous.noiseMode());

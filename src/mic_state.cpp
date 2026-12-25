@@ -1398,6 +1398,7 @@ CommandResult runSetting(const std::vector<std::string>& argv, const std::functi
         if (!result.ok()) return result;
         const bool missing = startsWith(result.out, "Setting '") && result.out.find("' not found") != std::string::npos;
         if (!missing && !startsWith(result.out, "Failed to set setting '") &&
+            !startsWith(result.out, "Failed to update and save setting '") &&
             !startsWith(result.out, "Failed to save setting '")) return result;
         diagnosticLog(LOG_WARNING, "event=setting.rejected attempt=%d detail=%s", attempt, result.out.c_str());
         result.status = CommandResult::Status::Failed;

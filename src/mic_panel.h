@@ -34,7 +34,7 @@ enum class PanelAction {
     TabQuick,         ///< 「かんたん」
     TabFine,          ///< 「細かく調整」
     Earphone,         ///< プリセット: イヤホン・ヘッドホン（エコー除去オフ・ノイズ除去オフ）
-    Speaker,          ///< プリセット: Frame のスピーカー（エコー除去オン・自動音量調整オン・ノイズ除去オフ）
+    Speaker,          ///< プリセット: Frame のスピーカー（エコー除去オン・ノイズ除去オフ）
     EchoOn,
     EchoOff,
     GainOn,           ///< エコー除去の自動音量調整: オン（エコー除去がオフの間は押せない）
@@ -467,7 +467,7 @@ private:
     void drawSettings(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawSelectors(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawQuick(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model,
-                   bool echo, bool gain, NoiseMode mode, bool known, const std::string& outputName);
+                   bool echo, NoiseMode mode, bool known, const std::string& outputName);
     /**
      * 細かく調整のタブ（エコー除去とその自動音量調整、ノイズ除去の種類 3 つ、その種類の強さ）。
      * @param gain 表示する自動音量調整

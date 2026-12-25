@@ -23,7 +23,7 @@
 -- - 自動音量調整（frame-mic.auto-gain）: Valve のエコー除去には WebRTC の自動音量調整が入っていて、PipeWire の
 --   起動中は切れない。オフにすると、同じ別プロセスの自動音量調整なしのエコー除去（frame_mic_ec_*）を Valve の
 --   本体の代わりに入れる（並びは本体と同じ EQ のアプリ寄り。EQ の after に名前を足す）。そのプロセスが動いて
---   いないときは、エコー除去が無くならないよう Valve の本体を使う
+--   いないときは、自動音量調整をオフのままエコー除去だけを一時的に外す
 
 local BUILTIN_SOURCE = "alsa_input.platform-sound.HiFi__Mic__source"
 local BUILTIN_SOURCE_LOOPBACK = "alsa_loopback_device." .. BUILTIN_SOURCE
@@ -60,11 +60,20 @@ local TRIAL_KEY = "frame-mic.noise-trial"
 local DEFERRED_KEY = "frame-mic.noise-deferred"
 local FFT_LEGACY = 3
 local valve_noise = { ns_source = true, dsp_source = true }
-local selected_ns, policy_noise, live_pair, live_source_generation
+local selected_ns, policy_noise, live_pair, selected_source_generation
 local selected_ec, capture_for_source
+local gain_off = false
+local stock_gain = { echo_cancel_source = true, echo_cancel_sink = true,
+  echo_cancel_fallback_source = true, echo_cancel_fallback_sink = true, dsp_source = true, dsp_sink = true }
 local bypass_echo = false
 local echo_enabled
 local OWN_EC_SOURCE = "frame_mic_ec_source"
+-- A missing private AEC never grants permission to turn gain back on.
+local function noise_input ()
+  if selected_ec then return OWN_EC_SOURCE end
+  if echo_enabled and not gain_off and not bypass_echo then return "echo_cancel_source" end
+  return "eq_source"
+end
 local tracker_ready = false
 local bypass_filters = false
 local COMPAT_REQUEST = "frame-mic.compat-prepare"
@@ -106,6 +115,7 @@ SimpleEventHook {
     end
     if name == "frame-mic-tuner-record-tap" and props ["frame-mic.voice-tap"] == "true" then
       local input = props ["target.object"]
+      if stock_gain[input] or input == OWN_EC_SOURCE or input == "eq_source" then input = noise_input () end
       if input == BUILTIN_SOURCE or input == "eq_source" or input == "echo_cancel_source" or
           input == "frame_mic_ec_source" then
         flags.can_passthrough = false
@@ -115,6 +125,10 @@ SimpleEventHook {
     end
     local public_target = compat_stage and (compat_stage.committed and compat_stage.source or compat_stage.previous_source) or
         compat_route and compat_route.source
+    -- Even a recovery probe can have inherited a stale stock input.
+    if gain_off and stock_gain[public_target] then
+      public_target = bypass_filters and BUILTIN_SOURCE or noise_input ()
+    end
     local probe_target = name == COMPAT_PROBE and compat_stage and compat_stage.source
     if probe_target or (name == BUILTIN_CAPTURE_LOOPBACK and public_target and
         (not bypass_filters or (compat_stage and compat_stage.live_pair))) then
@@ -143,19 +157,19 @@ SimpleEventHook {
     -- WirePlumber sorts even disabled filters. A denoiser registered after
     -- our AEC can move it behind EQ, where eq_capture's raw-device pin
     -- leaves it out of the path. Connect both sides of the selected AEC.
-    if not bypass_filters and (selected_ec or policy_noise == 2) then
+    if not bypass_filters or (compat_stage and compat_stage.live_pair) then
       local input
       if selected_ec and name == "frame_mic_ec_capture" then
         input = "eq_source"
-      elseif selected_ec and selected_ns and name == capture_for_source (selected_ns) then
-        input = OWN_EC_SOURCE
-      elseif policy_noise == 2 and name == BUILTIN_CAPTURE_LOOPBACK and not valve_noise[target_name] then
+      elseif selected_ns and name == capture_for_source (selected_ns) then
+        input = noise_input ()
+      elseif policy_noise == 2 and name == BUILTIN_CAPTURE_LOOPBACK and
+          (not valve_noise[target_name] or (gain_off and stock_gain[target_name])) then
         input = COMPAT_VALVE.source
       elseif policy_noise == 2 and name == COMPAT_VALVE.capture then
-        input = echo_enabled and not bypass_echo and (selected_ec and OWN_EC_SOURCE or "echo_cancel_source")
-            or "eq_source"
-      elseif selected_ec and policy_noise == 1 and not selected_ns and name == BUILTIN_CAPTURE_LOOPBACK then
-        input = OWN_EC_SOURCE
+        input = noise_input ()
+      elseif policy_noise == 1 and not selected_ns and name == BUILTIN_CAPTURE_LOOPBACK then
+        input = noise_input ()
       end
       if input then
         local candidate = om:lookup { type = "SiLinkable", Constraint { "node.name", "=", input } }
@@ -182,25 +196,24 @@ SimpleEventHook {
       if bypass_filters or policy_noise == 1 then return end
     elseif bypass_filters then
       return
-    elseif live_pair and selected_ns == LIVE_SOURCE then
-      -- A rescan can return the raw device even after the smart filter has
-      -- appeared. Selecting silence here would starve the passive DSP that
-      -- must run to confirm readiness. Use only this host's live source.
-      local candidate = target_name == LIVE_SOURCE and target or om:lookup {
-        type = "SiLinkable", Constraint { "node.name", "=", LIVE_SOURCE },
+    elseif selected_ns then
+      -- A rescan can offer raw input even after the selected filter appears.
+      -- Silence would starve a passive filter. Drive the current generation
+      -- of the shared or independent filter, never a retired host.
+      local candidate = target_name == selected_ns and target or om:lookup {
+        type = "SiLinkable", Constraint { "node.name", "=", selected_ns },
       }
       local node = candidate and candidate:get_associated_proxy ("node")
-      local live_props = node and node.properties
-      if live_props and live_props ["frame-mic.live-noise.protocol"] == "2" and
-          (live_props ["object.serial"] or live_props ["object.id"]) == live_source_generation then
+      local props = node and node.properties
+      if props and (not live_pair or props ["frame-mic.live-noise.protocol"] == "2") and
+          (props ["object.serial"] or props ["object.id"]) == selected_source_generation then
         flags.can_passthrough = false
         event:set_data ("target", candidate)
         return
       end
     end
     if noise_mode () == 1 or policy_noise == 1 then return end
-    if not live_pair and not bypass_filters and
-        ((ns_modes[target_name] and target_name == selected_ns) or (policy_noise == 2 and valve_noise[target_name])) then
+    if not live_pair and not bypass_filters and policy_noise == 2 and valve_noise[target_name] then
       return
     end
     -- Until the external host has published the silence node, preserve the
@@ -270,7 +283,6 @@ local trial_mode, trial_base, trial_generation, applied_trial = 0, 0, 0, 0
 local frame_recorders = {}
 local live_request_metadata, live_request_pair
 local requested_noise, requested_echo
-local echo_deferred = false
 local missing_ec_node, missing_noise_node
 local diagnosed_route
 local bypass_checks = 0
@@ -357,8 +369,7 @@ local function node_enabled (name, mode, fallback, passive_capture, processing)
   if name == "dsp_source" or name == "dsp_sink" then return not live_pair and not bypass_echo and not fallback and mode == 2 end
   if bypass_echo or not echo_enabled then return false end
   if name == OWN_EC_SOURCE or name == OWN_EC_SINK then return selected_ec end
-  if state.keep_warm and requested_echo and not selected_ec and not ec_fallback then return false end
-  return not selected_ec and (name == "echo_cancel_source" or name == "echo_cancel_sink")
+  return not gain_off and (name == "echo_cancel_source" or name == "echo_cancel_sink")
 end
 
 -- Preserve the effective runtime order, and restore it only if our write is
@@ -462,6 +473,22 @@ local function pin_target (route, defaults, id, target)
   defaults:set (id, "target.object", "Spa:String", target)
 end
 
+-- A switch can straddle an AGC toggle or an AEC restart. Update both
+-- the probe's expected input and its metadata pin, keeping the original
+-- target for cleanup. A live recovery only pins the public loopback.
+local function refresh_stage_input (route, input)
+  if not route or not route.capture then return end
+  -- With independent NS off the public loopback itself consumes EQ or EC.
+  if route.previous_mode == 1 and not route.previous_capture then route.previous_source = input end
+  if route.upstream == input then return end
+  route.upstream = input
+  if route.defaults and has_features (route.defaults, Feature.Proxy.BOUND | Feature.Metadata.DATA) and
+      route.defaults:find (route.id, "target.object") == route.target then
+    route.target = input
+    route.defaults:set (route.id, "target.object", "Spa:String", input)
+  end
+end
+
 capture_for_source = function (name)
   if name == BUILTIN_SOURCE_LOOPBACK then return BUILTIN_CAPTURE_LOOPBACK end
   if name == LIVE_SOURCE then return LIVE_CAPTURE end
@@ -482,6 +509,11 @@ local function node_generation (live_nodes, names)
 end
 
 local valve_echo = { echo_cancel_source = true, dsp_source = true }
+local function echo_stage_for_route ()
+  if not echo_enabled or bypass_echo then return nil end
+  if gain_off then return selected_ec and OWN_EC_SOURCE or nil end
+  return valve_echo
+end
 
 -- Use negotiated DSP ports: even a mono stream may be remixed to FL/FR.
 -- A second link to the same port cannot replace a missing channel.
@@ -654,7 +686,8 @@ local function recording_routes (defaults)
       return active
     end
     through_filter = function (source, filtered, depth)
-      if excluded and excluded[source.name] then return false end
+      -- A stale link must not certify a warm route or a recovery probe.
+      if (gain_off and stock_gain[source.name]) or (excluded and excluded[source.name]) then return false end
       if source.name == BUILTIN_SOURCE then return filtered end
       if depth == 0 then return false end
       local capture = by_name[capture_for_source (source.name)]
@@ -711,7 +744,7 @@ local function recording_routes (defaults)
     local metadata = find_metadata ("filters")
     local request = live_metadata_int (metadata, LIVE_REQUEST)
     local live_state = live_metadata_int (metadata, LIVE_STATE)
-    local echo_stage = echo_enabled and not bypass_echo and (selected_ec and OWN_EC_SOURCE or valve_echo)
+    local echo_stage = echo_stage_for_route ()
     local active = (live_state >> 8) & 7
     local mode = compat_stage.mode or requested_noise
     local applied = request > 0 and (request & 7) == mode and (request >> 3) == (live_state >> 16) and
@@ -738,9 +771,9 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
   local live_ack = request > 0 and (request & 7) == requested_noise and (live_state >> 16) == (request >> 3)
   local live_failed = using_live and live_ack and ((live_state >> 12) & 7) == requested_noise
   local mode = bypass_filters and 1 or (using_live and requested_noise or policy_noise)
-  local echo_active = echo_enabled and not bypass_filters and not bypass_echo
+  local echo = not bypass_filters and echo_stage_for_route ()
   if warm_input and microphone_generation and mode ~= 0
-      and (not echo_active or not requested_echo or selected_ec or ec_fallback)
+      and (bypass_filters or bypass_echo or not requested_echo or selected_ec or ec_fallback)
       and (not NS_FILTERS[mode] or selected_ns) then
     local path = { warm_input }
     local noise = not bypass_filters and (selected_ns or (mode == 2 and valve_noise))
@@ -752,9 +785,8 @@ local function verify_warm_route (routes, warm_input, probe, ec_playback_linked)
     end
     excluded.eq_source = bypass_filters
     excluded.echo_cancel_fallback_source = true
-    excluded[OWN_EC_SOURCE] = not echo_active or not selected_ec
-    excluded.echo_cancel_source = not echo_active or not not selected_ec
-    local echo = echo_active and (selected_ec and OWN_EC_SOURCE or valve_echo)
+    excluded[OWN_EC_SOURCE] = echo ~= OWN_EC_SOURCE
+    excluded.echo_cancel_source = echo ~= valve_echo
     local echo_ok = not echo or ((not selected_ec or ec_playback_linked)
         and routes (echo, true, path, linked, excluded))
     if echo_ok and routes (noise or nil, true, path, linked, excluded) then
@@ -854,7 +886,7 @@ local function watch_recording_route ()
   route_tick = route_tick + 1
   local defaults = read_defaults ()
   local routes, ec_playback_linked, real_count, recording, health, muted, monitored, warm_input, pending, probe,
-      _, prepared, on_public =
+      upstream, prepared, on_public =
       recording_routes (defaults)
   if compat_stage and compat_stage.live_pair then
     local stage = compat_stage
@@ -956,10 +988,6 @@ local function watch_recording_route ()
     return true
   end
   paused_checks = 0
-  if not recording and not pending and echo_deferred then
-    apply_all (false)
-    return true
-  end
   -- Count module startup independently of application capture lifetimes.
   -- A first recorder arriving during registration is not a filter failure.
   if state.keep_warm and microphone_generation and
@@ -996,8 +1024,7 @@ local function watch_recording_route ()
     return true
   end
   local paths = state.keep_warm and warm_input and { warm_input } or nil
-  local echo_stage = not bypass_filters and (selected_ec and OWN_EC_SOURCE or
-      (state.keep_warm and echo_enabled and not bypass_echo and (not requested_echo or ec_fallback) and valve_echo))
+  local echo_stage = not bypass_filters and (state.keep_warm or selected_ec) and echo_stage_for_route ()
   local noise_stage = not bypass_filters and (selected_ns or (state.keep_warm and policy_noise == 2 and valve_noise))
   local ec_ok = not echo_stage or ((not selected_ec or ec_playback_linked) and routes (echo_stage, false, paths))
   local ns_ok = not noise_stage or routes (noise_stage, false, paths)
@@ -1085,7 +1112,7 @@ local function watch_recording_route ()
     if real_count > 0 then
       -- Report the route of the actual recorders alongside the shared check.
       local noise_stage = not bypass_filters and (selected_ns or (policy_noise == 2 and valve_noise))
-      local echo_stage = not bypass_filters and (selected_ec and OWN_EC_SOURCE or (echo_enabled and not bypass_echo and valve_echo))
+      local echo_stage = not bypass_filters and echo_stage_for_route ()
       local function stage_status (stage)
         if not stage then return "off" end
         if routes (stage, true) then return "linked" end
@@ -1123,7 +1150,12 @@ local function watch_recording_route ()
     end
   else
     route_failures = route_failures + 1
-    if route_failures >= (state.keep_warm and ROUTE_STARTUP_CHECKS or ROUTE_CONFIRM_CHECKS) then
+    -- An active link from the requested EC to the denoiser (or loopback)
+    -- proves both are registered. A missing mic input at that point breaks
+    -- the entire path. Bypass only EC after the shorter link check.
+    local echo_unlinked = not ec_ok and upstream == noise_input ()
+    local starting = state.keep_warm and not echo_unlinked
+    if route_failures >= (starting and ROUTE_STARTUP_CHECKS or ROUTE_CONFIRM_CHECKS) then
       if selected_ns == LIVE_SOURCE and requested_noise ~= 1 and ec_ok then
         -- A broken shared link is independent of an algorithm handoff. Keep the
         -- existing public node usable and retry its upstream route with backoff.
@@ -1133,13 +1165,15 @@ local function watch_recording_route ()
         return true
       end
       if not ec_ok or not ns_ok then
-        if not ec_ok then
+        -- A disconnected denoiser makes every upstream stage unreachable.
+        -- Keep the private AEC unless its own path or reference failed.
+        if not ec_ok and (not selected_ec or ns_ok or not ec_playback_linked or echo_unlinked) then
           if selected_ec then ec_fallback = true else bypass_echo = true end
         end
-        if not ns_ok and selected_ns == LIVE_SOURCE and requested_noise == 1 then
-          bypass_filters = true
-        elseif not ns_ok and selected_ns ~= LIVE_SOURCE then
-          if stock_noise_failed then backup_noise_failed = true
+        if not ns_ok and not echo_unlinked then
+          if selected_ns == LIVE_SOURCE then
+            if requested_noise == 1 then bypass_filters = true end
+          elseif stock_noise_failed then backup_noise_failed = true
           elseif selected_ns then noise_fallback = true
           else stock_noise_failed = true end
         end
@@ -1243,17 +1277,21 @@ apply_all = function (recording, recovery)
   -- playback route must not depend on that device running.
   local speaker_output = state.sink == "" or state.sink:match ("HiFi__Speaker__sink$") ~= nil
   local echo = speaker_output and Settings.get_boolean (ECHO_KEY)
-  local ec = echo and Settings.get_boolean (GAIN_KEY) == false
-  echo_deferred = speaker_output and keep_warm and (recording or pending) and echo_enabled ~= nil and
-      (echo ~= echo_enabled or ec ~= requested_echo)
-  if echo_deferred then echo, ec = echo_enabled, requested_echo end
+  -- A game may keep capture open for its entire lifetime. Apply both
+  -- switches (including a return to speakers) to that same session.
+  local gain = Settings.get_boolean (GAIN_KEY)
+  if gain ~= nil then gain_off = not gain end
+  local ec = echo and gain_off
+  -- A probe that passed on the old input cannot confirm the new one.
+  local echo_changed = echo ~= echo_enabled or ec ~= requested_echo
+  if echo_changed then compat_prepared = false end
   if compat_route and compat_route.live_pair then
     if bypass_filters or compat_route.live_pair ~= next_live_pair or not loopback or
         compat_route.loopback_generation ~= loopback.generation then
       restore_compat_target (compat_route)
       compat_route = nil
     end
-  elseif bypass_filters or echo ~= echo_enabled or ec ~= requested_echo then
+  elseif bypass_filters then
     restore_compat_target (compat_route)
     compat_route = nil
   end
@@ -1308,7 +1346,6 @@ apply_all = function (recording, recovery)
   local effective_live_pair = mode ~= 2 and next_live_pair or nil
   local live_changed = live_pair ~= effective_live_pair
   live_pair = effective_live_pair
-  live_source_generation = live_pair and live_nodes[LIVE_SOURCE].generation
   if Settings.get_int (DEFERRED_KEY) ~= deferred then Settings.set (DEFERRED_KEY, Json.Int (deferred)) end
   local keep_live_bypass = bypass_filters and live_pair and metadata:find (0, LIVE_PREPARE_SUPPORT) == "1"
   -- A user selection has a four-second verification window. Don't leave a
@@ -1321,7 +1358,7 @@ apply_all = function (recording, recovery)
   end
   local filter = not live_pair and NS_FILTERS[mode] or nil
   local selection_changed = live_changed or (not live_pair and mode ~= requested_noise)
-      or echo ~= echo_enabled or ec ~= requested_echo
+      or echo_changed
   if warmth_changed or selection_changed then
     warm_stall_retried = false
     warm_wait_checks, warm_retry_checks = 0, 0
@@ -1404,6 +1441,14 @@ apply_all = function (recording, recovery)
   selected_ec = filters_on and not bypass_echo and ec_pair and not ec_fallback
   selected_ns = filters_on and (live_pair and LIVE_SOURCE
       or applied_pair and NS_FILTERS[mode] and NS_FILTERS[mode].source) or nil
+  selected_source_generation = selected_ns and live_nodes[selected_ns].generation
+  if compat_stage or compat_route then
+    local input = noise_input ()
+    if input == "eq_source" and not live_nodes[input] then input = BUILTIN_SOURCE end
+    refresh_stage_input (compat_stage, input)
+    refresh_stage_input (compat_route, input)
+    refresh_stage_input (compat_stage and compat_stage.previous_route, input)
+  end
   if compat_route and compat_route.source ~= selected_ns and
       not (policy_noise == 2 and compat_route.source == COMPAT_VALVE.source) then
     restore_compat_target (compat_route)
@@ -1422,7 +1467,7 @@ apply_all = function (recording, recovery)
     if mode == 2 then prepare ("ns_source", "ns_capture") end
     if echo and not bypass_echo then
       if selected_ec then prepare (OWN_EC_SOURCE, "frame_mic_ec_capture")
-      else prepare ("echo_cancel_source", "echo_cancel_capture") end
+      elseif not gain_off then prepare ("echo_cancel_source", "echo_cancel_capture") end
     end
   end
   local plan = table.concat ({ tostring(microphone), tostring(selected_ec and ec_pair or false),
@@ -1459,6 +1504,7 @@ apply_all = function (recording, recovery)
     -- The loopback selects the prepared source directly while its old input
     -- remains available. Retire the old filter after observing the new link.
     enabled = enabled or (compat_stage and (name == compat_stage.source or name == compat_stage.previous_source))
+    if gain_off and stock_gain[name] then enabled = false end
     if enabled then
       enable[#enable + 1] = id
     else

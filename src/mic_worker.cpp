@@ -19,7 +19,7 @@
 #include <cstring>
 #include <utility>
 
-MicCommand MicCommand::applySettings(bool echo, bool autoGain, NoiseMode mode, bool withNsParams, double vad, double grace,
+MicCommand MicCommand::applySettings(bool echo, std::optional<bool> autoGain, NoiseMode mode, bool withNsParams, double vad, double grace,
                                      double steadyDb, bool onlyIfChanged) {
     MicCommand command {Kind::ApplySettings};
     command.value = echo;
@@ -864,8 +864,9 @@ void MicWorker::run() {
                 SteadyParams steadyTarget;
                 bool wroteSteady = false;
                 // 自動音量調整の設定が無い（Frame をまだ再起動していない）ときは書かない（使えるようになるまでオン）
-                if (!before.gainMissing && (!skip || !before.gainKnown || before.gain != command.autoGain)) {
-                    gainOk = writeSetting(kAutoGainKey, command.autoGain);
+                if (command.autoGain && !before.gainMissing &&
+                    (!skip || !before.gainKnown || before.gain != *command.autoGain)) {
+                    gainOk = writeSetting(kAutoGainKey, *command.autoGain);
                 }
                 if (!skip || !before.echoKnown || before.echo != command.value) {
                     echoOk = writeSetting(kEchoCancelKey, command.value);

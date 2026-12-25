@@ -102,7 +102,7 @@ struct UiText {
     const char* errWriteSteadyDb;  ///< 一定の雑音を消す強さを変えられない（pw-cli）
     // ---- 細かく調整: エコー除去の自動音量調整 ----
     const char* gainNeedsReboot;   ///< 設定がまだ無い（入れたあと Frame を再起動していない）ときの説明（一番下の行）
-    const char* gainStopped;       ///< オフなのに自動音量調整なしの方が動いていない（Valve のを使っている）ときの説明
+    const char* gainStopped;       ///< オフなのに自動音量調整なしの方が動いていないときの説明
     const char* sumGainOff;        ///< 設定のまとめの「エコー除去オン」の後ろに足す「・自動音量オフ」
     const char* errWriteGain;      ///< 自動音量調整の切り替えに失敗（wpctl）
     // ---- 外付けのマイク ----

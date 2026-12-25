@@ -79,7 +79,7 @@ def fixture_setting(key, *args):
     raise RuntimeError(f"Fixture wpctl failure for {key}: {result.stdout}")
 
 
-def check_capture(mode, loopback, source="frame_mic_live_noise_source"):
+def check_capture(mode, loopback, source="frame_mic_live_noise_source", echo=None):
     deadline = time.monotonic() + 4
     while True:
         objects = shared.graph()
@@ -97,16 +97,51 @@ def check_capture(mode, loopback, source="frame_mic_live_noise_source"):
         confirmed = (request & 7 == mode and state >> 16 == request >> 3 and (state >> 8) & 7 == mode
                      if source == "frame_mic_live_noise_source"
                      else str(metadata.get("frame-mic.capture-epoch", "")).startswith(f"{mode}/"))
-        if metadata.get("frame-mic.capture-status") == "ready" and confirmed and stereo:
+        if echo is not None:
+            links = {(nodes.get(link["output-node-id"]), nodes.get(link["input-node-id"]))
+                     for obj in objects if obj["type"] == "PipeWire:Interface:Link"
+                     and (link := obj["info"])["state"] == "active"}
+            # With independent filters and NS off, EQ or EC feeds the
+            # loopback directly. These are mono sources.
+            capture = loopback if source is None else source.removesuffix("_source") + "_capture"
+            confirmed &= {src for src, dst in links if dst == capture} == {echo + "_source"}
+            if echo != "eq":
+                confirmed &= ("eq_source", echo + "_capture") in links
+            if echo == "frame_mic_ec":
+                confirmed &= not any(src in ("echo_cancel_source", "echo_cancel_fallback_source", "dsp_source")
+                                     for src, _ in links)
+        if metadata.get("frame-mic.capture-status") == "ready" and confirmed and (source is None or stereo):
             if source == "ns_source" and (request & 7 == 2 or metadata.get("frame-mic.live-noise-in-path")):
                 raise RuntimeError("SteamOS RNN must run on the native capture path only")
             return ports
         if time.monotonic() >= deadline:
             probe = next((shared.node_props(obj) for obj in objects
                           if nodes.get(obj.get("id")) == "frame-mic-tuner-capture-health"), {})
-            raise RuntimeError(f"Capture not ready for mode {mode}: {metadata}, loopback ports={ports}, "
+            raise RuntimeError(f"Capture not ready for mode {mode}, {echo=}: {metadata}, loopback ports={ports}, "
                                f"probe={probe.get('frame-mic.capture-health')}, epoch={probe.get('frame-mic.capture-epoch')}")
         time.sleep(0.05)
+
+
+def check_switches(root, recording, loopback, mode, source="frame_mic_live_noise_source"):
+    # Start and finish with EC off and AGC saved on. Visit all four settings
+    # while the same game holds the mic, including AGC changes with EC off.
+    for option, value, expected in (("echo", "on", "echo_cancel"), ("gain", "off", "frame_mic_ec"),
+                                    ("echo", "off", "eq"), ("echo", "on", "frame_mic_ec"),
+                                    ("gain", "on", "echo_cancel"), ("echo", "off", "eq"),
+                                    ("gain", "off", "eq"), ("gain", "on", "eq")):
+        subprocess.run([root / shared.APP, "--set-" + option, value], check=True, timeout=12,
+                       stdout=subprocess.DEVNULL)
+        check_capture(mode, loopback, source, echo=expected)
+        check_fresh_pcm(recording, f"{option}={value}, {mode=}, {source=}, {expected=}")
+
+
+def check_fresh_pcm(recording, change):
+    # Ignore one buffered block from before the switch.
+    with recording.open("rb") as pcm:
+        pcm.seek(0, os.SEEK_END)
+        time.sleep(0.4)
+        if not any(pcm.read()[8192:]):
+            raise RuntimeError(f"No fresh PCM after {change}")
 
 
 def check_tag_recovery(loopback, ports):
@@ -159,12 +194,16 @@ case "$PIPEWIRE_REMOTE" in
     *) echo "Missing PipeWire manager connection" >&2; exit 1 ;;
 esac
 case "$*" in
+    "settings --save frame-mic.auto-gain false") step=gain ;;
+    "settings --save frame-mic.echo-cancel true") step=echo ;;
     "settings frame-mic.noise-mode") step=read ;;
     "settings frame-mic.noise-mode 3") step=write ;;
     "settings --save frame-mic.noise-mode") step=save ;;
 esac
 if [ -n "$step" ] && mkdir "$HOME/rejected-$step" 2>/dev/null; then
-    if [ "$step" = write ]; then
+    if [ "$step" = gain ] || [ "$step" = echo ]; then
+        echo "Failed to update and save setting '$3' to: $4"
+    elif [ "$step" = write ]; then
         echo "Failed to set setting 'frame-mic.noise-mode' to: 3"
     else
         echo "Setting 'frame-mic.noise-mode' not found"
@@ -176,8 +215,10 @@ exec "$REAL_WPCTL" "$@"
     wrapper.chmod(0o700)
     env = dict(os.environ, LC_ALL="C", PATH=f"{home}:{os.environ['PATH']}", REAL_WPCTL=shutil.which("wpctl"))
     subprocess.run([root / "frame-mic-tuner", "--set-steady", "on"], env=env, check=True, timeout=12)
-    if not all((home / f"rejected-{step}").is_dir() for step in ("read", "write", "save")):
-        raise RuntimeError("The app did not exercise all three wpctl failures")
+    for option, value in (("gain", "off"), ("echo", "on"), ("echo", "off"), ("gain", "on")):
+        subprocess.run([root / shared.APP, "--set-" + option, value], env=env, check=True, timeout=12)
+    if not all((home / f"rejected-{step}").is_dir() for step in ("read", "write", "save", "gain", "echo")):
+        raise RuntimeError("The app did not exercise all five wpctl failures")
     readback = fixture_setting(shared.NOISE_MODE_KEY)
     if "Saved: 3" not in readback or check_capture(3, loopback) != ports:
         raise RuntimeError(f"Did not apply and persist the switch: {readback}")
@@ -217,6 +258,7 @@ def test_startup(root, home):
     ]""".replace("@RAW_MIC@", raw))
     pw = config / "pipewire/pipewire.conf.d"
     pw.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).with_name("pipewire_echo.conf"), pw / "echo.conf")
     (pw / "test.conf").write_text("""
     context.properties = { module.access = false }
     context.modules = [
@@ -243,6 +285,7 @@ def test_startup(root, home):
               node.name = ns_source media.class = Audio/Source audio.position = [ FL FR ]
               steamos.mic_filter = true filter.smart = true filter.smart.disabled = true
               filter.smart.name = filter-chain-ns
+              filter.smart.before = [ filter-chain-eq filter-chain-ec-source ]
               filter.smart.target = { media.class = Audio/Source alsa.card_name = "SM8250 LPASS"
                                       device.profile.description = "Mic" }
           }
@@ -253,11 +296,6 @@ def test_startup(root, home):
       { factory = spa-node-factory args = {
           factory.name = support.node.driver node.name = Mic-Clock node.group = mic-test-clock
           priority.driver = 2200
-      } }
-      { factory = adapter args = {
-          factory.name = support.null-audio-sink node.name = echo_cancel_source
-          media.class = Audio/Source/Virtual audio.position = [ MONO ]
-          steamos.mic_filter = true filter.smart = true filter.smart.disabled = true
       } }
       { factory = adapter args = {
           factory.name = audiotestsrc node.name = @RAW_MIC@ media.class = Audio/Source
@@ -311,17 +349,15 @@ def test_startup(root, home):
                             fixture_setting(shared.NOISE_MODE_KEY, str(mode))
                             if check_capture(mode, loopback) != ports:
                                 raise RuntimeError("The switch replaced the live loopback ports")
+                        if attempt == 1:
+                            check_switches(root, recording, loopback, 4)
                         subprocess.run([root / "frame-mic-tuner", "--set-ns", "on"], check=True, timeout=12)
                         if "Saved: 2" not in fixture_setting(shared.NOISE_MODE_KEY):
                             raise RuntimeError("Native RNN route was not confirmed and saved")
                         check_capture(2, loopback, "ns_source")
-                        # Read only fresh samples from the existing consumer. A
-                        # progressing frame counter alone also accepts all-zero PCM.
-                        with recording.open("rb") as pcm:
-                            pcm.seek(0, os.SEEK_END)
-                            time.sleep(0.4)
-                            if not any(pcm.read()[8192:]):
-                                raise RuntimeError("No audible samples on the native RNN route")
+                        check_fresh_pcm(recording, "native RNN handoff")
+                        if attempt == 0:
+                            check_switches(root, recording, loopback, 2, "ns_source")
                         subprocess.run([root / "frame-mic-tuner", "--set-ns", "off"], check=True, timeout=12)
                         check_capture(1, loopback)
                         fixture_setting(shared.NOISE_MODE_KEY, "4")
@@ -345,9 +381,13 @@ def test_startup(root, home):
                 check_graph(wp, True, loopback)
                 check_capture(4, loopback, "frame_mic_fft_v2_source")
                 with running("pw-record", "--target", shared.FRAME_MIC, "--channels", "1", "--raw", home / "compat.raw"):
+                    check_switches(root, home / "compat.raw", loopback, 4, "frame_mic_fft_v2_source")
                     for mode, name in ((3, "denoise"), (5, "xiphrnn"), (6, "fft_v3"), (4, "fft_v2")):
                         fixture_setting(shared.NOISE_MODE_KEY, str(mode))
                         check_capture(mode, loopback, f"frame_mic_{name}_source")
+                    fixture_setting(shared.NOISE_MODE_KEY, "1")
+                    check_capture(1, loopback, None, echo="eq")
+                    check_switches(root, home / "compat.raw", loopback, 1, None)
                 if (home / "compat.raw").stat().st_size < 4800:
                     raise RuntimeError("No sustained PCM during compatibility switches")
 

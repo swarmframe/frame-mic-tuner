@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -33,7 +34,7 @@ struct MicCommand {
     bool value = false;
     double vad = 0.0;            ///< SetNsParams・ApplySettings: 判定の厳しさ（%）
     double grace = 0.0;          ///< SetNsParams・ApplySettings: 余韻（ms）
-    bool autoGain = true;        ///< ApplySettings: エコー除去の自動音量調整
+    std::optional<bool> autoGain {};  ///< Simple Mode leaves the gain preference unchanged.
     NoiseMode mode = NoiseMode::Off;
     double steadyDb = 0.0;       ///< SetSteadyDb・SetNoiseMode・ApplySettings: 一定の雑音を消す強さ（dB）
     bool withNsParams = false;   ///< ApplySettings: 強さ（ノイズ除去の判定の厳しさ・余韻と、一定の雑音を消す強さ）もかける
@@ -55,7 +56,7 @@ struct MicCommand {
      * @param onlyIfChanged 今の値と同じものは書かないか
      * @return 書き込み
      */
-    static MicCommand applySettings(bool echo, bool autoGain, NoiseMode mode, bool withNsParams, double vad, double grace,
+    static MicCommand applySettings(bool echo, std::optional<bool> autoGain, NoiseMode mode, bool withNsParams, double vad, double grace,
                                     double steadyDb, bool onlyIfChanged);
 
     /**

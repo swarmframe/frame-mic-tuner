@@ -89,7 +89,7 @@ const UiText kEnglish = {
     "Can't change the steady noise filter (pw-cli)",
     // Fine-tune: echo cancel auto gain
     "Restart the Frame to switch Auto gain",
-    "Echo cancel without auto gain isn't running (frame-mic-tuner-denoise.service)",
+    "Echo cancel unavailable. Auto gain stays off.",
     ", auto gain off", "Auto gain switch failed (wpctl)",
     // External mic
     "Using %s now",
@@ -180,7 +180,7 @@ const UiText kSimplifiedChinese = {
     "无法调整降噪强度",
     // 精细调整：回声消除的自动增益
     "重启 Frame 后可切换自动增益",
-    "自动增益仍开启",
+    "回声消除暂不可用，自动增益已关闭",
     "・自动增益关", "无法切换自动增益",
     // 外接麦克风
     "当前使用 %s",

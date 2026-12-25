@@ -1575,7 +1575,7 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
     if (external) {
         drawExternal(ui, t, model, echo, gain, mode, outputName);
     } else if (config.tab == PanelTab::Quick) {
-        drawQuick(ui, t, config, model, echo, gain, mode, known, outputName);
+        drawQuick(ui, t, config, model, echo, mode, known, outputName);
     } else {
         drawFine(ui, t, model, echo, gain, gainEnabled, mode, known, nsParamsKnown, steadyParamsKnown);
     }
@@ -1585,16 +1585,14 @@ void MicPanel::drawSettings(const frame_ui::Canvas& ui, const UiText& t, const C
 }
 
 void MicPanel::drawQuick(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model,
-                         bool echo, bool gain, NoiseMode mode, bool known, const std::string& outputName) {
+                         bool echo, NoiseMode mode, bool known, const std::string& outputName) {
     const bool ns = mode != NoiseMode::Off;  // プリセットはどちらもノイズ除去オフ（Valve のも、一定の雑音を消すも使わない）
     cairo_t* cr = ui.cr;
     const std::string heading = format1(t.listeningFormat, outputName);
     ui.text(kInnerX, frame_ui::centerBaseline(262, 26, 18), ui.ellipsize(heading, 18, kInnerW, true), 18, rgb(kText), true);
 
-    // プリセット（ユーザーと決めたもの）: イヤホン = エコー除去オフ・ノイズ除去オフ、スピーカー = エコー除去オン（自動音量調整オン）・
-    // ノイズ除去オフ。一致はこれだけで見る（バーの値はノイズ除去がオフなら効かない。一定の雑音を消すがオンなら、どちらとも一致しない。
-    // 自動音量調整はエコー除去がオフなら効かないので、イヤホンでは見ない）
-    bool matches[2] = {known && !echo && !ns, known && echo && gain && !ns};
+    // Presets only change echo cancellation and noise suppression.
+    bool matches[2] = {known && !echo && !ns, known && echo && !ns};
     // プリセットを書き込んでいる間は、押したカードを選択中の見た目で保つ（途中の値で選択が外れない）
     if (viewingActive_ && presetHold_ != PanelAction::None && now_ <= presetHoldUntil_) {
         matches[0] = presetHold_ == PanelAction::Earphone;
@@ -1753,7 +1751,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
             if (state.gainMissing) {
                 gainNote_ = t.gainNeedsReboot;
             } else if (state.gainKnown && !state.gain && state.echoKnown && state.echo && !state.ownEchoKnown) {
-                gainNote_ = t.gainStopped;  // 自動音量調整なしの方が動いていないので、Valve の（自動音量調整あり）のまま
+                gainNote_ = t.gainStopped;
                 gainNoteDanger_ = true;
             }
         }

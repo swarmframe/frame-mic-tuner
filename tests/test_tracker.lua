@@ -194,10 +194,11 @@ departing.features = 0
 departing.properties = setmetatable ({}, { __index = function () error ("read a removed proxy") end })
 audio:remove (ids.frame_mic_ec_sink)
 filters:remove (ids.frame_mic_ec_sink)
-assert (not enabled ("frame_mic_ec_source") and enabled ("echo_cancel_source"), "missing EC sink must fall back")
+assert (not enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source") and not enabled ("echo_cancel_sink"),
+    "missing EC sink must keep AGC off")
 add_node ("frame_mic_ec_sink", "Audio/Sink", "ec", true)
-assert (not enabled ("frame_mic_ec_source") and enabled ("echo_cancel_source"),
-    "restoring the EC node must not relink the recorder already using the stock fallback")
+assert (not enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source") and not enabled ("echo_cancel_sink"),
+    "restoring the EC node must not relink the recorder already bypassing EC")
 links:remove ("recorder")
 audio:remove (ids.recorder)
 streams:remove (ids.recorder)
@@ -206,7 +207,8 @@ link (mic, "recorder")
 assert (enabled ("frame_mic_ec_source"), "a new capture can use the recovered EC pair")
 links:remove ("speaker")
 advance (1000)
-assert (not enabled ("frame_mic_ec_source") and enabled ("echo_cancel_source"), "missing reference link must fall back")
+assert (not enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source") and not enabled ("echo_cancel_sink"),
+    "missing reference link must keep AGC off")
 logged ("ec_reference_linked=false", 1)
 link (raw, loopback)
 advance (250)
@@ -640,9 +642,10 @@ advance (250)
 assert (epoch () == fft_epoch and enabled ("frame_mic_fft_v3_source"))
 assert (status () == "ready")
 set ("frame-mic.echo-cancel", true)
-assert (not enabled ("echo_cancel_sink") and epoch () == fft_epoch,
-    "changing the echo setting must not relink an active game")
+assert (enabled ("echo_cancel_sink") and epoch () == "pending",
+    "enabling echo must invalidate the previous route while the game holds capture")
 set ("frame-mic.echo-cancel", false)
+assert (not enabled ("echo_cancel_sink"), "disabling echo must not wait for the game to close")
 set ("frame-mic.noise-mode", 2)
 assert (settings["frame-mic.noise-deferred"] == 0 and enabled ("ns_source") and not enabled ("frame_mic_fft_v3_source"),
     "a warm compatibility route should switch without waiting for push-to-talk to close")
@@ -738,7 +741,11 @@ assert (status () == "ready", "module registration must restore the preferred pa
 -- If its links do not come up, verify an available denoiser before SteamVR.
 add_node ("frame_mic_denoise_source", "Audio/Source", "legacy", true)
 add_node ("frame_mic_denoise_capture", "Audio/Sink", "legacy")
-link (raw, "frame_mic_denoise_capture")
+set ("frame-mic.auto-gain", false)
+set ("frame-mic.echo-cancel", true)
+link ("frame_mic_ec_filter_chain_playback", "speaker")
+link (raw, "frame_mic_ec_capture")
+link ("frame_mic_ec_source", "frame_mic_denoise_capture")
 set ("frame-mic.noise-mode", 2)
 link (raw, loopback)
 advance (4750)
@@ -746,6 +753,8 @@ assert (status () == "pending" and epoch () == "pending" and enabled ("ns_source
 advance (250)
 assert (enabled ("frame_mic_denoise_source") and not enabled ("ns_source"),
     "a broken stock RNN should use the available FFT fallback before raw capture")
+assert (enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source"),
+    "losing the RNN link must not discard the healthy no-gain echo canceller")
 link ("frame_mic_denoise_source", loopback)
 advance (250)
 local backup_epoch = epoch ()
@@ -765,6 +774,15 @@ for _ = 1, 20 do
   assert (status () == "fallback" and epoch () == backup_epoch)
 end
 
+links:remove ("frame_mic_ec_capture")
+advance (750)
+assert (enabled ("frame_mic_ec_source"), "allow short EC relinks")
+advance (250)
+assert (enabled ("frame_mic_denoise_source") and not enabled ("frame_mic_ec_source")
+    and not enabled ("echo_cancel_source"), "a lost EC input must release the backup denoiser without AGC")
+link (raw, "frame_mic_ec_capture")
+set ("frame-mic.echo-cancel", false)
+set ("frame-mic.auto-gain", true)
 -- The stable filter owns noise-mode changes even when the game holds a
 -- running or paused recorder. Its downstream links and warm epoch survive.
 local live_capture, live_source = "frame_mic_live_noise_capture", "frame_mic_live_noise_source"
@@ -844,9 +862,10 @@ end
 local silence = target ("frame_mic_protected_silence")
 local public = target (mic)
 local targets = { [mic] = public, frame_mic_protected_silence = silence }
-local function protected_target (name, initial, explicit)
+local function protected_target (name, initial, explicit, tap)
   local event = {
-    props = { ["node.name"] = name, ["media.class"] = "Stream/Input/Audio" },
+    props = { ["node.name"] = name, ["media.class"] = "Stream/Input/Audio",
+      ["frame-mic.voice-tap"] = tap and "true", ["target.object"] = tap },
     om = { lookup = function (_, interest) return targets[interest[1][3]] end },
     flags = { has_defined_target = explicit },
     target = initial,
@@ -899,7 +918,45 @@ end
 set ("frame-mic.auto-gain", true)
 local stock_echo = target ("echo_cancel_source")
 assert (protected_target (live_capture, stock_echo) == stock_echo, "release the no-gain path when AGC returns")
+-- A held recorder and an in-flight handoff must both honor a gain change.
+targets.echo_cancel_source = stock_echo
+add_node ("held-gain", "Stream/Input/Audio", nil, false, mic)
+link (mic, "held-gain")
+link ("echo_cancel_source", live_capture)
+link (live_source, loopback)
+stores.filters[0]["frame-mic.compat-prepare-supported"] = "1"
+set ("frame-mic.noise-mode", 2)
+assert (stores.default[ids.ns_capture]["target.object"] == "echo_cancel_source")
 set ("frame-mic.auto-gain", false)
+assert (enabled ("frame_mic_ec_source") and not enabled ("echo_cancel_source") and not enabled ("echo_cancel_sink"))
+assert (stores.default[ids.ns_capture]["target.object"] == "frame_mic_ec_source")
+for _, name in ipairs ({ live_capture, "ns_capture", "frame-mic-tuner-record-tap" }) do
+  assert (protected_target (name, stock_echo, true, "echo_cancel_source") == targets.frame_mic_ec_source,
+      "the active, spare and Voice Check inputs must all release the gain-enabled EC")
+end
+set ("frame-mic.echo-cancel", false)
+assert (protected_target ("frame-mic-tuner-record-tap", stock_echo, true, "echo_cancel_source") == targets.eq_source)
+assert (stores.default[ids.ns_capture]["target.object"] == "eq_source")
+set ("frame-mic.auto-gain", true)
+assert (stores.default[ids.ns_capture]["target.object"] == "eq_source")
+set ("frame-mic.echo-cancel", true)
+assert (stores.default[ids.ns_capture]["target.object"] == "echo_cancel_source")
+set ("frame-mic.auto-gain", false)
+assert (stores.default[ids.ns_capture]["target.object"] == "frame_mic_ec_source")
+set ("frame-mic.noise-mode", 1)
+-- A previous loopback target can still be the stock EC during a rescan.
+set ("frame-mic.noise-mode", 4)
+link ("echo_cancel_source", loopback)
+set ("frame-mic.noise-mode", 2)
+assert (stores.filters[0]["frame-mic.compat-prepare"]:match ("^2/"))
+assert (protected_target (capture, stock_echo) == targets.frame_mic_ec_source,
+    "a stale public target must not re-enable gain during preparation")
+set ("frame-mic.noise-mode", 4)
+stores.filters[0]["frame-mic.compat-prepare-supported"] = nil
+links:remove ("held-gain")
+streams:remove (ids["held-gain"])
+audio:remove (ids["held-gain"])
+link (raw, live_capture)
 set ("frame-mic.noise-mode", 2)
 assert (enabled ("ns_source") and not enabled (live_source) and (live_request () & 7) ~= 2)
 assert (protected_target (capture, bare) == targets.ns_source, "stock RNN must take over from protected silence")
@@ -996,17 +1053,29 @@ assert (enabled ("frame_mic_fft_v3_source") and protected_target (capture, compa
     "the selected compatibility source must be admitted while the game still owns its stream")
 assert (protected_target (capture, target ("frame_mic_fft_v2_source")) == silence,
     "a spare compatibility source must not be mistaken for the selected one")
+targets.frame_mic_fft_v3_source = compatible
+assert (protected_target (capture, bare) == compatible,
+    "an independent filter must receive a consumer even if the smart order returns raw input")
+targets.frame_mic_fft_v3_source = target ("frame_mic_fft_v3_source", nil, "retired")
+assert (protected_target (capture, bare) == silence, "a retired independent filter must not reclaim capture")
+targets.frame_mic_fft_v3_source = nil
 stores.filters[0]["frame-mic.compat-prepare-supported"] = nil
 set ("frame-mic.noise-mode", 2)
 local stock = target ("ns_source")
 assert (enabled ("ns_source") and protected_target (capture, stock) == stock,
     "the stock denoiser is also a valid compatibility route")
 set ("frame-mic.noise-mode", 1)
-assert (protected_target (capture, bare) == bare, "an explicit Off request permits the ordinary path")
+targets.eq_source = target ("eq_source")
+assert (protected_target (capture, bare) == targets.eq_source, "independent Off keeps the stock EQ")
+set ("frame-mic.echo-cancel", true)
+assert (protected_target (capture, bare) == stock_echo, "independent Off must not drop EC when AGC is on")
 
 set ("frame-mic.echo-cancel", false)
 set ("frame-mic.noise-mode", 4)
-link (raw, "frame_mic_fft_v2_capture")
+audio.objects[ids.eq_source].properties["node.link-group"] = "stock-eq"
+audio.objects[ids.eq_capture].properties["node.link-group"] = "stock-eq"
+link (raw, "eq_capture")
+link ("eq_source", "frame_mic_fft_v2_capture")
 link ("frame_mic_fft_v2_source", loopback)
 stores.filters[0]["frame-mic.compat-prepare-supported"] = "1"
 set ("frame-mic.noise-mode", 6)
@@ -1019,7 +1088,7 @@ props = audio.objects[ids[compat_probe]].properties
 props["node.virtual"] = "true"
 props["frame-mic.capture-health"] = "flowing"
 props["frame-mic.capture-epoch"] = compat_epoch
-link (raw, "frame_mic_fft_v3_capture")
+link ("eq_source", "frame_mic_fft_v3_capture")
 link ("frame_mic_fft_v3_source", compat_probe)
 advance (250)
 assert (enabled ("frame_mic_fft_v2_source") and enabled ("frame_mic_fft_v3_source"),

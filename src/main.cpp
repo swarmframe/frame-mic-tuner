@@ -718,7 +718,7 @@ void printState(const MicState& state) {
     std::printf("エコー除去 (%s): %s\n", kEchoCancelKey, onOff(state.echoKnown, state.echo));
     std::printf("エコー除去の自動音量調整 (%s): %s\n", kAutoGainKey, gainValueText(state, "オン（true）", "オフ（false）").c_str());
     if (state.gainKnown && !state.gain && state.echoKnown && state.echo && !state.ownEchoKnown) {
-        std::printf("自動音量調整なしのエコー除去が動いていません（%s）。いまは Valve のエコー除去（自動音量調整あり）です\n",
+        std::printf("自動音量調整なしのエコー除去が動いていません（%s）。自動音量調整はオフです\n",
                     kDenoiseServiceName);
     }
     if (state.hasNoiseSelector) {
@@ -732,10 +732,7 @@ void printState(const MicState& state) {
         std::printf("FFT: %s\n", describeSteadyParams(state.steadyParams, state.noiseMode()).c_str());
     }
     if (state.echoKnown && state.nsKnown) {
-        // プリセット: イヤホン = エコー除去オフ・ノイズ除去オフ、スピーカー = エコー除去オン（自動音量調整オン）・ノイズ除去オフ
-        // （ノイズ除去オフ = Valve のノイズ除去も、一定の雑音を消すも使わない）
-        const bool noise = state.noiseMode() != NoiseMode::Off;
-        const bool custom = noise || (state.echo && !state.gain);
+        const bool custom = state.noiseMode() != NoiseMode::Off;
         const char* preset = custom ? "細かく調整した設定（どちらのプリセットとも違う）"
                                     : (state.echo ? "スピーカー" : "イヤホン");
         std::printf("プリセット: %s\n", preset);
@@ -2846,23 +2843,21 @@ int runOverlay(const Options& options) {
         return ticket;
     };
     /**
-     * プリセットにする。イヤホン = エコー除去オフ・ノイズ除去オフ、スピーカー = エコー除去オン（自動音量調整オン）・ノイズ除去オフ
-     * （ノイズ除去オフ = Valve のノイズ除去も、一定の雑音を消すも使わない。自動音量調整はどちらもオン = SteamOS と同じ）。
+     * プリセットはエコー除去とノイズ除去だけを変更し、出口ごとの自動音量調整は維持する。
      * 今の出口なら、ワーカーがまとめて書いてから 1 回だけ読み直す。ノイズ除去のバーの値は変えない。
      * @param action Earphone か Speaker
      */
     const auto applyPreset = [&](PanelAction action) {
         const bool speaker = action == PanelAction::Speaker;
         std::fprintf(stderr, "[操作] %s（%s）\n",
-                     speaker ? "スピーカー（エコー除去オン・自動音量調整オン・ノイズ除去オフ）" : "イヤホン（エコー除去オフ・ノイズ除去オフ）",
+                     speaker ? "スピーカー（エコー除去オン・ノイズ除去オフ）" : "イヤホン（エコー除去オフ・ノイズ除去オフ）",
                      viewingLive() ? "今の出口" : panel.viewedOutputKey().c_str());
         if (viewingLive()) {
-            presetTicket = writeViewed(MicCommand::applySettings(speaker, true, NoiseMode::Off, false, 0, 0, 0, false));
+            presetTicket = writeViewed(MicCommand::applySettings(speaker, std::nullopt, NoiseMode::Off, false, 0, 0, 0, false));
             panel.holdPreset(action, nowSeconds() + 8.0);  // 書き込みが詰まっても、8 秒で実際の値の表示に戻す
         }
         changeViewedProfile([speaker](OutputProfile& p) {
             p.echo = speaker;
-            p.autoGain = true;
             p.setNoiseMode(NoiseMode::Off);
         });
     };
