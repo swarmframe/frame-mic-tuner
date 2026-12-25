@@ -1,8 +1,8 @@
 [Unit]
 Description=Frame Mic Tuner mic filters (noise suppression and echo cancellation without auto gain)
 # PipeWire の別のプロセス（クライアント）として動く。PipeWire が止まると一緒に止まり、動き出すと一緒に動く
+# SteamOS can start its audio services after SteamVR. Keep prewarming off the SteamVR startup path.
 After=pipewire.service wireplumber.service
-Before=steamvr.service
 BindsTo=pipewire.service wireplumber.service
 
 [Service]
@@ -13,4 +13,4 @@ Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=pipewire.service wireplumber.service steamvr.service
+WantedBy=pipewire.service wireplumber.service

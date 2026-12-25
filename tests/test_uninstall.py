@@ -148,9 +148,15 @@ class UninstallTests(unittest.TestCase):
         streams = self.write(self.paths["wp_state"] / "stream-props",
                              "[stream-props]\nAudio/Sink:application.name:Frame Mic Tuner={}\n"
                              "Audio/Sink:application.name:game={}\n")
+        legacy_links = [self.paths[root] / "systemd/user" / shared.LEGACY_FILTER_WANTS
+                        for root in ("config", "runtime")]
+        for link in legacy_links:
+            link.parent.mkdir(parents=True)
+            link.symlink_to(self.paths["config"] / "systemd/user" / shared.FILTER)
 
         self.run_uninstall()
 
+        self.assertFalse(any(shared.present(link) for link in legacy_links))
         self.assertEqual(settings.read_text(), "[sm-settings]\nbluetooth.autoswitch=true\n")
         self.assertEqual(streams.read_text(), "[stream-props]\nAudio/Sink:application.name:game={}\n")
         self.assertTrue(self.shared.is_file())
@@ -1483,15 +1489,19 @@ with open(sys.argv[1], "r+b") as source:
         old_target = ".././" + shared.FILTER
         filter_link.parent.mkdir(parents=True)
         filter_link.symlink_to(old_target)
+        legacy_link = manager_units / shared.LEGACY_FILTER_WANTS
+        legacy_link.parent.mkdir(parents=True)
+        legacy_link.symlink_to(units / shared.FILTER)
+        manager_env = SimpleNamespace(stdout=f"XDG_CONFIG_HOME={shlex.quote(str(manager_config))}\n")
 
         def enable_failure(*args, **kwargs):
             if args == ("show-environment",):
-                return SimpleNamespace(stdout=f"XDG_CONFIG_HOME={shlex.quote(str(manager_config))}\n")
+                return manager_env
             if args == ("enable", shared.FILTER):
+                self.assertFalse(shared.present(legacy_link))
                 filter_link.unlink()
                 filter_link.symlink_to(units / shared.FILTER)
             if args == ("enable", shared.PANEL):
-                panel_link.parent.mkdir(parents=True)
                 panel_link.symlink_to(panel)
                 raise shared.OperationError("autostart failed after writing a link")
             return self.fake_systemctl(*args, **kwargs)
@@ -1502,7 +1512,38 @@ with open(sys.argv[1], "r+b") as source:
         self.assertEqual(self.binary.read_text(), "old version")
         self.assertEqual(panel.read_bytes(), old_unit)
         self.assertEqual(os.readlink(filter_link), old_target)
+        self.assertEqual(legacy_link.readlink(), units / shared.FILTER)
         self.assertFalse(shared.present(panel_link))
+
+        def show_manager_env(*args, **kwargs):
+            if args == ("show-environment",):
+                return manager_env
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", show_manager_env):
+            self.assertEqual(self.install_package(new), 0)
+        self.assertFalse(shared.present(legacy_link))
+
+    def test_upgrade_rejects_a_loaded_filter_override_ordered_before_steamvr(self):
+        self.record_flat_fork_install()
+        old = self.fake_release(self.home / "old", "old version")
+        new = self.fake_release(self.home / "new", "new version")
+        self.assertEqual(self.install_package(old), 0)
+        store = self.state_path.parent / "installations"
+        old_target = (store / "current").readlink()
+        query = ("show", "--property=Before", "--value", shared.FILTER)
+
+        def systemctl(*args, **kwargs):
+            if args == query:
+                return SimpleNamespace(stdout="shutdown.target steamvr.service\n")
+            return self.fake_systemctl(*args, **kwargs)
+
+        with patch.object(shared, "systemctl", systemctl), \
+                self.assertRaisesRegex(shared.OperationError, "is still ordered before SteamVR"):
+            self.install_package(new)
+        self.assertEqual((store / "current").readlink(), old_target)
+        self.assertEqual(self.binary.read_text(), "old version")
+        self.assertFalse((store / "pending-activation.json").exists())
 
     def test_update_retries_a_temporary_tracker_graph_failure(self):
         self.record_flat_fork_install()
@@ -1568,6 +1609,7 @@ with open(sys.argv[1], "r+b") as source:
                     if args == ("is-enabled", shared.FILTER) and failure == "not-enabled":
                         return SimpleNamespace(stdout="static\n")
                     if args == ("restart", shared.FILTER):
+                        self.assertGreater(kwargs.get("timeout", 15), 20)
                         restarts.append(self.binary.read_text())
                         if restarts[-1] == "new version" and failure == "restart":
                             raise shared.OperationError("filter restart failed")

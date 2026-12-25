@@ -37,7 +37,8 @@ DENOISE_PLUGINS = {
 }
 UPDATE = f"{APP}-update.service"
 WIREPLUMBER = "wireplumber.service"
-UNIT_TARGETS = {PANEL: ("steamvr.service",), FILTER: ("pipewire.service", WIREPLUMBER, "steamvr.service")}
+UNIT_TARGETS = {PANEL: ("steamvr.service",), FILTER: ("pipewire.service", WIREPLUMBER)}
+LEGACY_FILTER_WANTS = f"steamvr.service.wants/{FILTER}"
 TRACKER_GUARD = f"systemd/user/{WIREPLUMBER}.d/90-frame-mic-guard.conf"
 TRACKER_FEATURE = "custom.frame-mic-tracker"
 TRACKER_READY = "frame-mic.tracker-ready"

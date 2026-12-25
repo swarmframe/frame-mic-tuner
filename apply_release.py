@@ -23,6 +23,8 @@ VALVE_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 FIRST_INSTALL_BOOT = "first-install-boot"
 PANEL_UPDATE_BOOT = "panel-update-boot"
+# Leave time for both graph probes in ExecCondition and ExecStartPost.
+FILTER_START_TIMEOUT = 55
 
 
 def check_install_conflict(home, paths, state_path, state):
@@ -252,7 +254,7 @@ def restore_activation(journal):
     shared.systemctl("daemon-reload")
     if rollback["filter_may_have_changed"]:
         if rollback["filter_was_active"]:
-            shared.systemctl("restart", shared.FILTER)
+            shared.systemctl("restart", shared.FILTER, timeout=FILTER_START_TIMEOUT)
             shared.systemctl("is-active", "--quiet", shared.FILTER)
         else:
             status = shared.systemctl("show", "--property=LoadState,ActiveState", shared.FILTER,
@@ -284,7 +286,7 @@ def read_boot_id(path):
 
 
 def activate_release(home, paths, release, source, autostart, panel_update, denoise_changed,
-                     journal, destinations, known_destinations):
+                     journal, destinations, known_roots):
     store = release.parent
     current = store / "current"
     previous = store / "previous"
@@ -302,11 +304,15 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
     filter_text = (denoise / shared.FILTER).read_text(encoding="utf-8").replace("@CONFIG_PATH@", config_path)
 
     manager_env = shared.systemd_environment(shared.systemctl("show-environment").stdout)
-    manager_units = shared.locations(manager_env, home)["config"] / "systemd/user"
+    manager_paths = shared.locations(manager_env, home)
+    manager_units = manager_paths["config"] / "systemd/user"
     enabled_units = (shared.FILTER, shared.PANEL) if autostart else (shared.FILTER,)
     enable_links = sorted({directory / f"{target}.wants" / unit
                            for directory in (unit_dir, manager_units) for unit in enabled_units
                            for target in shared.UNIT_TARGETS[unit]})
+    legacy_links = sorted({root[location] / "systemd/user" / shared.LEGACY_FILTER_WANTS
+                           for root in (*known_roots, paths, manager_paths) for location in ("config", "runtime")})
+    legacy_links = [path for path in legacy_links if path.is_symlink() and path.readlink().name == shared.FILTER]
     active = shared.systemctl("is-active", "--quiet", shared.FILTER, check=False)
     if active.returncode not in (0, 3, 4):
         detail = active.stderr.strip() or f"exit {active.returncode}"
@@ -315,7 +321,8 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
         "version": 1,
         "release": release.name,
         "paths": {str(path): saved_path(path) for path in
-                  (current, previous, guard, unit_dir / shared.PANEL, unit_dir / shared.FILTER, *enable_links)},
+                  (current, previous, guard, unit_dir / shared.PANEL, unit_dir / shared.FILTER,
+                   *enable_links, *legacy_links)},
         "filter_was_active": active.returncode == 0,
         "filter_change_tracked": True,
         "filter_may_have_changed": False,
@@ -337,18 +344,26 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
         sync_release(backup_dir)
     shared.write_state(journal, rollback)
     try:
-        link_live_paths(store, destinations, known_destinations)
+        link_live_paths(store, destinations, [shared.release_destinations(home, root) for root in known_roots])
         policy = stage_tracker(contrib / "wireplumber", paths)
         (release / "90-frame-mic.conf").write_text(policy, encoding="utf-8")
 
         install_integration(unit_dir / shared.PANEL, panel_text)
         unit_changed = install_integration(unit_dir / shared.FILTER, filter_text)
+        for path in legacy_links:
+            path.unlink(missing_ok=True)
+            shared.sync_dir(path.parent)
         shared.systemctl("daemon-reload")
         for unit in enabled_units:
             shared.systemctl("enable", unit)
             status = shared.systemctl("is-enabled", unit).stdout.strip()
             if status != "enabled":
                 raise shared.OperationError(f"{unit} did not become enabled ({status or 'unknown'}).")
+        # SteamOS can order its audio services after SteamVR. A surviving
+        # override that orders this filter before SteamVR closes that cycle.
+        before = shared.systemctl("show", "--property=Before", "--value", shared.FILTER).stdout.split()
+        if "steamvr.service" in before:
+            raise shared.OperationError(f"{shared.FILTER} is still ordered before SteamVR.")
 
         # The headset reloads the WirePlumber tracker at boot. Keep all running
         # filter nodes intact while the old tracker is still in charge.
@@ -377,7 +392,8 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
             rollback["filter_may_have_changed"] = True
             shared.write_state(journal, rollback)
             if tracker_active:
-                shared.systemctl("restart" if unit_changed or denoise_changed else "start", shared.FILTER)
+                action = "restart" if unit_changed or denoise_changed else "start"
+                shared.systemctl(action, shared.FILTER, timeout=FILTER_START_TIMEOUT)
                 shared.systemctl("is-active", "--quiet", shared.FILTER)
                 shared.wait_for_graph(filters_ready, f"the {shared.FILTER} PipeWire nodes", timeout=5)
             else:
@@ -469,12 +485,11 @@ def install_release(home, state_path, paths, source, autostart, panel_update):
     denoise_changed = any(not destinations[name].is_file() or
                           destinations[name].read_bytes() != (release / name).read_bytes()
                           for name in (shared.FILTER_CONFIG, shared.FILTER_COMPAT_CONFIG, *shared.DENOISE_PLUGINS))
-    known_destinations = [shared.release_destinations(home, {key: Path(value) for key, value in root.items()})
-                          for root in state["roots"]]
+    known_roots = [{key: Path(value) for key, value in root.items()} for root in state["roots"]]
     shared.check_tracker_fragment(shared.wp_dropin(paths["config"]))
     # Older panel updaters may pass the original install arguments.
     previous, policy = activate_release(home, paths, release, source, autostart and not panel_update, panel_update,
-                                        denoise_changed, journal, destinations, known_destinations)
+                                        denoise_changed, journal, destinations, known_roots)
     try:
         for old in store.glob("release-*"):
             if old.name not in (previous.name, release.name):
