@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2 (2026-12-25)
+
+- **Switch noise filters while you play.** In **Advanced Mode**, choose a different **Noise filter** while your game is using the Steam Frame’s built-in mic. Your current filter stays on until the new one is ready.
+- **Noise reduction is ready for push-to-talk.** Your built-in mic stays ready between uses, so noise reduction can work as soon as your game starts listening.
+
 ## 0.6.1 (2026-12-24)
 
 - **Try stronger fan noise reduction.** In **Advanced Mode**, open **Noise filter** and choose **FFT-Experimental**. This preview can cut off the start of a whisper or make quiet, low voices harder to hear.
