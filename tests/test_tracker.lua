@@ -127,7 +127,7 @@ local function add_node (name, class, group, is_filter, target)
     properties = { ["object.id"] = ids[name], ["node.name"] = name, ["media.class"] = class,
       ["node.link-group"] = group, ["target.object"] = target,
       ["steamos.mic_filter"] = is_filter and "true" or nil },
-    connect = function () end,
+    connect = function (self, signal, callback) self[signal] = callback end,
     get_state = function (self) return self.state or "running" end,
   }
   audio:add (ids[name], node)
@@ -814,9 +814,10 @@ assert (status () == "fallback" and epoch () == live_epoch,
     "a failed switch with a healthy denoiser must leave the capture route ready")
 
 local capture = "alsa_loopback_stream." .. raw
-local function target (name, protocol)
+local function target (name, protocol, serial)
   return { properties = { ["node.name"] = name }, get_associated_proxy = function ()
-    return { properties = { ["node.name"] = name, ["frame-mic.live-noise.protocol"] = protocol } }
+    return { properties = { ["node.name"] = name, ["object.id"] = ids[name], ["object.serial"] = serial,
+      ["frame-mic.live-noise.protocol"] = protocol } }
   end }
 end
 local silence = target ("frame_mic_protected_silence")
@@ -837,6 +838,10 @@ local bare = target (raw)
 local live = target (live_source, "2")
 targets[raw], targets[live_source] = bare, live
 assert (protected_target (capture, live) == live, "the hot path must keep the standard link")
+assert (protected_target (capture, bare) == live, "a rescan must drive the registered DSP instead of silence")
+targets[live_source] = target (live_source, "2", "retired")
+assert (protected_target (capture, bare) == silence, "a retired host must not reclaim the public input")
+targets[live_source] = nil
 assert (protected_target (capture, bare) == silence, "a missing DSP must mute the public input")
 assert (protected_target (capture, target (live_source)) == silence, "an older DSP can fail open")
 assert (protected_target ("startup-game", bare) == public, "automatic capture must use the public Frame input")
@@ -846,6 +851,7 @@ assert (protected_target (capture, bare) == bare, "the native mic path must surv
 assert (protected_target ("startup-game", bare) == public,
     "an early recorder should keep the public mic when the host starts")
 targets.frame_mic_protected_silence = silence
+targets[live_source] = live
 local external = target ("external-mic")
 assert (protected_target ("external-game", external, true) == external, "preserve an explicit external target")
 audio.objects[ids["live-switch-game"]].state = "running"
@@ -1033,3 +1039,45 @@ link (live_source, loopback)
 advance (250)
 assert (stores.filters[0][prepare_key] == "" and links.objects["live-switch-game"] == game_link,
     "commit the recovered DSP without replacing the active game's capture link")
+
+-- A failed port negotiation can outlive the host that triggered it.
+local resets, rescans = 0, 0
+local stream = audio.objects[ids[loopback]]
+function stream:send_command (command)
+  assert (command == "Suspend" and self.state == "error")
+  resets = resets + 1
+end
+Plugin = { find = function (name)
+  assert (name == "standard-event-source")
+  return { call = function (_, action, scope)
+    assert (action == "schedule-rescan" and scope == "linking")
+    rescans = rescans + 1
+  end }
+end }
+local function fail_loopback ()
+  stream.state = "error"
+  stream["state-changed"] (stream, "running", "error")
+end
+fail_loopback ()
+stream.state = "running"
+advance (250)
+assert (resets == 0, "a self-recovered loopback must not be interrupted")
+fail_loopback ()
+advance (250)
+assert (resets == 1 and rescans == 0)
+replies[#replies] ()
+assert (resets == 1 and rescans == 1 and links.objects["live-switch-game"] == game_link)
+stream.state = "running"
+stream["state-changed"] (stream, "error", "running")
+
+-- A new selection should not have to wait for the background backoff.
+stores.filters[0]["frame-mic.live-noise-state"] = tostring (1 << 7)
+advance (750)
+assert (stores.filters[0][prepare_key]:match ("^L/"))
+advance (3000)
+assert (stores.filters[0][prepare_key] == "")
+advance (500)
+set ("frame-mic.noise-mode", 3)
+advance (250)
+assert (stores.filters[0][prepare_key]:match ("^L/") and (live_request () & 7) == 3,
+    "a new algorithm must get a fresh probe within the panel verification window")

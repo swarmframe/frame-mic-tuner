@@ -31,7 +31,7 @@ def running(*command):
             raise
 
 
-def check_graph(wp, host_running):
+def check_graph(wp, host_running, loopback):
     deadline = time.monotonic() + 5
     # Check through a filter-host timer tick so shutdown doesn't race the
     # asynchronous activation of the capture probe.
@@ -40,9 +40,12 @@ def check_graph(wp, host_running):
         objects = shared.graph()
         nodes = [shared.node_props(obj).get("node.name") for obj in objects
                  if obj.get("type") == "PipeWire:Interface:Node"]
-        monitor = any(shared.node_props(obj).get("object.path") == "frame_mic_protected_silence:monitor_0"
-                      for obj in objects if obj.get("type") == "PipeWire:Interface:Port")
-        ready = (shared.tracker_ready(objects, str(wp.pid)) and monitor == host_running
+        monitors = [obj for obj in objects if obj.get("type") == "PipeWire:Interface:Port"
+                    and shared.node_props(obj).get("object.path", "").startswith("frame_mic_protected_silence:monitor_")]
+        loop_state = next((obj["info"]["state"] for obj in objects if obj["type"] == "PipeWire:Interface:Node"
+                           and shared.node_props(obj).get("node.name") == loopback), None)
+        ready = (loop_state not in (None, "error") and shared.tracker_ready(objects, str(wp.pid))
+                 and len(monitors) == (2 if host_running else 0)
                  and all(nodes.count(name) == int(host_running) for name in (
                      "frame_mic_protected_silence", "frame_mic_live_noise_source", "frame-mic-tuner-capture-health")))
         if ready and settled:
@@ -50,8 +53,29 @@ def check_graph(wp, host_running):
             return
         settled = ready
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Graph did not settle with host_running={host_running}, nodes={nodes}")
+            raise RuntimeError(f"Graph did not settle with {host_running=}, {loop_state=}, {len(monitors)=}, {nodes=}")
         time.sleep(0.1)
+
+
+def check_capture(mode, loopback):
+    deadline = time.monotonic() + 4
+    while True:
+        objects = shared.graph()
+        metadata = shared.metadata(objects, "filters") or {}
+        request = int(metadata.get("frame-mic.live-noise-request", 0))
+        state = int(metadata.get("frame-mic.live-noise-state", 0))
+        nodes = {obj["id"]: shared.node_props(obj).get("node.name") for obj in objects
+                 if obj["type"] == "PipeWire:Interface:Node"}
+        ports = {link["input-port-id"] for obj in objects if obj["type"] == "PipeWire:Interface:Link"
+                 and (link := obj["info"])["state"] == "active"
+                 and nodes.get(link["output-node-id"]) == "frame_mic_live_noise_source"
+                 and nodes.get(link["input-node-id"]) == loopback}
+        if (metadata.get("frame-mic.capture-status") == "ready" and request & 7 == mode
+                and state >> 16 == request >> 3 and (state >> 8) & 7 == mode and len(ports) == 2):
+            return ports
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Capture not ready for mode {mode}: {metadata}, loopback ports={ports}")
+        time.sleep(0.05)
 
 
 def test_startup(root, home):
@@ -66,21 +90,32 @@ def test_startup(root, home):
     policy = root / "contrib/wireplumber"
     fragment.write_text((policy / fragment.name).read_text().replace("@POLICY_ID@", "a" * 32)
                         .replace('"@SCRIPT_PATH@"', json.dumps(str(policy / "frame-mic-tracker.lua"))))
-    # The tracker reads back a SteamOS filter's metadata. The host also needs
-    # the public microphone target for its passive capture probe.
+    # Give the tracker a stock filter for metadata readback and a silent
+    # stereo device with the Frame's smart-filter target properties.
+    raw = shared.FRAME_MIC.removeprefix("alsa_loopback_device.")
+    loopback = "alsa_loopback_stream." + raw
     pw = config / "pipewire/pipewire.conf.d"
     pw.mkdir(parents=True)
-    (pw / "test.conf").write_text("""context.objects = [
+    (pw / "test.conf").write_text("""
+    context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }
+    context.objects = [
+      { factory = spa-node-factory args = {
+          factory.name = support.node.driver node.name = Mic-Clock node.group = mic-test-clock
+          priority.driver = 2200
+      } }
       { factory = adapter args = {
           factory.name = support.null-audio-sink node.name = echo_cancel_source
           media.class = Audio/Source/Virtual audio.position = [ MONO ]
           steamos.mic_filter = true filter.smart = true filter.smart.disabled = true
       } }
       { factory = adapter args = {
-          factory.name = support.null-audio-sink node.name = @FRAME_MIC@
-          media.class = Audio/Source/Virtual audio.position = [ MONO ]
+          factory.name = audiotestsrc node.name = @RAW_MIC@ media.class = Audio/Source
+          audio.position = [ FL FR ] audio.channels = 2 audio.rate = 48000
+          node.group = mic-test-clock node.driver = false node.force-quantum = 480
+          node.param.Props = { live = false volume = 0.0 }
+          alsa.card_name = "SM8250 LPASS" device.profile.description = "Mic"
       } }
-    ]""".replace("@FRAME_MIC@", shared.FRAME_MIC))
+    ]""".replace("@RAW_MIC@", raw))
     for directory in ("bin", "lib"):
         dest = home / ".local" / directory / shared.APP
         dest.parent.mkdir(parents=True)
@@ -98,12 +133,33 @@ def test_startup(root, home):
             if time.monotonic() >= deadline:
                 raise RuntimeError("PipeWire did not start")
             time.sleep(0.05)
-        with running("wireplumber") as wp:
-            check_graph(wp, False)
-            for _ in range(2):
+        with running("pw-loopback", "-i", f"node.name={loopback} node.passive=true target.object={raw}",
+                     "-o", f"node.name={shared.FRAME_MIC} media.class=Audio/Source priority.session=2500"), \
+                running("wireplumber") as wp:
+            check_graph(wp, False, loopback)
+            shared.run("wpctl", "settings", "frame-mic.echo-cancel", "false")
+            shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, "4")
+            for attempt in range(2):
                 with running(sys.executable, "-B", root / "uninstall.py", "--run-filters", filters):
-                    check_graph(wp, True)
-                check_graph(wp, False)
+                    check_graph(wp, True, loopback)
+                    ports = check_capture(4, loopback)
+                    recording = home / f"capture-{attempt}.raw"
+                    with running("pw-record", "--target", shared.FRAME_MIC, "--channels", "1", "--raw", recording):
+                        for mode in (3, 4):
+                            shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, str(mode))
+                            if check_capture(mode, loopback) != ports:
+                                raise RuntimeError("The switch replaced the live loopback ports")
+                    if recording.stat().st_size < 4800:
+                        raise RuntimeError("No sustained PCM during the switch")
+                    if attempt == 0:
+                        # Reproduce a rejected channel change on a running
+                        # loopback. It enters error when the host disconnects.
+                        node = next(obj for obj in shared.graph() if obj["type"] == "PipeWire:Interface:Node"
+                                    and shared.node_props(obj).get("node.name") == loopback)
+                        shared.run("pw-cli", "set-param", str(node["id"]), "PortConfig",
+                                   "{ direction: Input, mode: dsp, monitor: true, format: { mediaType: audio,"
+                                   " mediaSubtype: raw, format: F32P, channels: 1, position: [ MONO ] } }")
+                check_graph(wp, False, loopback)
 
 
 if __name__ == "__main__":

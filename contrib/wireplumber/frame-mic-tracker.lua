@@ -60,7 +60,7 @@ local TRIAL_KEY = "frame-mic.noise-trial"
 local DEFERRED_KEY = "frame-mic.noise-deferred"
 local FFT_LEGACY = 3
 local valve_noise = { ns_source = true, dsp_source = true }
-local selected_ns, policy_noise, live_pair
+local selected_ns, policy_noise, live_pair, live_source_generation
 local tracker_ready = false
 local bypass_filters = false
 local COMPAT_REQUEST = "frame-mic.compat-prepare"
@@ -142,14 +142,25 @@ SimpleEventHook {
         return
       end
       if bypass_filters or policy_noise == 1 then return end
-    elseif noise_mode () == 1 or bypass_filters or policy_noise == 1 then
+    elseif bypass_filters then
       return
-    end
-    if target_name == LIVE_SOURCE then
-      local node = target:get_associated_proxy ("node")
+    elseif live_pair and selected_ns == LIVE_SOURCE then
+      -- A rescan can return the raw device even after the smart filter has
+      -- appeared. Selecting silence here would starve the passive DSP that
+      -- must run to confirm readiness. Use only this host's live source.
+      local candidate = target_name == LIVE_SOURCE and target or om:lookup {
+        type = "SiLinkable", Constraint { "node.name", "=", LIVE_SOURCE },
+      }
+      local node = candidate and candidate:get_associated_proxy ("node")
       local live_props = node and node.properties
-      if live_props and live_props ["frame-mic.live-noise.protocol"] == "2" then return end
+      if live_props and live_props ["frame-mic.live-noise.protocol"] == "2" and
+          (live_props ["object.serial"] or live_props ["object.id"]) == live_source_generation then
+        flags.can_passthrough = false
+        event:set_data ("target", candidate)
+        return
+      end
     end
+    if noise_mode () == 1 or policy_noise == 1 then return end
     if not live_pair and not bypass_filters and
         ((ns_modes[target_name] and target_name == selected_ns) or (policy_noise == 2 and valve_noise[target_name])) then
       return
@@ -825,14 +836,15 @@ local function watch_recording_route ()
   if bypass_filters and not compat_stage and can_probe_live and defaults and microphone_generation and
       (state.keep_warm or recording or pending) and fallback_retry_due (retry_delay) then
     -- The shadow consumer can verify the DSP even when the public input has no PCM.
-    Log.notice ("frame-mic-diag event=route.retry reason=shared_capture_recovery")
+    Log.notice ("frame-mic-diag level=notice event=route.retry reason=shared_capture_recovery")
     apply_all (recording, "live")
     return true
   end
   if not bypass_filters and selected_ns == LIVE_SOURCE and state.keep_warm and live_stalled then
     bypass_filters = true
     fallback_retry_at, fallback_retry_delay = 0, FALLBACK_RETRY_CHECKS
-    Log.warning ("frame-mic-diag event=route.bypassed reason=live_dsp_stalled")
+    Log.warning (("frame-mic-diag level=warning event=route.bypassed reason=live_dsp_stalled" ..
+        " noise_requested=%d probe=%s"):format (requested_noise, probe and probe.status or "missing"))
     apply_all (recording)
     return true
   end
@@ -1104,6 +1116,7 @@ apply_all = function (recording, recovery)
       and node_generation (live_nodes, { LIVE_SOURCE, LIVE_CAPTURE }) or nil
   local live_changed = next_live_pair ~= live_pair
   live_pair = next_live_pair
+  live_source_generation = live_pair and live_nodes[LIVE_SOURCE].generation
   local trial = not live_pair and trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
   local mode = trial and trial_mode or configured
   local previous = requested_noise or configured
@@ -1194,6 +1207,14 @@ apply_all = function (recording, recovery)
   end
   if Settings.get_int (DEFERRED_KEY) ~= deferred then Settings.set (DEFERRED_KEY, Json.Int (deferred)) end
   local keep_live_bypass = bypass_filters and live_pair and metadata:find (0, LIVE_PREPARE_SUPPORT) == "1"
+  -- A user selection has a four-second verification window. Don't leave a
+  -- new request behind the failed mode's (up to 30 s) background retry.
+  if keep_live_bypass and mode ~= requested_noise then
+    fallback_retry_at, fallback_retry_delay = route_tick + 1, FALLBACK_RETRY_CHECKS
+    if compat_stage and compat_stage.live_pair and not compat_stage.committed then
+      compat_stage.deadline = route_tick + 12
+    end
+  end
   local filter = not live_pair and NS_FILTERS[mode] or nil
   local selection_changed = live_changed or (not live_pair and mode ~= requested_noise)
       or echo ~= echo_enabled or ec ~= requested_echo
@@ -1402,7 +1423,29 @@ local function watch_filter_node (_, node)
   local props = node_properties (node)
   local name = props and props ["node.name"]
   if not watched_nodes[name] then return end
-  node:connect ("state-changed", function (_, old, new)
+  -- This stream belongs to WirePlumber and survives a filter-host restart.
+  -- A rejected PortConfig can leave it in error. Release its failed format
+  -- before asking policy to link it again, without touching a healthy mic.
+  local reset_pending = false
+  local function recover_loopback (stream)
+    if name ~= BUILTIN_CAPTURE_LOOPBACK or reset_pending then return end
+    reset_pending = true
+    Core.timeout_add (250, function ()
+      reset_pending = false
+      if not node_properties (stream) or stream:get_state () ~= "error" then return false end
+      Log.warning ("frame-mic-diag level=warning event=route.retry reason=loopback_error")
+      stream:send_command ("Suspend")
+      Core.sync (function (err)
+        if err or not node_properties (stream) then return end
+        local source = Plugin.find ("standard-event-source")
+        if source then source:call ("schedule-rescan", "linking") end
+      end)
+      return false
+    end)
+  end
+  if node:get_state () == "error" then recover_loopback (node) end
+  node:connect ("state-changed", function (stream, old, new)
+    if new == "error" then recover_loopback (stream) end
     if old == "error" or new == "error" then apply_all () end
   end)
   mark_graph_dirty ()

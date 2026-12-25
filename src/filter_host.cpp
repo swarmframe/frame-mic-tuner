@@ -37,6 +37,9 @@ constexpr unsigned kCheckMs = 100;
 constexpr unsigned kStallChecks = 4;
 constexpr unsigned kDspBypassChecks = 5000 / kCheckMs;
 constexpr unsigned kDspRestartChecks = 6500 / kCheckMs;
+// Allow the tracker to start a shadow probe and finish its 3 s preparation
+// and 1 s handoff before taking the graph away. Keep a hard restart limit.
+constexpr unsigned kDspRecoveryChecks = kDspBypassChecks + 5000 / kCheckMs;
 constexpr unsigned kSampleRate = 48000;
 using CaptureEpoch = std::array<char, 1024>;
 
@@ -378,7 +381,7 @@ struct CaptureProbe {
             if (dspStallChecks >= kDspBypassChecks) current |= kLiveNoiseStalled;
             // Give the tracker a chance to restore the public input before
             // restarting a graph that cannot be released through its policy.
-            dspStalled = dspStallChecks >= kDspRestartChecks;
+            dspStalled = dspStallChecks >= (compatRequested[0] == 'L' ? kDspRecoveryChecks : kDspRestartChecks);
             if (filters && current != livePublished) {
                 const auto value = std::to_string(current);
                 if (pw_metadata_set_property(filters, PW_ID_CORE, kLiveNoiseState, "Spa:String", value.c_str()) >= 0)
@@ -462,7 +465,7 @@ int runFilterHost(const char* configPath) {
             PW_KEY_NODE_AUTOCONNECT, "false",
             "state.restore-props", "false", "state.restore-target", "false",
             "adapter.auto-port-config", "{ mode = dsp monitor = true position = preserve }",
-            "audio.position", "[ MONO ]", nullptr);
+            "audio.position", "[ FL FR ]", nullptr);
         pw_proxy* silence = nullptr;
         if (silenceProperties) {
             silence = static_cast<pw_proxy*>(pw_core_create_object(
@@ -478,7 +481,7 @@ int runFilterHost(const char* configPath) {
             auto& tick = *static_cast<Tick*>(data);
             tick.probe.update();
             if (tick.probe.dspStalled) {
-                std::fprintf(stderr, "frame-mic-diag event=filters.dsp_stalled action=restart_host\n");
+                std::fprintf(stderr, "frame-mic-diag level=warning event=filters.dsp_stalled action=restart_host\n");
                 pw_main_loop_quit(tick.loop);
             }
         }, &tick);
