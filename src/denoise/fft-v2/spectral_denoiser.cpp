@@ -14,6 +14,9 @@ constexpr int kLineRadius = 2;
 constexpr double kPi = 3.14159265358979323846;
 constexpr float kBassProtectionHz = 450.0f;
 constexpr float kPitchProtectionHz = 3000.0f;
+constexpr float kLowBedOutputPower = 1.585e-9f;  // -88 dBFS RMS
+constexpr float kDeepestMaskGain = 0.01f;        // 40 dB
+constexpr float kConfirmedLowBed = 0.58f;
 
 unsigned long boundedRate(unsigned long rate) {
     // Keep time and filter coefficients finite for an invalid host rate.
@@ -123,7 +126,11 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     };
     pitchProtectionBin_ = firstBinAt(kPitchProtectionHz);
     bassProtectionBin_ = firstBinAt(kBassProtectionHz);
-    lowBedEndBin_ = firstBinAt(530.0f);
+    lowBedFirstBin_ = std::max(2, firstBinAt(85.0f));
+    lowBedEndBin_ = std::min(kCoherentBins, firstBinAt(530.0f));
+    lowBedFeedbackEndBin_ = std::min(kCoherentBins, firstBinAt(1250.0f));
+    // Convert mean-square PCM to positive-frequency power for the analysis window.
+    lowBedTargetPower_ = kLowBedOutputPower * (0.25f * frame_ * frame_);
     blockHops_ = std::max(2, static_cast<int>(std::round(0.12 / time)));
     startupHoldHops_ = std::max(1, static_cast<int>(std::round(0.24 / time)));
     startupHops_ = std::max(startupHoldHops_ + 1, static_cast<int>(std::round(0.65 / time)));
@@ -218,6 +225,7 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     coherentEvidenceStep_ = step(time, 0.21);
     coherentLearnStep_ = step(time, 0.095);
     coherentRise_ = static_cast<float>(time / 0.95);
+    lowBedLearnStep_ = step(time, 0.32);
     coherentDelay_ = std::clamp(static_cast<int>(std::round(0.043 / time)), 2, kCoherentHistory);
 
     // The second half is the first half in reverse, starting at the peak.
@@ -270,6 +278,9 @@ void SpectralDenoiserV2::reset() noexcept {
     pitchCount_ = pitchPosition_ = bassPosition_ = 0;
     resetMainsHum();
     unvoicedBands_.fill({});
+    lowBedProfile_.fill(0.0f);
+    lowBedEvidence_ = lowBedResidual_ = 0.0f;
+    lowBedCorrection_ = 1.0f;
     resetNoiseEstimator();
 }
 
@@ -323,6 +334,7 @@ void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     confirmedStationaryPitchHz_ = 0;
     stationaryPitchMemoryBlocks_ = 0;
     frameEnergy_ = 0.0f;
+    lowBedDominant_ = false;
     levelDropChecked_ = false;
 }
 
@@ -1478,7 +1490,8 @@ void SpectralDenoiserV2::processFrame() noexcept {
                                   std::max(firstHalfEnergy, secondHalfEnergy);
             applyColdNoiseGain(balance);
         } else {
-            for (int k = 0; k < bins_; ++k) spectrum_[k] *= std::max(gain_[k], floorGain_);
+            const int first = lowBedDominant_ || lowBedEvidence_ >= kConfirmedLowBed ? applyLowBedFeedback() : 0;
+            for (int k = first; k < bins_; ++k) spectrum_[k] *= std::max(gain_[k], floorGain_);
         }
     }
     if (energy > 0) {
@@ -1496,6 +1509,69 @@ void SpectralDenoiserV2::processFrame() noexcept {
     removeMainsHum();
     removeMotorLine();
     std::copy_n(input_.begin() + hop_, hop_, input_.begin());
+}
+
+int SpectralDenoiserV2::applyLowBedFeedback() noexcept {
+    if (age_ < fricativeFadeHops_ || pitchHold_ != 0 || motorPresence_ > 0.65f) return 0;
+
+    const bool learning = lowBedDominant_ && bassHold_ == 0;
+    float level = 0.0f;
+    float calibrated = 0.0f;
+    float periodic = 0.0f;
+    float previous = 0.0f;
+    for (int k = lowBedFirstBin_; k < lowBedEndBin_; ++k) {
+        const float power = shortPower_[k];
+        level += power;
+        calibrated += std::min(power, 1.55f * ambient_[k]);
+        previous += lowBedProfile_[k];
+        const auto& line = coherentBins_[k];
+        if (std::norm(line.advance) > 0.86f * line.recentPower * line.recentPower) periodic += power;
+    }
+    if (level < 8.0f * lowBedTargetPower_ || periodic > 0.45f * level) return 0;
+    // Compare spectral shape separately from level. Random peaks in a
+    // narrow noise band can briefly double the level of the same source.
+    const float levelScale = level / std::max(previous, kPowerFloor);
+    float overlap = 0.0f;
+    if (levelScale >= 0.35f && levelScale <= 3.0f) {
+        for (int k = lowBedFirstBin_; k < lowBedEndBin_; ++k) {
+            overlap += std::min(shortPower_[k], levelScale * lowBedProfile_[k]);
+        }
+    }
+    if (learning && calibrated >= 0.84f * level) {
+        for (int k = 0; k < lowBedFeedbackEndBin_; ++k) {
+            lowBedProfile_[k] += lowBedLearnStep_ * (smoothed_[k] - lowBedProfile_[k]);
+        }
+        lowBedEvidence_ += lowBedLearnStep_ * (1.0f - lowBedEvidence_);
+    }
+    // A returning bed can trip the bass-pitch hold. In that case require a
+    // close match to the learned shape and little phase-coherent energy.
+    // An uncertain return never updates the profile.
+    if (lowBedEvidence_ < kConfirmedLowBed || overlap < 0.72f * level ||
+        (bassHold_ != 0 && (overlap < 0.76f * level || periodic > 0.18f * level))) return 0;
+
+    const float limit = std::max(kDeepestMaskGain, floorGain_ * floorGain_);
+    float residual = 0.0f;
+    for (int k = 0; k < lowBedFeedbackEndBin_; ++k) {
+        const float power = std::norm(spectrum_[k]);
+        const float reference = std::max(lowBedProfile_[k], kPowerFloor);
+        const float foreground = k >= lowBedEndBin_ ?
+            confidence(std::max(shortPower_[k], 0.5f * power) / reference, 1.5f, 3.5f) :
+            std::max(confidence(shortPower_[k] / reference, 2.35f, 5.0f),
+                     confidence(power / reference, 8.0f, 14.0f));
+        const float gain = std::max(gain_[k], floorGain_);
+        const float corrected = std::max(limit, gain * lowBedCorrection_);
+        const float applied = corrected + foreground * (gain - corrected);
+        spectrum_[k] *= applied;
+        residual += std::min(power, reference) * applied * applied;
+    }
+    // Check the noise-supported power that survives the actual spectral gain.
+    // Lower the correction only while a matching background is present.
+    lowBedResidual_ += closeStep_ * (residual - lowBedResidual_);
+    const float ratio = lowBedTargetPower_ / std::max(lowBedResidual_, kPowerFloor);
+    const float adjustment = std::sqrt(std::clamp(ratio, 0.0625f, 4.0f));
+    const float rate = adjustment < 1.0f ? openStep_ : lowBedLearnStep_;
+    lowBedCorrection_ = std::clamp(lowBedCorrection_ * (1.0f + rate * (adjustment - 1.0f)), limit, 1.0f);
+    return lowBedFeedbackEndBin_;
 }
 
 void SpectralDenoiserV2::applyColdNoiseGain(float balance) noexcept {
@@ -1640,6 +1716,8 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
         sum += smoothed_[k];
         prefix[k] = sum;
     }
+    lowBedDominant_ = lowBedFirstBin_ < lowBedEndBin_ &&
+        prefix[lowBedEndBin_ - 1] - prefix[lowBedFirstBin_ - 1] >= 0.76 * sum;
     stationaryRiseHops_ = stationaryRise ? blockHops_ : std::max(0, stationaryRiseHops_ - 1);
     const BandFlags protectedBands = protectUnvoicedBands(prefix);
 
@@ -1862,26 +1940,37 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
         // support for weak bins, but allow a well-resolved harmonic alone.
         const float narrow = confidence(ratio, 3.1f, 5.5f);
         const float active = std::max({narrow, confidence(local, 1.28f, 2.08f), confidence(wide, 1.18f, 1.76f)});
-        const float support = std::max({narrow, confidence(local, 1.28f, 2.0f), confidence(wide, 1.06f, 1.36f)});
-        const float excess = std::max(0.0f, 1.0f - 1.08f / std::max(1.0f, ratio));
-        const float detail = active * std::sqrt(excess) * support;
+        float detail = 0.0f;
+        if (active > 0.0f) {
+            const float support = std::max({narrow, confidence(local, 1.28f, 2.0f), confidence(wide, 1.06f, 1.36f)});
+            const float excess = std::max(0.0f, 1.0f - 1.08f / std::max(1.0f, ratio));
+            detail = active * std::sqrt(excess) * support;
+        }
 
         // An unvoiced breath may never form a peak. Confirm a sustained
         // lift over 75 ms, but follow its envelope on the 28 ms path.
         const float air = weights.air;
-        const float slowLocal = (slow[right] - slow[left]) * weights.localScale;
-        const float breath = weights.body * confidence(slowLocal, 1.09f, 1.50f) *
-            confidence(local, 0.89f, 1.47f) * (0.42f + 0.56f * confidence(ratio, 0.70f, 1.68f));
+        float breath = 0.0f;
+        if (weights.body > 0.0f) {
+            const float slowLocal = (slow[right] - slow[left]) * weights.localScale;
+            breath = weights.body * confidence(slowLocal, 1.09f, 1.50f) *
+                confidence(local, 0.89f, 1.47f) * (0.42f + 0.56f * confidence(ratio, 0.70f, 1.68f));
+        }
 
         // Keep short clicks and high fricatives ahead of the slow path.
-        const float instantLocal = (instant[right] - instant[left]) * weights.localScale;
-        const float peak = confidence(instantRatio[k], 6.5f, 12.0f) *
-            confidence(instantLocal, 1.75f, 3.0f);
+        float peak = 0.0f;
+        if (instantRatio[k] > 6.5f) {
+            const float instantLocal = (instant[right] - instant[left]) * weights.localScale;
+            peak = confidence(instantRatio[k], 6.5f, 12.0f) * confidence(instantLocal, 1.75f, 3.0f);
+        }
         const float onset = attack[bandIndex_[k]];
-        const float fast = (onset + 0.32f * air * onset * (1.0f - onset)) / airflowScale_;
-        const float attackGain = fast * std::max(confidence(local, 1.0f, 1.50f),
-            (0.26f + 0.74f * air) * confidence(wide, 0.55f, 1.00f)) *
-            (0.58f + 0.42f * confidence(ratio, 0.62f, 1.55f));
+        float attackGain = 0.0f;
+        if (onset > 0.0f) {
+            const float fast = (onset + 0.32f * air * onset * (1.0f - onset)) / airflowScale_;
+            attackGain = fast * std::max(confidence(local, 1.0f, 1.50f),
+                (0.26f + 0.74f * air) * confidence(wide, 0.55f, 1.00f)) *
+                (0.58f + 0.42f * confidence(ratio, 0.62f, 1.55f));
+        }
 
         // During a speed change, leave low fundamentals to the coherent
         // subtractor so broadband compensation does not erase them too.
@@ -1890,7 +1979,7 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
         if (tone[k] > 0.0f) {
             float harmonic = std::max(confidence(lift, 0.71f, 1.45f),
                 (1.0f - motorPresence_) * weights.pitch * (1.0f - air));
-            if (k < lowBedEndBin_ && k < kCoherentBins && lowBed > 0.0f) {
+            if (k < lowBedEndBin_ && lowBed > 0.0f) {
                 // A broad fan peak can look tonal relative to adjacent frequencies.
                 // Keep low harmonics open on a lift above their own floor or on
                 // consistent hop-to-hop phase, even if a held vowel seeded the floor.

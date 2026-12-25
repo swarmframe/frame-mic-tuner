@@ -1068,12 +1068,42 @@ void checkFftColoredLowBandTail(const char* v2) {
         const auto [strongVoice, strongBackground] = separateVoiceAndBackground(v2, breath, noise, 40);
         const double tail = level(noise, background, 4.55, 5.55);
         require(tail < -14, "FFT-v2 reopened a learned low-frequency bed after a breath at default strength");
-        require(level(noise, strongBackground, 4.55, 5.55) < tail - 2,
-                "FFT-v2 left no useful suppression headroom above default strength");
+        require(level(noise, strongBackground, 4.55, 5.55) < tail + 0.3,
+                "FFT-v2 reopened a learned bed at stronger suppression");
         require(level(breath, voice, 3.3, 4.2, true) > -7.5 &&
                     level(breath, strongVoice, 3.3, 4.2, true) > -8.5,
                 "FFT-v2 suppressed quiet breath above a low-frequency bed");
     }
+}
+
+void checkFftLowBedFeedback(const char* v2) {
+    auto noise = whiteNoise(10 * kRate, 1.0f, 827);
+    auto breath = whiteNoise(noise.size(), 1.0f, 832);
+    for (int pass = 0; pass < 2; ++pass) {
+        shapeNoise(noise, 100, true);
+        shapeNoise(noise, 285);
+    }
+    setRms(noise, 0.002f);
+    shapeNoise(breath, 850, true);
+    shapeNoise(breath, 4500);
+    setRms(breath, 0.0018f);
+    for (std::size_t i = 0; i < noise.size(); ++i) {
+        const double time = static_cast<double>(i) / kRate;
+        noise[i] += static_cast<float>(0.00035 * std::sin(2 * kPi * 170.6 * time));
+        noise[i] *= 1.0f - std::clamp(std::min((time - 5.5) / 0.04, (6.9 - time) / 0.04), 0.0, 1.0);
+        breath[i] *= std::clamp(std::min((time - 3.3) / 0.08, (4.3 - time) / 0.12), 0.0, 1.0);
+    }
+    const auto [voice, background] = separateVoiceAndBackground(v2, breath, noise, 20);
+    require(level(noise, background, 7.12, 7.54) < -19,
+            "FFT-v2 lost the learned correction when the same background returned");
+    require(level(noise, background, 4.9, 5.4) < -19,
+            "FFT-v2 left excessive low-band residual after learning the bed");
+    require(level(breath, voice, 3.4, 4.15, true) > -6,
+            "FFT-v2 mistook a quiet breath for residual low-band noise");
+    const auto broadband = whiteNoise(2 * kRate, 0.002f, 155);
+    require(level(broadband, process(v2, broadband, 137, 40), 1.15, 1.95) <
+                level(broadband, process(v2, broadband, 137, 20), 1.15, 1.95) - 2,
+            "FFT-v2 left no useful strength headroom on broadband noise");
 }
 
 void checkFftFanRamp(const char* v2) {
@@ -1596,6 +1626,7 @@ int main(int argc, char** argv) {
             checkFftNoiseUnderVoicedSpeech(argv[2]);
             checkFftRaisedVoiceOverFan(argv[2]);
             checkFftColoredLowBandTail(argv[2]);
+            checkFftLowBedFeedback(argv[2]);
             pluginUnderTest = argv[3];
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);

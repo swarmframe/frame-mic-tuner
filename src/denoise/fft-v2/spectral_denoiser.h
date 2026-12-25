@@ -120,6 +120,7 @@ private:
     void reduceCoherentNoise(bool transient) noexcept;
     void removeWhine() noexcept;
     void applyTransientGains() noexcept;
+    int applyLowBedFeedback() noexcept;
     bool ringingPop(int center) const noexcept;
     void attenuatePop(int center) noexcept;
     void analyze() noexcept;
@@ -184,7 +185,9 @@ private:
     int coherentDelay_;
     int numNoiseBands_ = 0;
     int detailRadius_;
+    int lowBedFirstBin_;
     int lowBedEndBin_;
+    int lowBedFeedbackEndBin_;
     int pitchProtectionBin_;
     int bassProtectionBin_;
     float smoothStep_;
@@ -206,11 +209,19 @@ private:
     float coherentEvidenceStep_;
     float coherentLearnStep_;
     float coherentRise_;
+    float lowBedLearnStep_;
+    float lowBedTargetPower_;
     double humFeed_ = 0;
     double humDecay_ = 0;
 
     float strengthDb_ = 20.0f;
     float floorGain_ = 0.1f;
+    // Retain the profile across speech and mute gaps on this input.
+    std::array<float, kCoherentBins> lowBedProfile_ {};
+    float lowBedEvidence_ = 0;
+    float lowBedResidual_ = 0;
+    float lowBedCorrection_ = 1;
+    bool lowBedDominant_ = false;
     std::array<float, kMaxBins> window_;
     std::array<float, kMaxFrame> input_;
     std::array<float, kMaxFrame / 2> accum_;
