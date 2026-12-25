@@ -79,6 +79,10 @@ std::array<float, Size / 4 + 1> pitchCorrelations(
 
 using Complex = std::complex<float>;
 
+float inPhase(Complex signal, Complex reference) noexcept {
+    return signal.real() * reference.real() + signal.imag() * reference.imag();
+}
+
 // The two halves and the stage's phase table never overlap. Explicit
 // products let the compiler vectorize the finite, bounded FFT data
 // without the non-finite recovery path of std::complex multiplication.
@@ -232,13 +236,17 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
         bandIndex_[k] = k * bands_ / bins_;
         const float hz = k * binHz_;
         const float air = confidence(hz, 5000.0f, 9500.0f);
+        const auto inverseWidth = [this, k](int radius) {
+            return 1.0f / (std::min(bins_, k + radius + 1) - std::max(0, k - radius));
+        };
         maskWeights_[k] = {air, confidence(hz, 100.0f, 250.0f) * (1.0f - air),
                            confidence(hz, 90.0f, 170.0f), 1.0f - confidence(hz, 145.0f, 260.0f),
-                           1.0f - confidence(hz, 35.0f, 115.0f)};
+                           1.0f - confidence(hz, 35.0f, 115.0f),
+                           inverseWidth(detailRadius_), inverseWidth(3 * detailRadius_)};
     }
     bitReverse_[0] = 0;
     for (int i = 1; i < hop_; ++i) {
-        bitReverse_[i] = (bitReverse_[i / 2] / 2) + (i % 2) * hop_;
+        bitReverse_[i] = (bitReverse_[i / 2] / 2) + (i % 2) * (hop_ / 2);
     }
     reset();
 }
@@ -305,6 +313,7 @@ void SpectralDenoiserV2::resetNoiseEstimator() noexcept {
     subBassLevel_ = 0;
     rumbleBedPersistence_ = 0;
     rumbleTone_ = {};
+    motorLine_ = {};
     stationaryPitchHz_ = 0;
     motorPresence_ = 0;
     airflowScale_ = 1;
@@ -831,6 +840,35 @@ void SpectralDenoiserV2::removeRumbleTone() noexcept {
     subtractResonance(residue.data(), tone.gain * (1.0f - floorGain_), tone.applied);
 }
 
+void SpectralDenoiserV2::removeMotorLine() noexcept {
+    auto& motor = motorLine_;
+    if (motor.remaining == 0 && motor.gain == 0.0f) return;
+    if (motor.remaining == 0 && motor.gain < 1e-5f) {
+        motor = {};
+        return;
+    }
+    if (floorGain_ == 1.0f) {
+        motor.line.delay1 = motor.line.delay2 = 0;
+        motor.gain = motor.applied = 0;
+        return;
+    }
+    // Continue suppressing the narrow line after a vowel hides it from the
+    // FFT estimator. Limit the subtraction to the learned motor level.
+    const float reference = motor.power * frame_;
+    const float overlap = motor.remaining > 0 ? confidence(frameEnergy_, 3.0f * reference, 10.0f * reference) : 0.0f;
+    motor.gain += (overlap > motor.gain ? openStep_ : closeStep_) * (overlap - motor.gain);
+    std::array<float, kMaxFrame / 2> residue;
+    float power = 0;
+    for (int i = 0; i < hop_; ++i) {
+        const float sample = static_cast<float>(motor.line.filter(ready_[i], humFeed_, humDecay_));
+        residue[i] = sample;
+        power += sample * sample;
+    }
+    if (motor.gain == 0.0f && motor.applied == 0.0f) return;
+    const float limit = std::sqrt(std::min(1.0f, reference / std::max(power, kPowerFloor)));
+    subtractResonance(residue.data(), limit * motor.gain * (1.0f - floorGain_), motor.applied);
+}
+
 void SpectralDenoiserV2::removeMainsHum() noexcept {
     float energy = 0;
     for (int i = 0; i < hop_; ++i) energy += ready_[i] * ready_[i];
@@ -840,15 +878,29 @@ void SpectralDenoiserV2::removeMainsHum() noexcept {
     }
     std::array<std::array<float, kMaxFrame / 2>, 2> residue;
     humReference_ += humPowerStep_ * (energy - humReference_);
+    auto& fundamental50 = hum_[0].lines[0];
+    auto& fundamental60 = hum_[1].lines[0];
+    float power50 = 0;
+    float power60 = 0;
+    // Interleave the two independent fundamental resonators. Each can
+    // advance while the other waits for its previous sample.
+    for (int i = 0; i < hop_; ++i) {
+        const double y50 = fundamental50.filter(ready_[i], humFeed_, humDecay_);
+        const double y60 = fundamental60.filter(ready_[i], humFeed_, humDecay_);
+        residue[0][i] = static_cast<float>(y50);
+        residue[1][i] = static_cast<float>(y60);
+        power50 += static_cast<float>(y50 * y50);
+        power60 += static_cast<float>(y60 * y60);
+    }
+    fundamental50.power += humPowerStep_ * (power50 - fundamental50.power);
+    fundamental60.power += humPowerStep_ * (power60 - fundamental60.power);
     for (std::size_t family = 0; family < hum_.size(); ++family) {
         auto& state = hum_[family];
-        std::fill_n(residue[family].begin(), hop_, 0.0f);
-        for (std::size_t index = 0; index < state.lines.size(); ++index) {
+        for (std::size_t index = 1; index < state.lines.size(); ++index) {
             auto& line = state.lines[index];
             // Most input has no mains fundamental. Avoid running the
             // higher resonators until there is a potential line to follow.
-            if (index > 0 && state.evidence == 0 && state.gain == 0 &&
-                state.lines[0].power < 0.08f * humReference_) {
+            if (state.evidence == 0 && state.gain == 0 && state.lines[0].power < 0.08f * humReference_) {
                 line.delay1 = line.delay2 = 0;
                 line.power = 0;
                 continue;
@@ -972,6 +1024,9 @@ void SpectralDenoiserV2::reduceCoherentNoise(bool transient) noexcept {
     std::array<float, kCoherentBins> evidence;
     float strongest = 0;
     float drift = 0;
+    int motorBin = 0;
+    const float framePower = frame_ * frameEnergy_;
+    float motorPower = std::max(0.003f, 0.08f * framePower);
     const bool accelerating = airflowScale_ > 1.2f;
     const float minAgreement = accelerating ? 0.45f : 0.90f;
     for (int k = 2; k <= last; ++k) {
@@ -995,7 +1050,7 @@ void SpectralDenoiserV2::reduceCoherentNoise(bool transient) noexcept {
                 const auto& reference = coherentBins_[j];
                 if (reference.evidence < 0.80f) continue;
                 const auto phase = j == k ? reference.averageAdvance : reference.advance;
-                const float agreement = (bin.advance * std::conj(phase)).real();
+                const float agreement = inPhase(bin.advance, phase);
                 if (agreement > (j == k ? minAgreement : 0.975f) * phaseMagnitude * std::sqrt(std::norm(phase))) {
                     tracking = std::max(tracking, reference.evidence);
                 }
@@ -1032,24 +1087,52 @@ void SpectralDenoiserV2::reduceCoherentNoise(bool transient) noexcept {
             bin.estimate = predicted;
         }
         const float learned = confidence(evidence[k], 0.65f, 1.0f);
-        if (k * binHz_ < 850.0f && bin.power > 0.012f * frame_ * frameEnergy_) {
+        const float hz = k * binHz_;
+        if (hz < 850.0f && bin.power > 0.012f * framePower) {
             strongest = std::max(strongest, learned);
             if (tracking > 0.0f && phaseMagnitude > 0.9f * bin.recentPower) {
-                const float alignment = (advance * std::conj(bin.averageAdvance)).real();
+                const float alignment = inPhase(advance, bin.averageAdvance);
                 const float cosine = alignment / std::max(kPowerFloor, std::sqrt(std::norm(bin.averageAdvance)));
                 drift = std::max(drift, learned * confidence(1.0f - cosine, 0.012f, 0.075f));
             }
         }
+        if (!transient && !accelerating && hz >= 135.0f && hz <= 520.0f && learned > 0.85f &&
+            bin.power > motorPower && std::norm(bin.longAdvance) > 0.78f * bin.longPower * bin.longPower) {
+            motorBin = k;
+            motorPower = bin.power;
+        }
         if (learned == 0.0f) continue;
         // Bound subtraction by what is present in this window so a stopped
         // fan cannot leave an audible prediction behind.
-        const float projection = (observed * std::conj(predicted)).real();
+        const float projection = inPhase(observed, predicted);
         const float supported = std::clamp(projection / std::max(std::norm(predicted), kPowerFloor), 0.0f, 1.0f);
         spectrum_[k] -= predicted * (supported * learned * (1.0f - floorGain_));
     }
     for (int k = 2; k <= last; ++k) coherentBins_[k].evidence = evidence[k];
     coherentFrameValid_[coherentPosition_] = !transient;
     coherentPosition_ = (coherentPosition_ + 1) % coherentDelay_;
+
+    auto& motor = motorLine_;
+    if (motorBin != 0) {
+        const auto phase = coherentBins_[motorBin].averageAdvance;
+        const float offset = static_cast<float>(std::arg(motorBin % 2 == 0 ? phase : -phase) / kPi);
+        const float hz = binHz_ * (motorBin + offset);
+        if (hz >= 145.0f && (motor.remaining == 0 || std::abs(hz - motor.frequency) <= 3.0f)) {
+            // Tight frequency agreement keeps the notch anchored during speech.
+            const float power = 3.5f * motorPower / (frame_ * frame_);
+            if (motor.remaining == 0) {
+                motor = {};
+                motor.frequency = hz;
+                motor.power = power;
+            } else {
+                motor.frequency += 0.08f * (hz - motor.frequency);
+                motor.power += 0.08f * (power - motor.power);
+            }
+            motor.line.feedback = (1.0 + humDecay_) * std::cos(2 * kPi * motor.frequency / (binHz_ * frame_));
+            motor.remaining = 30 * blockHops_;
+        }
+    }
+    if (motor.remaining > 0) --motor.remaining;
     motorDrift_ += (drift > motorDrift_ ? closeStep_ : humPowerStep_) * (drift - motorDrift_);
     motorPresence_ += closeStep_ * (strongest - motorPresence_);
 }
@@ -1356,6 +1439,7 @@ void SpectralDenoiserV2::processFrame() noexcept {
             coherentFrameValid_.fill(false);
             rumbleBedPersistence_ = 0;
             rumbleTone_ = {};
+            motorLine_ = {};
             std::fill_n(shortPower_.begin(), bins_, kPowerFloor);
         }
         if (silent_ < silenceHops_ && ++silent_ == silenceHops_) {
@@ -1408,6 +1492,7 @@ void SpectralDenoiserV2::processFrame() noexcept {
     if (popCenter_) attenuatePop(popCenter_);
     removeRumbleTone();
     removeMainsHum();
+    removeMotorLine();
     std::copy_n(input_.begin() + hop_, hop_, input_.begin());
 }
 
@@ -1485,6 +1570,8 @@ void SpectralDenoiserV2::applyResumeGain() noexcept {
 void SpectralDenoiserV2::adaptNoiseDrop(const Bins& power) noexcept {
     if (bands_ < 4) return;
     Bands ratios;
+    double observedBed = 0;
+    double learnedBed = 0;
     for (int band = 0; band < bands_; ++band) {
         const int first = (band * bins_ + bands_ - 1) / bands_;
         const int end = ((band + 1) * bins_ + bands_ - 1) / bands_;
@@ -1493,6 +1580,8 @@ void SpectralDenoiserV2::adaptNoiseDrop(const Bins& power) noexcept {
         for (int k = first; k < end; ++k) {
             previous += smoothed_[k];
             current += power[k];
+            observedBed += std::min(power[k], ambient_[k]);
+            learnedBed += ambient_[k];
         }
         ratios[band] = static_cast<float>(current / previous);
     }
@@ -1502,7 +1591,12 @@ void SpectralDenoiserV2::adaptNoiseDrop(const Bins& power) noexcept {
     // the new noise level from the quieter bands so an onset can still open.
     if (ratios[bands_ - 1] >= 0.25f || ratios[bands_ - 2] <= 1.65f * quietBands) return;
 
-    const float scale = std::max(0.0001f, quietBands);
+    // Quiet upper bands can follow the end of a vowel even while a
+    // lower, narrowband fan is still running. Keep the part of the
+    // learned bed that the current spectrum can still account for.
+    const double minimumBed = 1.5e-7 * frame_ * frame_;
+    const float retainedBed = observedBed >= minimumBed ? static_cast<float>(observedBed / learnedBed) : 0.0f;
+    const float scale = std::max({0.0001f, quietBands, retainedBed});
     for (int k = 0; k < bins_; ++k) {
         smoothed_[k] = std::max(kPowerFloor, smoothed_[k] * scale);
         shortPower_[k] = std::max(kPowerFloor, shortPower_[k] * scale);
@@ -1726,10 +1820,13 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
         slow[k + 1] = slow[k] + std::min(3.5f, smoothed_[k] * inverseBackground);
     }
     float voicePeaks = 0.0f;
+    float strongPeaks = 0.0f;
     const int lastVoiceBin = std::min(hop_, pitchProtectionBin_);
     for (int k = 2; k < lastVoiceBin; ++k) {
         if (tonal[k] > 0.12f && isPeak(shortPower_[k - 1], shortPower_[k], shortPower_[k + 1])) {
-            voicePeaks += confidence(recentRatio[k], 4.5f, 14.0f) * (1.0f - stationary[k]);
+            const float moving = 1.0f - stationary[k];
+            voicePeaks += confidence(recentRatio[k], 4.5f, 14.0f) * moving;
+            strongPeaks += confidence(recentRatio[k], 20.0f, 100.0f) * moving;
         }
     }
 
@@ -1737,24 +1834,22 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
     const float settled = confidence(static_cast<float>(age_), startupHops_, fricativeFadeHops_);
     const float ramp = confidence(airflowScale_, 1.10f, 1.30f);
     const float voicedContext = settled * confidence(voicePeaks, 0.50f, 1.25f);
+    const float strongVoice = settled * confidence(strongPeaks, 0.55f, 1.40f) *
+        confidence(frameEnergy_, 7.0e-5f * frame_, 2.25e-4f * frame_);
     const float spectrumScale = static_cast<float>(frame_ * frame_);
     const float minimumBed = 3e-9f * spectrumScale;
     const float establishedBed = 2e-8f * spectrumScale;
     const float steadyBed = 1.0f - confidence(airflowScale_, 1.10f, 1.25f);
     const int wideRadius = 3 * detailRadius_;
-    const float inverseLocalWidth = 1.0f / (2 * detailRadius_ + 1);
-    const float inverseWideWidth = 1.0f / (2 * wideRadius + 1);
     for (int k = 0; k < bins_; ++k) {
         const int left = std::max(0, k - detailRadius_);
         const int right = std::min(bins_, k + detailRadius_ + 1);
         const int farLeft = std::max(0, k - wideRadius);
         const int farRight = std::min(bins_, k + wideRadius + 1);
-        const float localScale = left == 0 || right == bins_ ? 1.0f / (right - left) : inverseLocalWidth;
-        const float wideScale = farLeft == 0 || farRight == bins_ ? 1.0f / (farRight - farLeft) : inverseWideWidth;
         const auto& weights = maskWeights_[k];
         const float ratio = recentRatio[k];
-        const float local = (recent[right] - recent[left]) * localScale;
-        const float wide = (recent[farRight] - recent[farLeft]) * wideScale;
+        const float local = (recent[right] - recent[left]) * weights.localScale;
+        const float wide = (recent[farRight] - recent[farLeft]) * weights.wideScale;
 
         // Estimate clean amplitude from excess power. Require neighboring
         // support for weak bins, but allow a well-resolved harmonic alone.
@@ -1767,12 +1862,12 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
         // An unvoiced breath may never form a peak. Confirm a sustained
         // lift over 75 ms, but follow its envelope on the 28 ms path.
         const float air = weights.air;
-        const float slowLocal = (slow[right] - slow[left]) * localScale;
+        const float slowLocal = (slow[right] - slow[left]) * weights.localScale;
         const float breath = weights.body * confidence(slowLocal, 1.09f, 1.50f) *
             confidence(local, 0.89f, 1.47f) * (0.42f + 0.56f * confidence(ratio, 0.70f, 1.68f));
 
         // Keep short clicks and high fricatives ahead of the slow path.
-        const float instantLocal = (instant[right] - instant[left]) * localScale;
+        const float instantLocal = (instant[right] - instant[left]) * weights.localScale;
         const float peak = confidence(instantRatio[k], 6.5f, 12.0f) *
             confidence(instantLocal, 1.75f, 3.0f);
         const float onset = attack[bandIndex_[k]];
@@ -1817,6 +1912,14 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
                     confidence(std::min(instantRatio[k], ratio), 4.40f, 10.0f);
                 protectedGain += 0.09f * voicedContext * steadyBed * peakSupport;
             }
+            // A raised voice fills the wide and attack masks around a
+            // harmonic. Require evidence in the same bin before those
+            // masks can release its established background.
+            if (strongVoice > 0.0f) {
+                const float binLift = std::max(ratio, 0.5f * instantRatio[k]);
+                const float own = confidence(binLift, 1.6f, 6.0f);
+                protectedGain -= strongVoice * std::max(0.0f, protectedGain - own);
+            }
         }
         target[k] = 1.0f - startup * (1.0f - floorGain_) * (1.0f - protectedGain);
     }
@@ -1829,51 +1932,77 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
     }
 }
 
-// Round both windowed inputs before the first butterfly, as in the separate passes.
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("fp-contract=off")))
-#endif
+// Pack even and odd samples into a half-length complex transform and
+// reconstruct the non-negative frequencies of the real input.
 void SpectralDenoiserV2::analyze() noexcept {
-    // The first butterfly pairs real samples half a frame apart. Write
-    // its two outputs directly into their bit-reversed slots.
     for (int i = 0; i < hop_; ++i) {
-        const int j = bitReverse_[i];
-        const float a = input_[i] * window_[i];
-        const float b = input_[i + hop_] * window_[hop_ - i];
-        spectrum_[j] = a + b;
-        spectrum_[j + 1] = a - b;
+        const int even = 2 * i;
+        const int odd = even + 1;
+        fftWork_[bitReverse_[i]] = {
+            input_[even] * window_[std::min(even, frame_ - even)],
+            input_[odd] * window_[std::min(odd, frame_ - odd)]};
     }
     fft<false>();
+    const auto first = fftWork_[0];
+    spectrum_[0] = first.real() + first.imag();
+    spectrum_[hop_] = first.real() - first.imag();
+    // The opposite bin shares the same twiddle product up to conjugation.
+    const int middle = hop_ / 2;
+    for (int k = 1; k < middle; ++k) {
+        const auto other = std::conj(fftWork_[hop_ - k]);
+        const auto sum = fftWork_[k] + other;
+        const auto diff = fftWork_[k] - other;
+        const auto phase = twiddle_[hop_ + k];
+        const float real = phase.real() * diff.real() - phase.imag() * diff.imag();
+        const float imag = phase.real() * diff.imag() + phase.imag() * diff.real();
+        spectrum_[k] = {0.5f * (sum.real() + imag), 0.5f * (sum.imag() - real)};
+        spectrum_[hop_ - k] = {0.5f * (sum.real() - imag), -0.5f * (sum.imag() + real)};
+    }
+    spectrum_[middle] = std::conj(fftWork_[middle]);
 }
 
 void SpectralDenoiserV2::synthesize() noexcept {
-    // For 0 < k < N/2, X[k+N/2] = conj(X[N/2-k]). Build the first
-    // stage straight from the positive bins, handling DC/Nyquist once.
-    std::array<Complex, kMaxFrame / 2> positive;
-    std::copy_n(spectrum_.begin(), hop_, positive.begin());
-    const auto nyquist = spectrum_[hop_];
-    spectrum_[0] = positive[0] + nyquist;
-    spectrum_[1] = positive[0] - nyquist;
-    for (int i = 1; i < hop_; ++i) {
-        const int j = bitReverse_[i];
-        const auto second = std::conj(positive[hop_ - i]);
-        spectrum_[j] = positive[i] + second;
-        spectrum_[j + 1] = positive[i] - second;
+    const float dc = spectrum_[0].real();
+    const float nyquist = spectrum_[hop_].real();
+    fftWork_[0] = {0.5f * (dc + nyquist), 0.5f * (dc - nyquist)};
+    const int middle = hop_ / 2;
+    for (int k = 1; k < middle; ++k) {
+        const auto other = std::conj(spectrum_[hop_ - k]);
+        const auto sum = spectrum_[k] + other;
+        const auto diff = spectrum_[k] - other;
+        const auto phase = twiddle_[hop_ + k];
+        const float real = phase.real() * diff.real() + phase.imag() * diff.imag();
+        const float imag = phase.real() * diff.imag() - phase.imag() * diff.real();
+        fftWork_[bitReverse_[k]] = {0.5f * (sum.real() - imag), 0.5f * (sum.imag() + real)};
+        fftWork_[bitReverse_[hop_ - k]] = {0.5f * (sum.real() + imag), 0.5f * (real - sum.imag())};
     }
+    fftWork_[bitReverse_[middle]] = std::conj(spectrum_[middle]);
     fft<true>();
 
-    const float scale = 1.0f / frame_;
-    for (int i = 0; i < hop_; ++i) {
-        ready_[i] = accum_[i] + spectrum_[i].real() * scale * window_[i];
-        accum_[i] = spectrum_[i + hop_].real() * scale * window_[hop_ - i];
+    const float scale = 1.0f / hop_;
+    for (int i = 0; i < hop_ / 2; ++i) {
+        const auto front = fftWork_[i] * scale;
+        const auto back = fftWork_[i + hop_ / 2] * scale;
+        const int even = 2 * i;
+        const int odd = even + 1;
+        ready_[even] = accum_[even] + front.real() * window_[even];
+        ready_[odd] = accum_[odd] + front.imag() * window_[odd];
+        accum_[even] = back.real() * window_[hop_ - even];
+        accum_[odd] = back.imag() * window_[hop_ - odd];
     }
 }
 
 template <bool Inverse>
 void SpectralDenoiserV2::fft() noexcept {
+    for (int k = 0; k < hop_; k += 2) {
+        const auto even = fftWork_[k];
+        const auto odd = fftWork_[k + 1];
+        fftWork_[k] = even + odd;
+        fftWork_[k + 1] = even - odd;
+    }
     const auto stage = [&](int half) {
-        for (int k = 0; k < frame_; k += 2 * half) {
-            auto* even = spectrum_.data() + k;
+        for (int k = 0; k < hop_; k += 2 * half) {
+            auto* even = fftWork_.data() + k;
             butterflies<Inverse>(even, even + half, twiddle_.data() + half, half);
         }
     };
@@ -1881,5 +2010,5 @@ void SpectralDenoiserV2::fft() noexcept {
     stage(2);
     stage(4);
     stage(8);
-    for (int half = 16; half < frame_; half *= 2) stage(half);
+    for (int half = 16; half < hop_; half *= 2) stage(half);
 }

@@ -956,6 +956,26 @@ void checkFftWhisperOverWhiteNoise(const char* v2) {
     }
 }
 
+std::pair<Result, Result> separateVoiceAndBackground(const char* plugin, const Audio& foreground,
+                                                      const Audio& noise, float strength) {
+    Audio positive(noise.size()), negative(noise.size());
+    for (std::size_t i = 0; i < noise.size(); ++i) {
+        positive[i] = noise[i] + foreground[i];
+        negative[i] = noise[i] - foreground[i];
+    }
+    auto voice = process(plugin, positive, 513, strength);
+    auto background = process(plugin, negative, 513, strength);
+    // Both runs hear the same background. Reversing the foreground polarity
+    // lets the two projections distinguish noise leakage from voice loss.
+    for (std::size_t i = 0; i < noise.size(); ++i) {
+        const float plus = voice.audio[i];
+        const float minus = background.audio[i];
+        voice.audio[i] = 0.5f * (plus - minus);
+        background.audio[i] = 0.5f * (plus + minus);
+    }
+    return {std::move(voice), std::move(background)};
+}
+
 void checkFftNoiseUnderVoicedSpeech(const char* v2) {
     constexpr double start = 2.5;
     constexpr double end = 4.2;
@@ -963,7 +983,7 @@ void checkFftNoiseUnderVoicedSpeech(const char* v2) {
     shapeNoise(noise, 136, true);
     shapeNoise(noise, 204);
     setRms(noise, 0.0025f);
-    Audio foreground(noise.size()), positive(noise.size()), negative(noise.size());
+    Audio foreground(noise.size());
     double phase = 0.0;
     for (std::size_t i = 0; i < noise.size(); ++i) {
         const double time = static_cast<double>(i) / kRate;
@@ -976,24 +996,54 @@ void checkFftNoiseUnderVoicedSpeech(const char* v2) {
                 foreground[i] += static_cast<float>(0.026 * envelope * std::sin(h * phase) / std::sqrt(h));
             }
         }
-        positive[i] = noise[i] + foreground[i];
-        negative[i] = noise[i] - foreground[i];
     }
-    auto voice = process(v2, positive, 513);
-    auto background = process(v2, negative, 513);
-    // Both runs hear the same background. Reversing the foreground polarity
-    // lets the two projections distinguish noise leakage from voice loss.
-    for (std::size_t i = 0; i < noise.size(); ++i) {
-        const float plus = voice.audio[i];
-        const float minus = background.audio[i];
-        voice.audio[i] = 0.5f * (plus - minus);
-        background.audio[i] = 0.5f * (plus + minus);
-    }
+    const auto [voice, background] = separateVoiceAndBackground(v2, foreground, noise, 20);
     require(level(noise, background, 2.70, 4.08, true) < -2.95,
             "FFT-v2 let the fan band reopen during sustained voiced speech");
     require(level(foreground, voice, 2.70, 4.08, true) > -0.55 &&
                 level(foreground, voice, 2.50, 2.59, true) > -0.35,
             "FFT-v2 suppressed the voice while reducing its background");
+}
+
+void checkFftRaisedVoiceOverFan(const char* v2) {
+    for (unsigned seed : {225u, 827u, 1374u}) {
+        auto noise = whiteNoise(7 * kRate, 1.0f, seed);
+        for (int pass = 0; pass < 3; ++pass) {
+            shapeNoise(noise, 136, true);
+            shapeNoise(noise, 204);
+        }
+        setRms(noise, 0.0008f);
+        Audio foreground(noise.size());
+        double phase = 0;
+        for (std::size_t i = 0; i < noise.size(); ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            noise[i] += 0.0035f * std::sin(2 * kPi * 177.8 * time);
+            if (time < 2.5 || time >= 5.1) continue;
+            const double syllables = 0.55 + 0.45 * std::sin(2 * kPi * 2.2 * time);
+            const double envelope = std::min({1.0, (time - 2.5) / 0.03, (5.1 - time) / 0.05});
+            // Raise the level in the middle of the phrase while the bed stays steady.
+            const double intensity = 0.011 + 0.022 * std::clamp((time - 3.65) / 0.07, 0.0, 1.0);
+            phase += 2 * kPi * (224 + 18 * std::sin(2 * kPi * 2.3 * time)) / kRate;
+            for (int h = 1; h <= 20; ++h) {
+                const double formants = 1.2 / (1.0 + 0.2 * (h - 5) * (h - 5)) +
+                                        1.0 / (1.0 + 0.15 * (h - 13) * (h - 13));
+                foreground[i] += static_cast<float>(intensity * envelope * syllables *
+                    (0.30 + formants) * std::sin(h * phase + 0.27 * h * h) / std::sqrt(h));
+            }
+        }
+        for (float strength : {20.0f, 30.0f}) {
+            const auto [voice, background] = separateVoiceAndBackground(v2, foreground, noise, strength);
+            const double normal = level(noise, background, 2.60, 3.55, true);
+            const double raised = level(noise, background, 3.80, 4.95, true);
+            require(raised < -8.5 && raised < normal + 2.0,
+                    "FFT-v2 reopened a steady fan when speech got louder");
+            require(level(noise, background, 5.18, 5.35) < -4.0,
+                    "FFT-v2 lost the learned fan floor after the stressed syllable");
+            require(level(foreground, voice, 2.60, 3.55, true) > -0.6 &&
+                    level(foreground, voice, 3.80, 4.95, true) > -0.6,
+                    "FFT-v2 attenuated the voice while tracking the fan");
+        }
+    }
 }
 
 void checkFftFanRamp(const char* v2) {
@@ -1514,6 +1564,7 @@ int main(int argc, char** argv) {
         checkStreaming(argv[2], 96000, 2048, 0, fftV3);
         if (argc == 4) {
             checkFftNoiseUnderVoicedSpeech(argv[2]);
+            checkFftRaisedVoiceOverFan(argv[2]);
             pluginUnderTest = argv[3];
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);

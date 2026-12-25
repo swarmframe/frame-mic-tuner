@@ -89,6 +89,16 @@ private:
         int misses = 0;
         bool active = false;
     };
+
+    struct MotorLine {
+        HumLine line;
+        float frequency = 0;
+        float power = 0;
+        float gain = 0;
+        float applied = 0;
+        int remaining = 0;
+    };
+
     struct HumFamily {
         std::array<HumLine, 4> lines;
         int evidence = 0;
@@ -133,6 +143,7 @@ private:
     void suppressStationarySubBass(Bins& stationary) noexcept;
     void trackRumbleTone() noexcept;
     void removeRumbleTone() noexcept;
+    void removeMotorLine() noexcept;
     void subtractResonance(const float* residue, float target, float& applied) noexcept;
     void suppressStationaryHarmonics(Bins& stationary) noexcept;
     void removeMainsHum() noexcept;
@@ -203,7 +214,8 @@ private:
     std::array<float, kMaxFrame> input_;
     std::array<float, kMaxFrame / 2> accum_;
     std::array<float, kMaxFrame / 2> ready_;
-    std::array<std::complex<float>, kMaxFrame> spectrum_;
+    std::array<std::complex<float>, kMaxBins> spectrum_;
+    std::array<std::complex<float>, kMaxFrame / 2> fftWork_;
     std::array<std::complex<float>, kMaxFrame> twiddle_;
     std::array<unsigned short, kMaxFrame / 2> bitReverse_;
     std::array<unsigned char, kMaxBins> bandIndex_;
@@ -229,6 +241,7 @@ private:
     std::array<float, kRumbleFrequencies> rumbleFeedback_;
     std::array<HumFamily, 2> hum_;
     RumbleTone rumbleTone_;
+    MotorLine motorLine_;
     Whine whine_;
     float humReference_ = 0;
     float pitchSum_ = 0;
@@ -281,6 +294,8 @@ private:
         float pitch;
         float rumble;
         float low;
+        float localScale;
+        float wideScale;
     };
     std::array<MaskWeights, kMaxBins> maskWeights_;
 };
