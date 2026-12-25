@@ -129,7 +129,7 @@ private:
     void updateGains(bool completeLevelDrop) noexcept;
     void updateAirflow() noexcept;
     void updateMask(const Bins& power, const Bins& tone, const Bins& tonal, const Bins& stationary,
-                    const Bands& attack, float fricative) noexcept;
+                    const Bands& attack, float fricative, float subBassShare) noexcept;
     void adaptNoiseDrop(const Bins& power) noexcept;
     void trackPitchSample(float sample) noexcept;
     bool hasVoicedPitch(float power) const noexcept;
@@ -140,7 +140,7 @@ private:
     void adaptNoiseBands(const Bins& tone, float power, const BandFlags& protectedBands) noexcept;
     int protectedPitchBins() const noexcept;
     float noiseFloorAt(int bin, int protectedBins) const noexcept;
-    void suppressStationarySubBass(Bins& stationary) noexcept;
+    float suppressStationarySubBass(Bins& stationary) noexcept;
     void trackRumbleTone() noexcept;
     void removeRumbleTone() noexcept;
     void removeMotorLine() noexcept;
@@ -184,6 +184,7 @@ private:
     int coherentDelay_;
     int numNoiseBands_ = 0;
     int detailRadius_;
+    int lowBedEndBin_;
     int pitchProtectionBin_;
     int bassProtectionBin_;
     float smoothStep_;

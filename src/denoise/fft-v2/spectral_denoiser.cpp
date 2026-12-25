@@ -123,6 +123,7 @@ SpectralDenoiserV2::SpectralDenoiserV2(unsigned long sampleRate) noexcept
     };
     pitchProtectionBin_ = firstBinAt(kPitchProtectionHz);
     bassProtectionBin_ = firstBinAt(kBassProtectionHz);
+    lowBedEndBin_ = firstBinAt(530.0f);
     blockHops_ = std::max(2, static_cast<int>(std::round(0.12 / time)));
     startupHoldHops_ = std::max(1, static_cast<int>(std::round(0.24 / time)));
     startupHops_ = std::max(startupHoldHops_ + 1, static_cast<int>(std::round(0.65 / time)));
@@ -632,7 +633,7 @@ float SpectralDenoiserV2::noiseFloorAt(int bin, int protectedBins) const noexcep
     return bin < protectedBins ? noise_[bin] : std::max(noise_[bin], localFloor_[bin]);
 }
 
-void SpectralDenoiserV2::suppressStationarySubBass(Bins& stationary) noexcept {
+float SpectralDenoiserV2::suppressStationarySubBass(Bins& stationary) noexcept {
     const int end = std::min(hop_, static_cast<int>(250.0f / binHz_));
     float average = 0.5f * smoothed_[0];
     float moment = 0;
@@ -678,6 +679,7 @@ void SpectralDenoiserV2::suppressStationarySubBass(Bins& stationary) noexcept {
         const float relief = 0.55f * confidence(hz, 30.0f, 74.0f) * rise;
         stationary[k] = std::max({stationary[k], hz <= 85.0f ? line : 0.0f, bed * cutoff * (1.0f - relief)});
     }
+    return lowPower / average;
 }
 
 void SpectralDenoiserV2::suppressStationaryHarmonics(Bins& stationary) noexcept {
@@ -1737,7 +1739,7 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
     } else if (!seeding && !holdBroadbandFloor) {
         adaptNoiseBands(tone, static_cast<float>(sum), protectedBands);
     }
-    suppressStationarySubBass(stationary);
+    const float subBassShare = suppressStationarySubBass(stationary);
     suppressStationaryHarmonics(stationary);
     if (blockAge_ == 0 && age_ >= startupHops_) trackRumbleTone();
 
@@ -1757,7 +1759,7 @@ void SpectralDenoiserV2::updateGains(bool completeLevelDrop) noexcept {
         fricative = 0.85f * shape * (1.0f - confidence(static_cast<float>(age_), startupHops_, fricativeFadeHops_));
     }
     updateAirflow();
-    updateMask(power, tone, tonal, stationary, attack, fricative);
+    updateMask(power, tone, tonal, stationary, attack, fricative, subBassShare);
     if (++blockAge_ == blockHops_) {
         blockAge_ = 0;
         block_ = (block_ + 1) % kHistory;
@@ -1788,7 +1790,8 @@ void SpectralDenoiserV2::updateAirflow() noexcept {
 }
 
 void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const Bins& tonal,
-                                    const Bins& stationary, const Bands& attack, float fricative) noexcept {
+                                    const Bins& stationary, const Bands& attack, float fricative,
+                                    float subBassShare) noexcept {
     // The minimum envelope resists sudden changes but varies between bins.
     // Track a clipped mean inside that envelope to calibrate local SNR.
     // The small upward correction offsets clipping of noise power peaks.
@@ -1840,6 +1843,10 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
     const float minimumBed = 3e-9f * spectrumScale;
     const float establishedBed = 2e-8f * spectrumScale;
     const float steadyBed = 1.0f - confidence(airflowScale_, 1.10f, 1.25f);
+    // Preserve the existing pitch protection over dominant sub-bass or
+    // a tracked motor line, where the foreground may share its FFT bins.
+    const float lowBed = settled * (1.0f - confidence(subBassShare, 0.13f, 0.37f)) *
+        (1.0f - confidence(motorPresence_, 0.30f, 0.72f));
     const int wideRadius = 3 * detailRadius_;
     for (int k = 0; k < bins_; ++k) {
         const int left = std::max(0, k - detailRadius_);
@@ -1878,16 +1885,34 @@ void SpectralDenoiserV2::updateMask(const Bins& power, const Bins& tone, const B
 
         // During a speed change, leave low fundamentals to the coherent
         // subtractor so broadband compensation does not erase them too.
-        const float lift = smoothed_[k] / (target[k] * compensation);
-        const float sustained = tone[k] * std::max({confidence(lift, 0.71f, 1.45f),
-            (1.0f - motorPresence_) * weights.pitch * (1.0f - air), ramp * weights.rumble});
+        const float lift = tone[k] > 0.0f || weights.low > 0.0f ? smoothed_[k] / (target[k] * compensation) : 0.0f;
+        float sustained = 0.0f;
+        if (tone[k] > 0.0f) {
+            float harmonic = std::max(confidence(lift, 0.71f, 1.45f),
+                (1.0f - motorPresence_) * weights.pitch * (1.0f - air));
+            if (k < lowBedEndBin_ && k < kCoherentBins && lowBed > 0.0f) {
+                // A broad fan peak can look tonal relative to adjacent frequencies.
+                // Keep low harmonics open on a lift above their own floor or on
+                // consistent hop-to-hop phase, even if a held vowel seeded the floor.
+                const auto& line = coherentBins_[k];
+                const float phaseSupport = confidence(std::norm(line.advance) /
+                    std::max(kPowerFloor * kPowerFloor, line.recentPower * line.recentPower),
+                    0.90f * 0.90f, 0.97f * 0.97f);
+                const float evidence = std::max(phaseSupport, confidence(std::min(lift, ratio), 1.45f, 3.10f));
+                const float lowBand = 1.0f - confidence(k * binHz_, 270.0f, 530.0f);
+                harmonic *= 1.0f - lowBand * lowBed * (1.0f - evidence);
+            }
+            sustained = tone[k] * std::max(harmonic, ramp * weights.rumble);
+        }
         float protectedGain = std::max({detail, breath, attackGain, peak, sustained});
         if (settled < 1.0f) {
             const float first = confidence(local, 1.0f, 1.52f) * confidence(ratio, 0.36f, 1.04f);
             protectedGain = std::max(protectedGain, first * (1.0f - settled));
         }
-        const float low = weights.low * (1.0f - confidence(lift, 1.55f, 5.50f));
-        protectedGain *= 1.0f - low * settled;
+        if (weights.low > 0.0f) {
+            const float low = weights.low * (1.0f - confidence(lift, 1.55f, 5.50f));
+            protectedGain *= 1.0f - low * settled;
+        }
         if (fricative > 0.0f) {
             const float hz = k * binHz_;
             const float band = confidence(hz, 1000.0f, 2200.0f) * (1.0f - confidence(hz, 6000.0f, 8500.0f));

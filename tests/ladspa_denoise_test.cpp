@@ -1046,6 +1046,36 @@ void checkFftRaisedVoiceOverFan(const char* v2) {
     }
 }
 
+void checkFftColoredLowBandTail(const char* v2) {
+    for (unsigned seed : {157u, 827u, 1374u}) {
+        auto noise = whiteNoise(6 * kRate, 1.0f, seed);
+        shapeNoise(noise, 92, true);
+        shapeNoise(noise, 280);
+        setRms(noise, 0.002f);
+        auto hiss = whiteNoise(noise.size(), 0.00012f, seed + 1);
+        auto breath = whiteNoise(noise.size(), 1.0f, seed + 2);
+        shapeNoise(breath, 900, true);
+        shapeNoise(breath, 4500);
+        setRms(breath, 0.0016f);
+        double phase = 0;
+        for (std::size_t i = 0; i < noise.size(); ++i) {
+            const double time = static_cast<double>(i) / kRate;
+            phase += 2 * kPi * (170 + 0.7 * std::sin(2 * kPi * time)) / kRate;
+            noise[i] += hiss[i] + static_cast<float>(0.0006 * std::sin(phase));
+            breath[i] *= std::clamp(std::min((time - 3.2) / 0.08, (4.3 - time) / 0.12), 0.0, 1.0);
+        }
+        const auto [voice, background] = separateVoiceAndBackground(v2, breath, noise, 20);
+        const auto [strongVoice, strongBackground] = separateVoiceAndBackground(v2, breath, noise, 40);
+        const double tail = level(noise, background, 4.55, 5.55);
+        require(tail < -14, "FFT-v2 reopened a learned low-frequency bed after a breath at default strength");
+        require(level(noise, strongBackground, 4.55, 5.55) < tail - 2,
+                "FFT-v2 left no useful suppression headroom above default strength");
+        require(level(breath, voice, 3.3, 4.2, true) > -7.5 &&
+                    level(breath, strongVoice, 3.3, 4.2, true) > -8.5,
+                "FFT-v2 suppressed quiet breath above a low-frequency bed");
+    }
+}
+
 void checkFftFanRamp(const char* v2) {
     for (unsigned seed : {138u, 225u, 712u}) {
         auto air = whiteNoise(6 * kRate, 1.0f, seed);
@@ -1565,6 +1595,7 @@ int main(int argc, char** argv) {
         if (argc == 4) {
             checkFftNoiseUnderVoicedSpeech(argv[2]);
             checkFftRaisedVoiceOverFan(argv[2]);
+            checkFftColoredLowBandTail(argv[2]);
             pluginUnderTest = argv[3];
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);
