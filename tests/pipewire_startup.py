@@ -634,7 +634,7 @@ def test_startup(root, home, suite):
                             check_capture(4, loopback)
                             print("PASS missing RNN recovery", lab.verify_clip(send, 4, False, False), flush=True)
                     elif suite == "panel":
-                        lab.check_panel(root, home, loopback, check_capture)
+                        lab.check_panel(root, home, loopback, check_capture, running)
                     elif suite == "repairs":
                         lab.check_repairs(home, loopback, check_capture, running)
                     elif suite == "roaming":

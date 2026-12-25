@@ -97,20 +97,20 @@ def default(kind):
     return shared.metadata(shared.graph(), "default")[f"default.audio.{kind}"]["name"]
 
 
-def has_recorder(source):
+def active_link(source, target):
     graph = shared.graph()
     nodes = {o["id"]: shared.node_props(o).get("node.name") for o in graph if o["type"].endswith(":Node")}
     return any(o["type"].endswith(":Link") and (link := o["info"])["state"] == "active"
                and nodes.get(link["output-node-id"]) == source
-               and nodes.get(link["input-node-id"]) == "frame-mic-tuner-record" for o in graph)
+               and nodes.get(link["input-node-id"]) == target for o in graph)
+
+
+def has_recorder(source):
+    return active_link(source, "frame-mic-tuner-record")
 
 
 def keep_awake(output):
-    graph = shared.graph()
-    nodes = {obj["id"]: shared.node_props(obj).get("node.name") for obj in graph if obj["type"].endswith(":Node")}
-    return any(obj["type"].endswith(":Link") and (link := obj["info"])["state"] == "active"
-               and nodes.get(link["output-node-id"]) == "frame-mic-tuner-keep-awake"
-               and nodes.get(link["input-node-id"]) == output for obj in graph)
+    return active_link("frame-mic-tuner-keep-awake", output)
 
 
 def panel_actions():
@@ -119,7 +119,7 @@ def panel_actions():
     return {name: i for i, name in enumerate(re.findall(r"^\s*(\w+),", body, re.M)) if name != "None"}
 
 
-def check_panel(root, home, loopback, capture):
+def check_panel(root, home, loopback, capture, running):
     env = panel_env(home)
     path = home / ".config/frame-mic-tuner/config.json"
     path.parent.mkdir(exist_ok=True)
@@ -257,10 +257,22 @@ def check_panel(root, home, loopback, capture):
         wait_for(lambda: not keep_awake(USB), "stop keep-awake stream")
         click("OutputUse", BT)
         wait_for(lambda: default("sink") == BT + ".1", "Bluetooth output")
+        route(1)
+        speaker = "alsa_loopback_device.stereo." + SPEAKER
+        with running("pw-play", "--properties", "{ node.name=panel-playback }", "--raw", "--rate", "48000",
+                     "--format", "s16", "--channels", "1", home / "vowels.raw"):
+            wait_for(lambda: active_link("panel-playback", BT + ".1"), "playback starts on Bluetooth")
+            click("OutputUse", SPEAKER)
+            wait_for(lambda: default("sink") == speaker, "one speaker click with Bluetooth connected")
+            wait_for(lambda: active_link("panel-playback", speaker), "existing playback follows speaker")
+            route(4)
+            click("OutputUse", BT)
+            wait_for(lambda: default("sink") == BT + ".1", "return to Bluetooth")
+            wait_for(lambda: active_link("panel-playback", BT + ".1"), "existing playback returns to Bluetooth")
         click("CloseOverlay")
         route(1)
         send("hide")
-        shared.run("wpctl", "set-default", str(node_id("alsa_loopback_device.stereo." + SPEAKER)))
+        shared.run("wpctl", "set-default", str(node_id(speaker)))
         route(4)
         send("show")
         for mic in (USB_MIC, BT_MIC):
@@ -469,7 +481,7 @@ FAULTS = {"fault-ec": "frame_mic_ec_capture", "fault-live": "frame_mic_live_nois
 def fault_tracker(home, tracker, suite):
     # Block one input in a private copy of the lab policy, leaving the
     # application's fallback selection and recovery timers untouched.
-    anchor = '    local target_props = target and target.properties'
+    anchor = '    local target_name = target and target:get_property ("node.name")'
     source = tracker.read_text()
     require(source.count(anchor) == 1, "Tracker target hook changed")
     cut = f'''    if lab_cut and name == "{FAULTS[suite]}" then

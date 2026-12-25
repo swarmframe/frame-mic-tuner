@@ -115,6 +115,11 @@ public:
                 events.addPointer({PointerInput::Type::Move, x, y, now});
                 events.addPointer({PointerInput::Type::Down, x, y, now});
                 if (slider) events.addPointer({PointerInput::Type::Move, x + 100, y, now});
+                if (action == PanelAction::OutputUse && key == kBuiltinSpeakerKey) {
+                    // A controller can move during a click and stay inside the button.
+                    y += 14;
+                    events.addPointer({PointerInput::Type::Move, x, y, now});
+                }
                 events.addPointer({PointerInput::Type::Up, x, y, now});
             }
         }

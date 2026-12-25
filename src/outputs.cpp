@@ -363,18 +363,29 @@ AudioDevices readAudioDevices() {
 
 bool writeDefaultNode(int nodeId, const std::string& nodeName, bool sink) {
     if (nodeId < 0 || nodeName.empty()) return false;
+    const char* kind = sink ? "output" : "input";
     const std::vector<std::string> argv = {"wpctl", "set-default", std::to_string(nodeId)};
     const CommandResult result = runCommand(argv);
-    std::fprintf(stderr, "[出口] %s\n", describeCommand(argv, result).c_str());
-    if (!result.ok()) return false;
+    if (!result.ok()) {
+        diagnosticLog(LOG_WARNING, "event=mic.default_write kind=%s outcome=command_failed id=%d target=%s detail=%s",
+                      kind, nodeId, nodeName.c_str(), describeCommand(argv, result).c_str());
+        return false;
+    }
     // WirePlumber が default.audio.* を書き直すまで少しかかることがあるので、最大 1.5 秒読み返す
-    for (int attempt = 0; attempt < 15; ++attempt) {
+    std::string observed;
+    for (int attempt = 1; attempt <= 15; ++attempt) {
         std::string nowSink;
         std::string nowSource;
-        if (readDefaultNames(nowSink, nowSource) && (sink ? nowSink : nowSource) == nodeName) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (readDefaultNames(nowSink, nowSource)) observed = sink ? nowSink : nowSource;
+        if (observed == nodeName) {
+            diagnosticLog(LOG_NOTICE, "event=mic.default_write kind=%s outcome=verified id=%d target=%s attempts=%d",
+                          kind, nodeId, nodeName.c_str(), attempt);
+            return true;
+        }
+        if (attempt < 15) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    std::fprintf(stderr, "[出口] 既定が %s にならないことを読み返しました\n", nodeName.c_str());
+    diagnosticLog(LOG_WARNING, "event=mic.default_write kind=%s outcome=readback_failed id=%d target=%s observed=%s",
+                  kind, nodeId, nodeName.c_str(), observed.empty() ? "unknown" : observed.c_str());
     return false;
 }
 

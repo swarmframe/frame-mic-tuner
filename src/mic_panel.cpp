@@ -1110,8 +1110,9 @@ bool MicPanel::pointerMove(double x, double y) {
         return false;
     }
     if (listTracking_) {
-        // 一覧を押したまま 8px 以上動かしたら、押した行は取り消してスクロールにする
-        if (!listDragging_ && std::fabs(y - listStartY_) > 8) {
+        // Controller drift within a button cannot start a drag if the list fits.
+        // pointerUp still requires the original button and device.
+        if (!listDragging_ && listMaxScroll_ > 0 && std::fabs(y - listStartY_) > 8) {
             listDragging_ = true;
             listPress_ = {};
         }

@@ -1791,7 +1791,11 @@ std::string describeChain(const MicState& state) {
             case ChainStage::Kind::NoiseSuppression: text += " → ノイズ除去"; break;
             case ChainStage::Kind::SteadyNoise:
                 text += " → ";
-                text += noiseModeName(customNoiseStageMode(stage.name));
+                if (stage.name == "frame_mic_live_noise") {
+                    text += state.activeLiveNoise ? noiseModeName(*state.activeLiveNoise) : "unknown";
+                } else {
+                    text += noiseModeName(customNoiseStageMode(stage.name));
+                }
                 break;
             case ChainStage::Kind::Other: text += " → " + stage.name; break;
         }

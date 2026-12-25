@@ -1565,6 +1565,10 @@ int runSelfTest() {
                steadyChain.chain[1].kind == ChainStage::Kind::SteadyNoise &&
                steadyChain.chain[1].name == "frame_mic_denoise" &&
                describeChain(steadyChain) == "マイク → EQ → fft-legacy → 出力");
+    steadyChain.chain.back().name = "frame_mic_live_noise";
+    expect("Shared filter: missing readback is not Off", describeChain(steadyChain) == "マイク → EQ → unknown → 出力");
+    steadyChain.activeLiveNoise = NoiseMode::FftV2;
+    expect("Shared filter: report the active DSP", describeChain(steadyChain) == "マイク → EQ → fft-v2 → 出力");
 
     // 自動音量調整オフのエコー除去（frame-mic-tracker.lua が Valve の echo_cancel の代わりに入れる）
     const std::string ownEchoLinks =
@@ -2288,6 +2292,27 @@ int runSelfTest() {
         unmuted.muted = !other.muted;
         expect("ミュート: 読めたかどうか・ミュートかどうかが変わると描き直す",
                !sameMicState(model.state, other) && !sameMicState(other, unmuted) && sameMicState(other, other));
+    }
+
+    {
+        MicPanel panel(fonts);
+        Config config;
+        PanelModel model = loadedModel(false);
+        model.state.devices.defaultOutputKey = model.activeOutputKey = kFakeBluetooth;
+        model.state.devices.defaultSinkName = model.state.devices.findOutput(kFakeBluetooth)->nodeName;
+        panel.showForPreview(PanelView::Settings, PanelOverlay::OutputPicker);
+        panel.render(config, model);
+        double x = 0, y = 0;
+        const bool found = panel.buttonCenter(PanelAction::OutputUse, x, y, kBuiltinSpeakerKey);
+        panel.pointerDown(x, y, 0.0);
+        panel.pointerMove(x, y + 70);
+        expect("Output picker: release outside the original button cancels", panel.pointerUp().action == PanelAction::None);
+        const auto down = panel.pointerDown(x, y, 1.0);
+        panel.pointerMove(x, y + 14);
+        const auto up = panel.pointerUp();
+        expect("Output picker: a single unscrollable speaker click tolerates controller drift",
+               found && down.action == PanelAction::None && up.action == PanelAction::OutputUse &&
+               up.key == kBuiltinSpeakerKey && panel.pointerUp().action == PanelAction::None);
     }
 
     // 音の出口を選ぶ画面: 後ろは押せない。行は離したときに返す（ドラッグならスクロールで、何も返さない）
@@ -3021,13 +3046,14 @@ int runOverlay(const Options& options) {
      */
     const auto setDefault = [&](bool output, const std::string& key) {
         const AudioEndpoint* endpoint = output ? state.devices.findOutput(key) : state.devices.findInput(key);
+        const char* kind = output ? "output" : "input";
         if (endpoint == nullptr || endpoint->nodeId < 0) {
-            std::fprintf(stderr, "[操作] %s %s が一覧にありません\n", output ? "出口" : "マイク", key.c_str());
+            diagnosticLog(LOG_WARNING, "event=mic.default_request kind=%s outcome=missing key=%s", kind, key.c_str());
             return;
         }
-        std::fprintf(stderr, "[操作] %s: %s（ノード %s・id %d）\n", output ? "ここから音を出す" : "このマイクを使う",
-                     endpoint->name.c_str(), endpoint->nodeName.c_str(), endpoint->nodeId);
         const uint64_t ticket = worker.request(MicCommand::setDefault(output, *endpoint));
+        diagnosticLog(ticket ? LOG_NOTICE : LOG_WARNING, "event=mic.default_request kind=%s outcome=%s id=%d target=%s",
+                      kind, ticket ? "queued" : "queue_full", endpoint->nodeId, endpoint->nodeName.c_str());
         if (output) captureSettingsTicket = std::max(captureSettingsTicket, ticket);
         else {
             pendingRecord.reset();
@@ -3356,10 +3382,13 @@ int runOverlay(const Options& options) {
                     dirty = true;
                     break;
                 }
-                case PointerInput::Type::Up:
-                    releasePointer(!panel.inputMatchesPresented(input.occurredAt));
+                case PointerInput::Type::Up: {
+                    const bool current = panel.inputMatchesPresented(input.occurredAt);
+                    if (current && panel.overlay() != PanelOverlay::None) panel.pointerMove(input.x, input.y);
+                    releasePointer(!current);
                     dirty = true;
                     break;
+                }
                 case PointerInput::Type::Leave:
                     releasePointer(true);
                     dirty = true;

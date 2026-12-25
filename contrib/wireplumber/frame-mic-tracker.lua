@@ -101,11 +101,15 @@ SimpleEventHook {
   interests = { EventInterest { Constraint { "event.type", "=", "select-target" } } },
   execute = function (event)
     if not tracker_ready then return end
-    local _, om, _, props, flags, target = linking:unwrap_select_target_event (event)
-    if not om or not props or not flags then return end
-    local name = props ["node.name"]
-    local target_props = target and target.properties
-    local target_name = target_props and target_props ["node.name"]
+    local _, om, item, _, flags, target = linking:unwrap_select_target_event (event)
+    if not om or not item or not flags then return end
+    -- During a rescan a reset session item can still expose a truthy Lua
+    -- properties wrapper with no WpProperties inside. get_property handles it.
+    local class = item:get_property ("media.class")
+    if class == "Stream/Output/Audio" then return end
+    local name = item:get_property ("node.name")
+    if not name and not class then return end
+    local target_name = target and target:get_property ("node.name")
     -- Removing a smart filter from the chain during handoff can make the
     -- stock EQ follow the highest-priority Bluetooth/USB source instead.
     if name == "eq_capture" then
@@ -113,8 +117,8 @@ SimpleEventHook {
       event:set_data ("target", om:lookup { type = "SiLinkable", Constraint { "node.name", "=", BUILTIN_SOURCE } })
       return
     end
-    if name == "frame-mic-tuner-record-tap" and props ["frame-mic.voice-tap"] == "true" then
-      local input = props ["target.object"]
+    if name == "frame-mic-tuner-record-tap" and item:get_property ("frame-mic.voice-tap") == "true" then
+      local input = item:get_property ("target.object")
       if stock_gain[input] or input == OWN_EC_SOURCE or input == "eq_source" then input = noise_input () end
       if input == BUILTIN_SOURCE or input == "eq_source" or input == "echo_cancel_source" or
           input == "frame_mic_ec_source" then
@@ -181,8 +185,8 @@ SimpleEventHook {
       end
     end
     if name ~= BUILTIN_CAPTURE_LOOPBACK then
-      if target_name ~= BUILTIN_SOURCE or watched_nodes[name] or props ["steamos.mic_filter"] == "true"
-          or props ["media.class"] ~= "Stream/Input/Audio" or props ["node.virtual"] == "true" then return end
+      if target_name ~= BUILTIN_SOURCE or watched_nodes[name] or item:get_property ("steamos.mic_filter") == "true"
+          or class ~= "Stream/Input/Audio" or item:get_property ("node.virtual") == "true" then return end
       if noise_mode () == 1 then return end
       -- Early recorders can keep the stable public source through host startup.
       local public_mic = om:lookup {
@@ -204,9 +208,9 @@ SimpleEventHook {
         type = "SiLinkable", Constraint { "node.name", "=", selected_ns },
       }
       local node = candidate and candidate:get_associated_proxy ("node")
-      local props = node and node.properties
-      if props and (not live_pair or props ["frame-mic.live-noise.protocol"] == "2") and
-          (props ["object.serial"] or props ["object.id"]) == selected_source_generation then
+      local generation = node and (node:get_property ("object.serial") or node:get_property ("object.id"))
+      if generation and generation == selected_source_generation and
+          (not live_pair or node:get_property ("frame-mic.live-noise.protocol") == "2") then
         flags.can_passthrough = false
         event:set_data ("target", candidate)
         return
@@ -573,7 +577,7 @@ local function recording_routes (defaults)
     local input, output = props and props ["link.input.node"], props and props ["link.output.node"]
     if input and output then
       local incoming = inputs[input] or {}
-      incoming[#incoming + 1] = { source = nodes[output], active = link.state == "active",
+      incoming[#incoming + 1] = { proxy = link, source = nodes[output], active = link.state == "active",
         input_port = props["link.input.port"], output_port = props["link.output.port"],
         serial = props["object.serial"] or props["object.id"] }
       inputs[input] = incoming
@@ -679,7 +683,7 @@ local function recording_routes (defaults)
       for _, link in ipairs (incoming) do
         if link.active then
           if not link.source or not through_filter (link.source, filtered, depth) then return false end
-          if signature and link.serial then signature[link.serial] = true end
+          if signature and link.serial then signature[link.serial] = link.proxy end
           active = true
         end
       end
@@ -1693,9 +1697,13 @@ streams_om:connect ("object-added", function (_, node)
   end
 end)
 links_om:connect ("object-removed", function (_, link)
-  local props = link["global-properties"]
-  local serial = props and (props["object.serial"] or props["object.id"])
-  if not warm_links[serial] then return end
+  -- Compare live proxy identities without reading properties after removal.
+  -- Separate Lua wrappers for the same GObject compare equal via ==.
+  local warm = false
+  for _, proxy in pairs (warm_links) do
+    if proxy == link then warm = true; break end
+  end
+  if not warm then return end
   warm_signature, warm_epoch, warm_links = nil, nil, {}
   local metadata = find_metadata ("filters")
   set_warm_epoch (metadata, "pending")

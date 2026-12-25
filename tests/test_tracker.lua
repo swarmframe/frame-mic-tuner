@@ -12,7 +12,7 @@ local hooks = {}
 function SimpleEventHook (hook) return { register = function () hooks[hook.name] = hook.execute end } end
 package.preload["linking-utils"] = function ()
   return { unwrap_select_target_event = function (_, event)
-    return nil, event.om, nil, event.props, event.flags, event.target
+    return nil, event.om, event, event.props, event.flags, event.target
   end }
 end
 Feature = { Proxy = { BOUND = 1 }, Metadata = { DATA = 1 << 16 } }
@@ -49,6 +49,9 @@ function ObjectManager ()
   function manager:remove (id)
     local object = self.objects[id]
     self.objects[id] = nil
+    if object and object["global-properties"] then
+      object["global-properties"] = setmetatable ({}, { __index = function () error ("read removed properties") end })
+    end
     if self.callbacks["object-removed"] then self.callbacks["object-removed"] (self, object) end
     if self.callbacks["objects-changed"] then self.callbacks["objects-changed"] (self) end
   end
@@ -817,7 +820,11 @@ select_source (mic)
 probe_properties["frame-mic.capture-epoch"] = live_epoch
 advance (250)
 assert (status () == "ready")
+link ("speaker", "echo_cancel_sink", "active", "playback")
+links:remove ("playback")
+assert (status () == "ready" and epoch () == live_epoch, "playback changes must not reset capture")
 links:remove ("right")
+assert (epoch () == "pending", "a lost warm link must invalidate the epoch immediately")
 advance (250)
 assert (status () == "pending" and epoch () == "pending", "losing FR invalidates a flowing probe")
 audio.objects[ids[live_source]].outputs = 1
@@ -853,18 +860,20 @@ assert (status () == "fallback" and epoch () == live_epoch,
     "a failed switch with a healthy denoiser must leave the capture route ready")
 
 local capture = "alsa_loopback_stream." .. raw
+local function get_property (self, key) return self.properties[key] end
 local function target (name, protocol, serial)
-  return { properties = { ["node.name"] = name }, get_associated_proxy = function ()
-    return { properties = { ["node.name"] = name, ["object.id"] = ids[name], ["object.serial"] = serial,
+  return { get_property = get_property, properties = { ["node.name"] = name }, get_associated_proxy = function ()
+    return { get_property = get_property, properties = { ["node.name"] = name, ["object.id"] = ids[name], ["object.serial"] = serial,
       ["frame-mic.live-noise.protocol"] = protocol } }
   end }
 end
 local silence = target ("frame_mic_protected_silence")
 local public = target (mic)
 local targets = { [mic] = public, frame_mic_protected_silence = silence }
-local function protected_target (name, initial, explicit, tap)
+local function protected_target (name, initial, explicit, tap, class)
   local event = {
-    props = { ["node.name"] = name, ["media.class"] = "Stream/Input/Audio",
+    get_property = function (self, key) return self.props[key] end,
+    props = { ["node.name"] = name, ["media.class"] = class or "Stream/Input/Audio",
       ["frame-mic.voice-tap"] = tap and "true", ["target.object"] = tap },
     om = { lookup = function (_, interest) return targets[interest[1][3]] end },
     flags = { has_defined_target = explicit },
@@ -877,6 +886,13 @@ end
 local bare = target (raw)
 local live = target (live_source, "2")
 targets[raw], targets[live_source] = bare, live
+do
+  local reset = { properties = setmetatable ({}, { __index = function () error ("empty WpProperties") end }),
+                  get_property = function () error ("inspected a playback target") end }
+  assert (protected_target ("frame-mic-tuner-play", reset, false, nil, "Stream/Output/Audio") == reset)
+  reset.get_property = function () return nil end
+  assert (protected_target (capture, reset) == live, "a reset target must not disrupt the prepared microphone")
+end
 assert (protected_target (capture, live) == live, "the hot path must keep the standard link")
 assert (protected_target (capture, bare) == live, "a rescan must drive the registered DSP instead of silence")
 targets[live_source] = target (live_source, "2", "retired")
