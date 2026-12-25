@@ -1771,7 +1771,7 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
                                 : isFft(mode) && !state.steadyParams.nodeKnown);
     {
         const double headTop = 330;
-        const double headH = 24;
+        const double headH = kNoiseSelect.y - headTop - 8;
         const double titleSize = ui.fit(t.rowNs, kFineLabelSize, 15, kInnerW * 0.45, true);
         const double titleW =
             ui.text(kInnerX, frame_ui::centerBaseline(headTop, headH, titleSize), t.rowNs, titleSize, rgb(kText), true);
@@ -1799,9 +1799,15 @@ void MicPanel::drawFine(const frame_ui::Canvas& ui, const UiText& t, const Panel
         }
         if (!note.empty()) {
             const double room = kInnerW - titleW - 16;
-            const double size = ui.fit(note, 13, 11, room);
-            ui.text(kInnerRight, frame_ui::centerBaseline(headTop, headH, size), ui.ellipsize(note, size, room), size,
-                    rgb(noteColor), false, true);
+            const double size = ui.fit(note, 14, 11, room);
+            const std::string shown = ui.ellipsize(note, size, room);
+            cairo_set_font_face(ui.cr, ui.regular);
+            cairo_set_font_size(ui.cr, size);
+            cairo_text_extents_t ink;
+            cairo_text_extents(ui.cr, shown.c_str(), &ink);
+            // Center the text using its ink bounds, including descenders.
+            const double baseline = headTop + (headH - ink.height) / 2 - ink.y_bearing;
+            ui.text(kInnerRight, baseline, shown, size, rgb(noteColor), false, true);
         }
     }
     drawSelect(ui, kNoiseSelect, known ? noiseModeLabel(mode, t) : t.loading, look(kNoiseSelect), noiseMenuOpen_);
