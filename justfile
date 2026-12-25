@@ -17,3 +17,8 @@ logs ip="" seconds="0":
 [no-exit-message]
 check-clean ip="" baseline="" since="":
     python3 -B scripts/check_clean.py --baseline {{quote(baseline)}} --since={{quote(since)}} -- {{quote(ip)}}
+
+# Run the audio matrix in a prepared ARM64 PipeWire test container.
+[positional-arguments]
+e2e container="frame-channel-lab" *suites:
+    bash scripts/audio-e2e.sh "$@"

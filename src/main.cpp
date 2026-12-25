@@ -44,6 +44,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef FRAME_MIC_AUDIO_LAB
+#include "../tests/audio_lab.h"
+#endif
+
 namespace {
 
 volatile std::sig_atomic_t gStopRequested = 0;
@@ -2687,7 +2691,11 @@ int runOverlay(const Options& options) {
     };
     // 音の頭切れを防ぐ: USB のイヤホン変換などへ、聞こえない音を流し続ける（アプリが動いている間だけ。閉じている間も）
     KeepAwake keepAwake;
+#ifdef FRAME_MIC_AUDIO_LAB
+    LabOverlay vr(panel, voice);
+#else
     VrOverlay vr;
+#endif
     // 新しい版の確認・更新（vendor/frame-updater）。古い版から来て install-args が無いときの既定はオプションなし
     frame_updater::UpdaterConfig updaterConfig;
     updaterConfig.script = updateScriptPath();
@@ -3457,6 +3465,9 @@ int main(int argc, char** argv) {
     // journald でも行ごとにすぐ出るようにする
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
     if (argc == 3 && std::string_view(argv[1]) == "--run-filter-host") return runFilterHost(argv[2]);
+#ifdef FRAME_MIC_AUDIO_LAB
+    if (argc == 2 && std::string_view(argv[1]) == "--voice-lab") return runVoiceLab();
+#endif
     installSignalHandlers();
 
     Options options;

@@ -213,6 +213,8 @@ wpctl settings --save frame-mic.keep-warm false          # 两个应用之间允
 
 ## 开发
 
+准备好 ARM64 音频容器后，运行 `just e2e` 可自动操作面板并检查游戏收音、试音和设备切换。环境要求、分组命令和模拟范围见[音频 E2E 功能矩阵](docs/audio-e2e.md)。
+
 在头显上构建：
 
 ```sh
