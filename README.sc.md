@@ -180,6 +180,8 @@ wpctl settings --save frame-mic.keep-warm false          # 两个应用之间允
 
 先看 `diagnostics/summary.json`，其中汇总了采集时的服务状态、tracker 就绪标记，以及采集窗口内出现过的警告。`diagnostics/events.txt` 保留最近七天系统日志中可读取的最多 2,000 条关键事件。路由验证确认正在录音的流能连到内置麦克风，并经过已选用的自定义滤镜。排查试录时，可以用面板进程 PID 和片段编号串起录音、回放和导出，导出事件里会附上 WAV 文件名。
 
+排查负载高时的断音，先看 `filters.scheduling` 事件里的实际线程优先级。`realtime=0` 表示采样时音频线程以普通调度运行。用 `system/audio-threads.txt` 对比降噪服务与 PipeWire 的线程，再查看 `system/resources/` 中的 CPU 限流、内存压力和 OOM 计数。`journal/audio-memory.txt` 保存可读取的相关内存事件，采集受限时可查看 `manifest.json` 和对应的 `.stderr` 文件。
+
 卸载后，在电脑上运行 `just check-clean`。它与 `just logs` 共用 `temp/steam-frame-ip`，也接受 `just check-clean <新 IP>`。脚本通过 SSH 只读检查安装目录、下载包、源码副本、进程、自启和 systemd 单元，以及 WirePlumber 的磁盘状态、配置和脚本、PipeWire 节点和默认设备。它检查系统和用户服务及 socket 的失败状态、音频栈的状态和重启计数，并使用本机 SteamOS 包数据库核对正在使用的原生音频文件。PulseAudio 兼容服务已经运行时，脚本会查询它的音频端点。退出码 `0` 表示检查范围内通过，`1` 表示发现残留或健康异常，`2` 表示缺少验证证据。
 
 文件扫描遇到权限拒绝时，命令会另开一次 SSH 连接，用头显上的 `sudo` 只读复查这些路径。终端可能再次提示输入 SSH 或 `sudo` 密码。复查仍然无法读取的路径会标为 `UNVERIFIED`。音频检查使用 `steamos` 用户会话。
