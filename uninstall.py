@@ -928,9 +928,14 @@ def collected_paths(home, roots):
         files.update(units / f"{target}.wants" / unit
                      for unit, targets in shared.UNIT_TARGETS.items() for target in targets)
         for directory in (units, runtime / "systemd/user"):
+            dependencies = [*directory.glob("*.wants"), *directory.glob("*.requires")]
             for unit in UNITS:
-                files.update(directory.glob(f"*.wants/{unit}"))
-                files.update(directory.glob(f"*.requires/{unit}"))
+                # Older pathlib drops dangling links when the glob ends in a
+                # literal filename. Check the directory entry without following it.
+                for dependency in dependencies:
+                    link = dependency / unit
+                    if shared.present(link):
+                        files.add(link)
                 files.add(directory / unit)
                 trees.add(directory / (unit + ".d"))
         trees.update({config / shared.APP, data / shared.APP, cache / shared.APP, runtime / f"{shared.APP}-wireplumber"})

@@ -148,15 +148,20 @@ class UninstallTests(unittest.TestCase):
         streams = self.write(self.paths["wp_state"] / "stream-props",
                              "[stream-props]\nAudio/Sink:application.name:Frame Mic Tuner={}\n"
                              "Audio/Sink:application.name:game={}\n")
-        legacy_links = [self.paths[root] / "systemd/user" / shared.LEGACY_FILTER_WANTS
-                        for root in ("config", "runtime")]
+        legacy_links = [self.paths[root] / "systemd/user" / link
+                        for root in ("config", "runtime")
+                        for link in (shared.LEGACY_FILTER_WANTS, f"other.target.requires/{shared.FILTER}")]
         for link in legacy_links:
             link.parent.mkdir(parents=True)
             link.symlink_to(self.paths["config"] / "systemd/user" / shared.FILTER)
+        unrelated_link = legacy_links[-1].with_name("other.service")
+        unrelated_link.symlink_to(self.home / "missing-other.service")
 
         self.run_uninstall()
 
-        self.assertFalse(any(shared.present(link) for link in legacy_links))
+        for link in legacy_links:
+            self.assertFalse(shared.present(link), str(link))
+        self.assertTrue(unrelated_link.is_symlink())
         self.assertEqual(settings.read_text(), "[sm-settings]\nbluetooth.autoswitch=true\n")
         self.assertEqual(streams.read_text(), "[stream-props]\nAudio/Sink:application.name:game={}\n")
         self.assertTrue(self.shared.is_file())
