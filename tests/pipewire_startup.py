@@ -82,6 +82,26 @@ def check_capture(mode, loopback, source="frame_mic_live_noise_source"):
         time.sleep(0.05)
 
 
+def check_tag_recovery(loopback, ports):
+    # The 0.6.5 failure had an unchanged capture node with the LADSPA
+    # midpoint (32767.5) instead of the tag assigned by the host.
+    control = "noise_suppressor_mono:Graph tag"
+
+    def read_tag():
+        node = next(obj for obj in shared.graph() if obj["type"] == "PipeWire:Interface:Node"
+                    and shared.node_props(obj).get("node.name") == "frame_mic_live_noise_capture")
+        params = next(p["params"] for p in node["info"]["params"]["Props"] if control in p.get("params", []))
+        return node["id"], shared.node_props(node)["object.serial"], params[params.index(control) + 1]
+
+    original = read_tag()
+    if not original[2] or original[2] == 32767.5:
+        raise RuntimeError(f"Missing initial live graph tag: {original}")
+    shared.run("pw-cli", "set-param", str(original[0]), "Props", f'{{ params = [ "{control}" 32767.5 ] }}')
+    shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, "3")
+    if check_capture(3, loopback) != ports or read_tag() != original:
+        raise RuntimeError("A reset graph tag must recover without replacing the capture or its links")
+
+
 def test_startup(root, home):
     # Never connect to the user's audio sockets or load their configuration.
     for key in list(os.environ):
@@ -149,7 +169,9 @@ def test_startup(root, home):
                     ports = check_capture(4, loopback)
                     recording = home / f"capture-{attempt}.raw"
                     with running("pw-record", "--target", shared.FRAME_MIC, "--channels", "1", "--raw", recording):
-                        for mode in (3, 4):
+                        if attempt == 0:
+                            check_tag_recovery(loopback, ports)
+                        for mode in ((4,) if attempt == 0 else (3, 4)):
                             shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, str(mode))
                             if check_capture(mode, loopback) != ports:
                                 raise RuntimeError("The switch replaced the live loopback ports")

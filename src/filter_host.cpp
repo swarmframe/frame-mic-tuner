@@ -28,6 +28,7 @@ constexpr char kProbeRetryKey[] = "frame-mic.capture-probe-retry";
 constexpr char kEpochKey[] = "frame-mic.capture-epoch";
 constexpr char kCaptureStatusKey[] = "frame-mic.capture-status";
 constexpr char kLiveInPath[] = "frame-mic.live-noise-in-path";
+constexpr char kGraphControlName[] = "noise_suppressor_mono:Graph tag";
 constexpr char kCompatRequest[] = "frame-mic.compat-prepare";
 constexpr char kCompatSupport[] = "frame-mic.compat-prepare-supported";
 constexpr char kLivePrepareSupport[] = "frame-mic.live-prepare-supported";
@@ -173,7 +174,11 @@ struct CaptureProbe {
     std::map<uint32_t, uint32_t> liveCaptures;
     pw_node* liveCapture = nullptr;
     uint32_t liveCaptureId = PW_ID_ANY;
+    spa_hook liveListener {};
     uint16_t graphTag = 0;
+    std::optional<float> reportedTag;
+    unsigned tagRetryDelay = 0;
+    bool repairingTag = false;
     LiveNoiseRequest liveRequest;
     uint64_t livePublished = 0;
     uint64_t lastDspFrames = 0;
@@ -306,9 +311,33 @@ struct CaptureProbe {
     }
 
     void releaseLiveCapture() {
-        if (liveCapture) pw_proxy_destroy(reinterpret_cast<pw_proxy*>(liveCapture));
+        if (liveCapture) {
+            spa_hook_remove(&liveListener);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(liveCapture));
+        }
         liveCapture = nullptr;
         liveCaptureId = PW_ID_ANY;
+        reportedTag.reset();
+        tagRetryDelay = 0;
+        repairingTag = false;
+    }
+
+    static void readLiveProps(void* data, int, uint32_t param, uint32_t, uint32_t, const spa_pod* pod) {
+        if (param != SPA_PARAM_Props || !pod) return;
+        const auto* params = spa_pod_find_prop(pod, nullptr, SPA_PROP_params);
+        if (!params || !spa_pod_is_struct(&params->value)) return;
+        const spa_pod* item;
+        bool tagValue = false;
+        const auto* first = static_cast<const spa_pod*>(SPA_POD_BODY(&params->value));
+        SPA_POD_FOREACH(first, SPA_POD_BODY_SIZE(&params->value), item) {
+            if (tagValue) {
+                float value;
+                if (spa_pod_get_float(item, &value) == 0) static_cast<CaptureProbe*>(data)->reportedTag = value;
+                return;
+            }
+            const char* key;
+            tagValue = spa_pod_get_string(item, &key) == 0 && std::string_view(key) == kGraphControlName;
+        }
     }
 
     uint16_t tagLiveCapture() {
@@ -325,24 +354,62 @@ struct CaptureProbe {
         liveCapture = static_cast<pw_node*>(pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Node,
             std::min(version, uint32_t{PW_VERSION_NODE}), 0));
         if (!liveCapture) return 0;
-        const float tag = ++graphTag;
+        liveCaptureId = id;
+        ++graphTag;  // The installed filter starts with tag 1. Never reuse it on replacement.
+        static const pw_node_events events = [] {
+            pw_node_events e {};
+            e.version = PW_VERSION_NODE_EVENTS;
+            e.param = readLiveProps;
+            return e;
+        }();
+        uint32_t props[] = {SPA_PARAM_Props};
+        pw_node_add_listener(liveCapture, &liveListener, &events, this);
+        pw_node_subscribe_params(liveCapture, props, 1);
+        writeGraphTag();
+        return graphTag;
+    }
+
+    void writeGraphTag() {
+        tagRetryDelay = 500 / kCheckMs;
         uint8_t buffer[256];
         spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
         spa_pod_frame object, params;
         spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
         spa_pod_builder_prop(&builder, SPA_PROP_params, 0);
         spa_pod_builder_push_struct(&builder, &params);
-        const auto name = std::string("noise_suppressor_mono:") + kLiveNoiseGraphPort;
-        spa_pod_builder_string(&builder, name.c_str());
-        spa_pod_builder_float(&builder, tag);
+        spa_pod_builder_string(&builder, kGraphControlName);
+        spa_pod_builder_float(&builder, graphTag);
         spa_pod_builder_pop(&builder, &params);
         const auto* props = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &object));
-        if (pw_node_set_param(liveCapture, SPA_PARAM_Props, 0, props) < 0) {
-            releaseLiveCapture();
-            return 0;
+        const int result = pw_node_set_param(liveCapture, SPA_PARAM_Props, 0, props);
+        if (result < 0 && !repairingTag)
+            std::fprintf(stderr, "frame-mic-diag level=warning event=filters.tag_write_failed node=%u result=%d\n",
+                         liveCaptureId, result);
+    }
+
+    void verifyGraphTag(bool progressing, bool expected) {
+        if (!liveCapture) return;
+        if (tagRetryDelay) --tagRetryDelay;
+        if (progressing) {
+            if (repairingTag)
+                std::fprintf(stderr, "frame-mic-diag level=notice event=filters.tag_verified node=%u tag=%u\n",
+                             liveCaptureId, graphTag);
+            repairingTag = false;
+            return;
         }
-        liveCaptureId = id;
-        return graphTag;
+        // A successful set_param only queued a write. The filter can still
+        // have its default control on the same node after format negotiation.
+        // Retry the SAME tag, including while a shadow probe drives recovery.
+        // Only a matching DSP heartbeat may clear the stall watchdog.
+        if (tagRetryDelay || !expected) return;
+        // A reset may also lose the Props notification. Reassert once on
+        // a missing heartbeat even if the cached readback still matches.
+        if (reportedTag && *reportedTag == graphTag && dspStallChecks != kStallChecks) return;
+        if (!repairingTag)
+            std::fprintf(stderr, "frame-mic-diag level=warning event=filters.tag_retry node=%u expected=%u observed=%.1f\n",
+                         liveCaptureId, graphTag, reportedTag.value_or(-1));
+        repairingTag = true;
+        writeGraphTag();
     }
 
     void update() {
@@ -368,6 +435,7 @@ struct CaptureProbe {
             // Monitor the selected graph even if its first DSP callback never
             // ran. Probe replacement must not reset this deadline.
             const bool monitorLive = liveInPath.value_or(!captureBypass && LiveNoiseState{current}.available(1));
+            verifyGraphTag(frames != lastDspFrames, liveRequest.value && (monitorLive || compatConnected[0] == 'L'));
             // Dropping the live target is only a recovery attempt. Keep the
             // watchdog armed until the public probe confirms fallback PCM.
             const bool awaitingFallback = dspStallChecks >= kDspBypassChecks && !captureFallbackReady;
@@ -377,6 +445,11 @@ struct CaptureProbe {
                 dspStallChecks = 0;
             }
             lastDspFrames = frames;
+            if (dspStallChecks == kDspBypassChecks)
+                std::fprintf(stderr, "frame-mic-diag level=warning event=filters.heartbeat_missing node=%u "
+                             "captures=%zu tag=%u observed=%.1f active=%d available=%d\n",
+                             liveCaptureId, liveCaptures.size(), graphTag, reportedTag.value_or(-1),
+                             LiveNoiseState{current}.active(), LiveNoiseState{current}.available(1));
             if (dspStallChecks >= kStallChecks) current &= ~(uint64_t{7} << 8);
             if (dspStallChecks >= kDspBypassChecks) current |= kLiveNoiseStalled;
             // Give the tracker a chance to restore the public input before
