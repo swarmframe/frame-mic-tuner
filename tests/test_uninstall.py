@@ -1840,6 +1840,27 @@ with open(sys.argv[1], "r+b") as source:
                 patch.object(shared, "wait_for_graph", side_effect=shared.OperationError("timeout")):
             self.assertEqual(removal.main(), 255)
 
+    def test_manager_connection_is_scoped_to_app_and_removed_with_service(self):
+        self.record_flat_fork_install()
+        entry = self.fake_release(self.home / "upgrade", "manager support")
+        self.assertEqual(self.install_package(entry), 0)
+        unit = self.paths["config"] / "systemd/user" / shared.FILTER
+        remote = "[pipewire-0-manager,pipewire-0]"
+        self.assertIn(f'Environment="PIPEWIRE_REMOTE={remote}"', unit.read_text())
+        with patch.dict(os.environ, {"PIPEWIRE_REMOTE": "pipewire-0"}), \
+                patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            for tool in ("pw-cli", "pw-dump", "pw-metadata", "pw-link", "wpctl"):
+                shared.run(tool, "--help")
+                self.assertEqual(run.call_args.kwargs["env"]["PIPEWIRE_REMOTE"], remote)
+            shared.run("systemctl", "--user", "show-environment")
+            self.assertEqual(run.call_args.kwargs["env"]["PIPEWIRE_REMOTE"], "pipewire-0")
+            self.assertEqual(os.environ["PIPEWIRE_REMOTE"], "pipewire-0")
+        with patch.object(shared, "wait_for_graph", self.check_graph), \
+                patch.object(shared, "graph", return_value=self.native_audio_graph()):
+            self.run_uninstall()
+        for path in (unit, self.binary, self.dropin):
+            self.assertFalse(shared.present(path), str(path))
+
     def test_filter_host_matches_the_running_tracker_capability(self):
         settings = {"props": {"metadata.name": "sm-settings"},
                     "metadata": [{"subject": 0, "key": shared.NOISE_MODE_KEY, "value": 4}]}

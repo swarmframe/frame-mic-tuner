@@ -158,6 +158,8 @@ struct CaptureProbe {
     pw_registry* registry;
     pw_metadata* filters = nullptr;
     uint32_t filtersId = PW_ID_ANY;
+    uint32_t filtersVersion = 0;
+    unsigned metadataTicks = 0;
     spa_hook registryListener {}, metadataListener {}, streamListener {};
     CaptureHealth health;
     CaptureHealth compatHealth;
@@ -234,10 +236,18 @@ struct CaptureProbe {
     }
 
     void bind(uint32_t id, uint32_t version) {
-        filters = static_cast<pw_metadata*>(pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata,
+        auto* next = static_cast<pw_metadata*>(pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata,
             version < PW_VERSION_METADATA ? version : PW_VERSION_METADATA, 0));
-        if (!filters) return;
+        if (!next) return;
+        const bool refresh = filters != nullptr;
+        if (refresh) {
+            spa_hook_remove(&metadataListener);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(filters));
+        }
+        filters = next;
         filtersId = id;
+        filtersVersion = version;
+        metadataTicks = 0;
         static const pw_metadata_events events = {
             PW_VERSION_METADATA_EVENTS,
             [](void* data, uint32_t subject, const char* key, const char*, const char* value) -> int {
@@ -288,6 +298,7 @@ struct CaptureProbe {
             },
         };
         pw_metadata_add_listener(filters, &metadataListener, &events, this);
+        if (refresh) return;
         pw_metadata_set_property(filters, PW_ID_CORE, kCompatSupport, "Spa:String", "1");
         if (switchNoise) pw_metadata_set_property(filters, PW_ID_CORE, kLivePrepareSupport, "Spa:String", "1");
     }
@@ -413,6 +424,14 @@ struct CaptureProbe {
     }
 
     void update() {
+        // PipeWire 1.6.8 can stop forwarding metadata changes to existing
+        // subscribers when a different reader exits during its initial sync.
+        // A new binding receives the current snapshot. Preserve the running
+        // graph, selection and audio probes while that snapshot is in flight.
+        // The independent path needs two snapshots (prepare and handoff)
+        // within the same switch deadline, in addition to DSP warm-up.
+        const unsigned refreshMs = liveInPath.value_or(true) ? 1000 : 200;
+        if (filters && ++metadataTicks >= refreshMs / kCheckMs) bind(filtersId, filtersVersion);
         if (compatRequested != compatConnected) {
             compatHealth.reset();
             compatConnected = compatRequested;

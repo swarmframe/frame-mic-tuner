@@ -7,6 +7,8 @@ BindsTo=pipewire.service wireplumber.service
 
 [Service]
 Type=exec
+# Cover the startup helper and the legacy pipewire -c host as well.
+Environment="PIPEWIRE_REMOTE=[pipewire-0-manager,pipewire-0]"
 Environment="FRAME_MIC_TRACKER_FRAGMENT=@TRACKER_FRAGMENT@"
 ExecStart=:/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --run-filters "@CONFIG_PATH@"
 Restart=on-failure

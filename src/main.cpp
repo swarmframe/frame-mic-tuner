@@ -3452,6 +3452,13 @@ int runFilterHost(const char* configPath);
  * @return 終了コード
  */
 int main(int argc, char** argv) {
+    // SteamOS hides internal mic nodes on the ordinary socket. Select the
+    // manager for the whole app before any PipeWire context or child tool
+    // starts, including launches from Steam, the desktop and the CLI.
+    if (setenv("PIPEWIRE_REMOTE", "[pipewire-0-manager,pipewire-0]", 1) != 0) {
+        std::perror("Frame Mic Tuner: PIPEWIRE_REMOTE");
+        return 1;
+    }
     // journald でも行ごとにすぐ出るようにする
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
     if (argc == 3 && std::string_view(argv[1]) == "--run-filter-host") return runFilterHost(argv[2]);

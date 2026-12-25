@@ -298,7 +298,7 @@ def collect_installation(bundle, roots, state):
     library = HOME / ".local/lib" / APP
     installed = (INSTALL, HOME / ".local/bin" / f"{APP}-uninstall",
                  *(library / name for name in ("frame-mic-denoise.so", "frame-mic-fft-v2.so", "frame-mic-xiphrnn.so",
-                                               "frame-mic-fft-v3.so")))
+                                               "frame-mic-fft-v3.so", "frame-mic-live-noise.so")))
     bundle.command("app/installed-paths.txt", ("ls", "-ld", store / "current", store / "previous", *installed))
     bundle.command("app/installed-checksums.txt", ("sha256sum", *installed), timeout=20)
     bundle.command("app/version.txt", (INSTALL, "--version"))
@@ -347,7 +347,7 @@ def collect(bundle, live_seconds=0):
     bundle.command("system/uptime.txt", ("uptime",))
     bundle.command("system/filesystems.txt", ("df", "-h", HOME, "/tmp"))
     bundle.command("system/audio-processes.txt",
-                   ("ps", "-ww", "-C", f"{APP},pipewire,pipewire-pulse,wireplumber,vrserver,vrdashboard",
+                   ("ps", "-ww", "-C", f"{APP},frame-mic-audio,pipewire,pipewire-pulse,wireplumber,vrserver,vrdashboard",
                     "-o", "pid,ppid,%cpu,%mem,etime,stat,args"))
     bundle.command("system/packages.txt",
                    ("pacman", "-Q", "pipewire", "libpipewire", "pipewire-pulse", "wireplumber", "alsa-lib"))

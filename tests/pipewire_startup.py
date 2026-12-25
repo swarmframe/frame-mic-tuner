@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,15 @@ def check_graph(wp, host_running, loopback):
                  and all(nodes.count(name) == int(host_running) for name in (
                      "frame_mic_protected_silence", "frame_mic_live_noise_source", "frame-mic-tuner-capture-health")))
         if ready and settled:
+            if host_running:
+                clients = [shared.node_props(obj) for obj in objects if obj["type"] == "PipeWire:Interface:Client"
+                           and shared.node_props(obj).get("application.process.binary") == shared.APP]
+                if not clients or any(client.get("pipewire.access") != "unrestricted" for client in clients):
+                    raise RuntimeError("A filter or probe connected without manager access")
+                # Unlike pw-dump, ordinary clients must still be unable to see these sources.
+                visible = subprocess.check_output(["pw-cli", "list-objects", "Node"], text=True)
+                if "frame_mic_live_noise_source" in visible or shared.FRAME_MIC not in visible:
+                    raise RuntimeError("The test session is not hiding internal mic sources")
             shared.run("wpctl", "status", timeout=3)
             return
         settled = ready
@@ -117,11 +127,35 @@ def check_tag_recovery(loopback, ports):
         raise RuntimeError("A reset graph tag must recover without replacing the capture or its links")
 
 
+def interrupt_metadata_reader(wp):
+    # On 1.6.8 an interrupted initial bind can suppress all subsequent
+    # notifications on existing subscriptions to this exported metadata.
+    # Pause only the fixture's WirePlumber to hold the initial pong.
+    wp.send_signal(signal.SIGSTOP)
+    try:
+        with subprocess.Popen(["pw-metadata", "-n", "filters"],
+                              env=dict(os.environ, PIPEWIRE_REMOTE="pipewire-0-manager"),
+                              stdout=subprocess.DEVNULL) as reader:
+            time.sleep(0.25)
+            if reader.poll() is not None:
+                raise RuntimeError("The test reader exited before the interrupted bind")
+            reader.kill()
+            reader.wait(timeout=2)
+        time.sleep(0.15)
+    finally:
+        wp.send_signal(signal.SIGCONT)
+
+
 def check_settings_recovery(root, home, loopback, ports):
     # Each of these real wpctl failures exits with code 0. Reject one read,
     # write and save, then delegate to the actual session for verification.
     wrapper = home / "wpctl"
     wrapper.write_text("""#!/bin/sh
+# The standalone panel/CLI and its children must also use manager access.
+case "$PIPEWIRE_REMOTE" in
+    *pipewire-0-manager*) ;;
+    *) echo "Missing PipeWire manager connection" >&2; exit 1 ;;
+esac
 case "$*" in
     "settings frame-mic.noise-mode") step=read ;;
     "settings frame-mic.noise-mode 3") step=write ;;
@@ -163,9 +197,31 @@ def test_startup(root, home):
     # stereo device with the Frame's smart-filter target properties.
     raw = shared.FRAME_MIC.removeprefix("alsa_loopback_device.")
     loopback = "alsa_loopback_stream." + raw
+    # The upstream default grants unrestricted access on both sockets.
+    # Model SteamOS's split so pw-dump can see a graph that normal clients
+    # cannot link to, including after a filter host restart.
+    (fragment.parent / "85-test-access.conf").write_text("""
+    access.permission-managers = [
+      { name = "test-default" default_permissions = "rwxm"
+        rules = [
+          { matches = [ { steamos.mic_filter = true } { node.name = "@RAW_MIC@" } ]
+            actions = { set-permissions = "-" } }
+        ]
+      }
+    ]
+    access.rules = [
+      { matches = [ { access = "default" application.process.binary = "!pipewire" } ]
+        actions = { update-props = { permission_manager_name = "test-default" } } }
+    ]""".replace("@RAW_MIC@", raw))
     pw = config / "pipewire/pipewire.conf.d"
     pw.mkdir(parents=True)
     (pw / "test.conf").write_text("""
+    context.properties = { module.access = false }
+    context.modules = [
+      { name = libpipewire-module-access args = {
+          access.socket = { pipewire-0 = "default" pipewire-0-manager = "unrestricted" }
+      } }
+    ]
     context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }
     context.objects = [
       { factory = spa-node-factory args = {
@@ -202,7 +258,8 @@ def test_startup(root, home):
             if time.monotonic() >= deadline:
                 raise RuntimeError("PipeWire did not start")
             time.sleep(0.05)
-        with running("pw-loopback", "-i", f"node.name={loopback} node.passive=true target.object={raw}",
+        with running("pw-loopback", "-r", "pipewire-0-manager", "-i",
+                     f"node.name={loopback} node.passive=true target.object={raw}",
                      "-o", f"node.name={shared.FRAME_MIC} media.class=Audio/Source priority.session=2500"), \
                 running("wireplumber") as wp:
             check_graph(wp, False, loopback)
@@ -217,6 +274,7 @@ def test_startup(root, home):
                         if attempt == 0:
                             check_tag_recovery(loopback, ports)
                         else:
+                            interrupt_metadata_reader(wp)
                             check_settings_recovery(root, home, loopback, ports)
                             # Drop one channel without disconnecting the policy peer.
                             out, inp = sorted(ports)[-1]

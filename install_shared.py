@@ -58,10 +58,14 @@ def log(message):
 
 
 def run(*args, check=True, timeout=15):
+    env = {**os.environ, "LC_ALL": "C"}
+    # Install, recovery and uninstall must see the same nodes as the panel.
+    if args[0] == "wpctl" or os.path.basename(args[0]).startswith("pw-"):
+        env["PIPEWIRE_REMOTE"] = "[pipewire-0-manager,pipewire-0]"
     try:
         result = subprocess.run(args, text=True, errors="replace", capture_output=True,
                                 stdin=subprocess.DEVNULL, timeout=timeout,
-                                env={**os.environ, "LC_ALL": "C"})
+                                env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise OperationError(f"{shlex.join(args)}: {exc}") from exc
     if check and result.returncode:
