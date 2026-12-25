@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 (2026-12-26)
+
+No new features in this update. This release focuses on reducing background hum from fans and motors when you use the built-in mic.
+
 ## 0.7.0 (2026-12-25)
 
 - **Adjust your mic while you play.** In **Advanced Mode**, you can now change **Echo cancel** and **Auto gain** while a game is using your Steam Frame’s built-in mic.
