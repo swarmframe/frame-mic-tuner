@@ -88,6 +88,8 @@ int main(int argc, char** argv) {
         recorded.back() = 20000;
         const auto* api = processor ? processor() : nullptr;
         unsigned recordingDelay = 0;
+        ok &= check(api && !api->create(directory, 2, 48000, 23, 500, 20, &recordingDelay),
+                    "Recording must never create a private SteamOS RNN");
         void* recordingDsp = api ? api->create(directory, 4, 48000, 23, 500, 20, &recordingDelay) : nullptr;
         ok &= check(recordingDsp && recordingDelay == 0 &&
                         api->process(recordingDsp, recorded.data(), recorded.data(), recorded.size()) &&
@@ -345,7 +347,8 @@ int main(int argc, char** argv) {
     select(xiph.value, &advancedFrames);
     ok &= check(advancedFrames - processedFrames == input.size(), "The DSP heartbeat did not track the active instance");
 
-    if (!apply(xiph).available(2)) {
+    ok &= check(!apply(xiph).available(2), "SteamOS RNN must use the native source");
+    {
         const auto missing = LiveNoiseRequest::make(2, 6);
         apply(missing);
         run(1);

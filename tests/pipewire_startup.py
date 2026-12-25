@@ -98,6 +98,8 @@ def check_capture(mode, loopback, source="frame_mic_live_noise_source"):
                      if source == "frame_mic_live_noise_source"
                      else str(metadata.get("frame-mic.capture-epoch", "")).startswith(f"{mode}/"))
         if metadata.get("frame-mic.capture-status") == "ready" and confirmed and stereo:
+            if source == "ns_source" and (request & 7 == 2 or metadata.get("frame-mic.live-noise-in-path")):
+                raise RuntimeError("SteamOS RNN must run on the native capture path only")
             return ports
         if time.monotonic() >= deadline:
             probe = next((shared.node_props(obj) for obj in objects
@@ -193,7 +195,7 @@ def test_startup(root, home):
     policy = root / "contrib/wireplumber"
     fragment.write_text((policy / fragment.name).read_text().replace("@POLICY_ID@", "a" * 32)
                         .replace('"@SCRIPT_PATH@"', json.dumps(str(policy / "frame-mic-tracker.lua"))))
-    # Give the tracker a stock filter for metadata readback and a silent
+    # Give the tracker a stock filter for metadata readback and a test-tone
     # stereo device with the Frame's smart-filter target properties.
     raw = shared.FRAME_MIC.removeprefix("alsa_loopback_device.")
     loopback = "alsa_loopback_stream." + raw
@@ -221,6 +223,30 @@ def test_startup(root, home):
       { name = libpipewire-module-access args = {
           access.socket = { pipewire-0 = "default" pipewire-0-manager = "unrestricted" }
       } }
+      # Stand in for the SteamOS DSP without loading a second LADSPA instance.
+      { name = libpipewire-module-filter-chain args = {
+          filter.graph = {
+              nodes = [
+                  { type = builtin name = mono label = copy }
+                  { type = builtin name = left label = copy }
+                  { type = builtin name = right label = copy }
+              ]
+              links = [
+                  { output = "mono:Out" input = "left:In" }
+                  { output = "mono:Out" input = "right:In" }
+              ]
+              inputs = [ "mono:In" ]
+              outputs = [ "left:Out" "right:Out" ]
+          }
+          capture.props = { node.name = ns_capture node.passive = true audio.position = [ MONO ] }
+          playback.props = {
+              node.name = ns_source media.class = Audio/Source audio.position = [ FL FR ]
+              steamos.mic_filter = true filter.smart = true filter.smart.disabled = true
+              filter.smart.name = filter-chain-ns
+              filter.smart.target = { media.class = Audio/Source alsa.card_name = "SM8250 LPASS"
+                                      device.profile.description = "Mic" }
+          }
+      } }
     ]
     context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }
     context.objects = [
@@ -237,7 +263,7 @@ def test_startup(root, home):
           factory.name = audiotestsrc node.name = @RAW_MIC@ media.class = Audio/Source
           audio.position = [ FL FR ] audio.channels = 2 audio.rate = 48000
           node.group = mic-test-clock node.driver = false node.force-quantum = 480
-          node.param.Props = { live = false volume = 0.0 }
+          node.param.Props = { live = false volume = 0.15 }
           alsa.card_name = "SM8250 LPASS" device.profile.description = "Mic"
       } }
     ]""".replace("@RAW_MIC@", raw))
@@ -285,6 +311,21 @@ def test_startup(root, home):
                             fixture_setting(shared.NOISE_MODE_KEY, str(mode))
                             if check_capture(mode, loopback) != ports:
                                 raise RuntimeError("The switch replaced the live loopback ports")
+                        subprocess.run([root / "frame-mic-tuner", "--set-ns", "on"], check=True, timeout=12)
+                        if "Saved: 2" not in fixture_setting(shared.NOISE_MODE_KEY):
+                            raise RuntimeError("Native RNN route was not confirmed and saved")
+                        check_capture(2, loopback, "ns_source")
+                        # Read only fresh samples from the existing consumer. A
+                        # progressing frame counter alone also accepts all-zero PCM.
+                        with recording.open("rb") as pcm:
+                            pcm.seek(0, os.SEEK_END)
+                            time.sleep(0.4)
+                            if not any(pcm.read()[8192:]):
+                                raise RuntimeError("No audible samples on the native RNN route")
+                        subprocess.run([root / "frame-mic-tuner", "--set-ns", "off"], check=True, timeout=12)
+                        check_capture(1, loopback)
+                        fixture_setting(shared.NOISE_MODE_KEY, "4")
+                        check_capture(4, loopback)
                     if recording.stat().st_size < 4800:
                         raise RuntimeError("No sustained PCM during the switch")
                     if attempt == 0:

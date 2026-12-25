@@ -46,8 +46,8 @@ constexpr size_t voiceWarmFrames(NoiseMode mode) {
     return kVoiceRate / 4;
 }
 
-constexpr bool sharedCaptureCoversPress(double matchedAt, double pressedAt, bool fallback) {
-    return pressedAt <= 0.0 || matchedAt <= pressedAt || fallback;
+constexpr bool sharedCaptureCoversPress(double matchedAt, double pressedAt, bool allowLaterMatch) {
+    return pressedAt <= 0.0 || matchedAt <= pressedAt || allowLaterMatch;
 }
 
 static_assert(!sharedCaptureCoversPress(2.0, 1.0, false));
@@ -1046,7 +1046,9 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
 
     pw_thread_loop_lock(loop_);
     const std::string noTarget;
-    updateRecordingTap(prepareEarly && !onDemand ? settings.voiceTapSource : noTarget, now);
+    // SteamOS owns the RNN instance. Its processed stream is the only valid recording source.
+    const bool allowTap = requested && *requested != NoiseMode::Valve;
+    updateRecordingTap(allowTap && prepareEarly && !onDemand ? settings.voiceTapSource : noTarget, now);
     if (policyChanged) destroyStandbyRecording();
     captureOnDemand_ = onDemand;
     // Even a connected, inactive stream can trigger a Bluetooth profile change.
@@ -1066,9 +1068,9 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
     // Keep the tap processor for a pending press that predates the shared DSP match.
     const auto ready = captureReady(requested.value_or(settings.noiseMode()), now, pressedAt);
     const bool sharedReady = ready && settings.readyForVoiceCheck();
-    const bool early = !sharedReady && requested && tapReady(settings.voiceTapSource, now);
+    const bool early = allowTap && !sharedReady && tapReady(settings.voiceTapSource, now);
     const auto historyEnd = tapPreroll_ ? tapPreroll_->end() : 0;
-    const bool prepareCandidate = !sharedReady && requested && tapPreroll_ && tapSource_ == settings.voiceTapSource;
+    const bool prepareCandidate = allowTap && !sharedReady && tapPreroll_ && tapSource_ == settings.voiceTapSource;
     if (ready) nextRecordPrepare_ = now + 1.0;
     if (auto* stream = captureStream_.load(std::memory_order_relaxed)) {
         const auto state = pw_stream_get_state(stream, nullptr);
@@ -1188,7 +1190,8 @@ std::optional<NoiseMode> VoiceCheck::captureReady(NoiseMode mode, double now, do
         captureMatchBuffers_ = buffers;
         captureMatchAt_ = monotonicSeconds();
     }
-    if (buffers == captureMatchBuffers_ || !sharedCaptureCoversPress(captureMatchAt_, pressedAt, *actual != mode))
+    if (buffers == captureMatchBuffers_ ||
+        !sharedCaptureCoversPress(captureMatchAt_, pressedAt, *actual != mode || mode == NoiseMode::Valve))
         return std::nullopt;
     return actual;
 }
@@ -1273,14 +1276,14 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     const bool sharedReady = settings.readyForVoiceCheck() &&
         (captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load() : actual.has_value());
     bool early = false;
-    if (!cancelled && !sharedReady && !captureOnDemand_ && requested && tapReady(settings.voiceTapSource, recordProgressAt_)) {
+    if (!cancelled && !sharedReady && !captureOnDemand_ && requested && *requested != NoiseMode::Valve &&
+        tapReady(settings.voiceTapSource, recordProgressAt_)) {
         setRecordingNoise(pending_, settings, *requested, profile);
         early = *requested == NoiseMode::Off || (earlyRecording_ && earlyRecording_->matches(pending_));
     }
-    if (fallback) {
-        setRecordingNoise(pending_, settings, *actual);
-        pressedAt = std::max(pressedAt, captureMatchAt_);
-    }
+    if (fallback) setRecordingNoise(pending_, settings, *actual);
+    // Never rewind across a source handoff into samples from the previous denoiser.
+    if (fallback || actual == NoiseMode::Valve) pressedAt = std::max(pressedAt, captureMatchAt_);
     if (!cancelled && sharedReady && !captureOnDemand_) {
         const spa_dict_item props[] = {{"frame-mic.voice-standby", "false"}};
         const spa_dict dict = SPA_DICT_INIT_ARRAY(props);

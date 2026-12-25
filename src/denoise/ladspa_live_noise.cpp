@@ -43,8 +43,8 @@ enum Port : unsigned long {
 };
 
 struct FilterLibrary { const char* name; const char* label; };
+// SteamOS RNN runs on the native ns_source route, never in a private plugin instance.
 constexpr FilterLibrary filters[] = {
-    {"/usr/lib/ladspa/audiofilter.so", "noise_suppressor_mono"},
     {"frame-mic-denoise.so", "frame_mic_denoise"},
     {"frame-mic-fft-v2.so", "frame_mic_fft_v2"},
     {"frame-mic-xiphrnn.so", "frame_mic_xiphrnn"},
@@ -231,7 +231,7 @@ struct Switcher {
         for (size_t i = 0; i < paths.size(); ++i) {
             const auto& path = paths[i];
             // Bare names are resolved by the runtime loader.
-            if (path.find('/') == std::string::npos || access(path.c_str(), R_OK) == 0) mask |= 1U << (i + kValve);
+            if (path.find('/') == std::string::npos || access(path.c_str(), R_OK) == 0) mask |= 1U << (i + kLegacy);
         }
         available.store(mask, std::memory_order_release);
     }
@@ -242,7 +242,7 @@ struct Switcher {
     }
 
     int backupMode() const {
-        for (const int mode : {kFftV2, kLegacy, kXiph, kValve, kExperimental}) {
+        for (const int mode : {kFftV2, kLegacy, kXiph, kExperimental}) {
             if (has(mode) && !(failedBackups & (1U << mode))) return mode;
         }
         return 0;
@@ -274,10 +274,10 @@ struct Switcher {
                 present = true;
             }
         }
-        if (mode <= kOff || present || !spare || prepareFailure.load(std::memory_order_relaxed) == loading) return;
+        if (mode < kLegacy || mode > kExperimental || present || !spare || prepareFailure.load(std::memory_order_relaxed) == loading) return;
         try {
             auto prepared = std::make_unique<Algorithm>(rate);
-            if (prepared->load(filters[mode - kValve], rate)) {
+            if (prepared->load(filters[mode - kLegacy], rate)) {
                 if (prepareRequest.load(std::memory_order_acquire) == loading) {
                     spare->mode = mode;
                     spare->algorithm = std::move(prepared);
@@ -317,7 +317,7 @@ struct Switcher {
     }
 
     void releaseUnused() {
-        for (int mode = kValve; mode <= kExperimental; ++mode) {
+        for (int mode = kLegacy; mode <= kExperimental; ++mode) {
             if (!inUse[mode] || mode == current || mode == candidate || mode == standby) continue;
             auto* slot = inUse[mode];
             inUse[mode] = nullptr;
@@ -617,10 +617,10 @@ extern "C" __attribute__((visibility("default"))) const LADSPA_Descriptor* ladsp
 extern "C" __attribute__((visibility("default"))) const RecordedNoiseProcessor* frame_mic_recorded_noise_processor_v1() {
     static const RecordedNoiseProcessor processor = {
         [](const char* directory, int mode, unsigned rate, float vad, float grace, float strength, unsigned* latency) -> void* {
-            if (mode < kOff || mode > kExperimental || rate < 8000 || rate > 384000 || !latency) return nullptr;
+            if (mode < kOff || mode == kValve || mode > kExperimental || rate < 8000 || rate > 384000 || !latency) return nullptr;
             try {
                 auto algorithm = std::make_unique<Algorithm>(rate);
-                if (mode != kOff && !algorithm->load(filters[mode - kValve], rate, directory)) return nullptr;
+                if (mode != kOff && !algorithm->load(filters[mode - kLegacy], rate, directory)) return nullptr;
                 if (algorithm->vad != kNoPort) algorithm->controls[algorithm->vad] = std::clamp(vad, 0.0f, 100.0f);
                 if (algorithm->grace != kNoPort) algorithm->controls[algorithm->grace] = std::clamp(grace, 0.0f, 2000.0f);
                 if (algorithm->strength != kNoPort) algorithm->controls[algorithm->strength] = std::clamp(strength, 0.0f, 40.0f);

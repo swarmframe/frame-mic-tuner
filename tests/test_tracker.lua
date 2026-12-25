@@ -875,6 +875,32 @@ targets.frame_mic_protected_silence = silence
 targets[live_source] = live
 local external = target ("external-mic")
 assert (protected_target ("external-game", external, true) == external, "preserve an explicit external target")
+assert (protected_target ("eq_capture", external) == bare, "stock EQ must not pick a Bluetooth microphone")
+-- Without a staging probe, e.g. during startup, a rescan can offer the
+-- unfiltered microphone even though SteamOS RNN is available.
+links:remove ("live-switch-game")
+streams:remove (ids["live-switch-game"])
+audio:remove (ids["live-switch-game"])
+targets.ns_source = target ("ns_source")
+targets.eq_source = target ("eq_source")
+targets.frame_mic_ec_source = target ("frame_mic_ec_source")
+set ("frame-mic.auto-gain", false)
+set ("frame-mic.echo-cancel", true)
+stores.filters[0]["frame-mic.compat-prepare-supported"] = nil
+set ("frame-mic.noise-mode", 2)
+assert (enabled ("ns_source") and not enabled (live_source) and (live_request () & 7) ~= 2)
+assert (protected_target (capture, bare) == targets.ns_source, "stock RNN must take over from protected silence")
+assert (protected_target ("ns_capture", bare) == targets.frame_mic_ec_source,
+    "native RNN must use the separate echo canceller when auto gain is off")
+assert (protected_target ("frame_mic_ec_capture", bare) == targets.eq_source,
+    "the echo canceller must keep the stock EQ upstream")
+set ("frame-mic.echo-cancel", false)
+assert (protected_target ("ns_capture", bare) == targets.eq_source)
+set ("frame-mic.auto-gain", true)
+set ("frame-mic.noise-mode", 6)
+targets.ns_source, targets.eq_source, targets.frame_mic_ec_source = nil, nil, nil
+live_active (5)
+add_node ("live-switch-game", "Stream/Input/Audio", nil, false, mic)
 audio.objects[ids["live-switch-game"]].state = "running"
 link (mic, "live-switch-game")
 stores.filters[0]["frame-mic.compat-prepare-supported"] = "1"

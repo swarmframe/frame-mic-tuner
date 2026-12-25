@@ -728,7 +728,7 @@ void MicWorker::run() {
         lock.unlock();
         std::fprintf(stderr, "[ノイズ除去] ノード %d に保存した値をかけます（%.0f%% / %.0fms）\n", nodeId, vad, grace);
         const bool ok = isLiveOutput(output, fresh.devices) && writeNsParams(nodeId, vad, grace);
-        const NsParams readback = ok ? readNsParams(fresh.liveNoise) : params;
+        const NsParams readback = ok ? readNsParams(fresh.usesLiveNsControls()) : params;
         lock.lock();
         if (ok && readback.nodeKnown && readback.nodeId == nodeId) {
             appliedNodeId_ = nodeId;
@@ -772,7 +772,7 @@ void MicWorker::run() {
             const bool refreshSteady = command.finalParams || steadyNodeChanged || !before.steadyParams.nodeKnown;
             lock.unlock();
             int nodeId = before.nsParams.nodeId;
-            if (isNsParams && (command.finalParams || !before.nsParams.nodeKnown)) nodeId = readNsParams(before.liveNoise).nodeId;
+            if (isNsParams && (command.finalParams || !before.nsParams.nodeKnown)) nodeId = readNsParams(before.usesLiveNsControls()).nodeId;
             SteadyParams steadyTarget;
             if (isSteadyDb) steadyTarget = refreshSteady ? readSteadyParams(before.noiseMode(), before.liveNoise) : before.steadyParams;
 
@@ -879,7 +879,7 @@ void MicWorker::run() {
                     continue;
                 }
                 if (command.withNsParams) {
-                    const NsParams now = readNsParams(before.liveNoise);
+                    const NsParams now = readNsParams(before.usesLiveNsControls());
                     if (now.nodeKnown) {
                         if (!needNsWrite(now, command.vad, command.grace, skip, hidden)) {
                             appliedNode = now.nodeId;
@@ -950,7 +950,7 @@ void MicWorker::run() {
             if (isNsParams) {
                 // 強さを変えたときは、その値だけ読み直す（バーを動かしている間に重いものを読まない）
                 fresh = before;
-                fresh.nsParams = readNsParams(before.liveNoise);
+                fresh.nsParams = readNsParams(before.usesLiveNsControls());
             } else if (isSteadyDb) {
                 fresh = before;
                 fresh.steadyParams = readSteadyParams(before.noiseMode(), before.liveNoise);
@@ -1166,8 +1166,9 @@ void MicWorker::run() {
         }
         if (applyPending && now >= nextApplyTry) {
             const bool live = state_.liveNoise;
+            const bool liveNs = state_.usesLiveNsControls();
             lock.unlock();
-            NsParams params = nsPending ? readNsParams(live) : NsParams();
+            NsParams params = nsPending ? readNsParams(liveNs) : NsParams();
             SteadyParams steadyParams = steadyPending ? readSteadyParams(mode, live) : SteadyParams();
             lock.lock();
             if (nsPending) {

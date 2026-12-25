@@ -285,7 +285,9 @@ struct NoiseGraph {
     bool probeLinked = false;
     bool voiceStandby = false;
     bool livePath = false;
+    bool nativeRnnPath = false;
     bool liveCapable = false;
+    bool nativeRnn = false;
     bool liveFilterAvailable = false;
     bool captureProtected = false;
     bool liveSwitching = false;
@@ -507,6 +509,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         const std::vector<Link> upstream {{&nodes.at(begin->second), true, false}};
         const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation);
         graph.livePath = path && path->liveNoise;
+        graph.nativeRnnPath = path && !path->liveNoise && path->noise == NoiseMode::Valve;
         const auto probe = inputs.find(flowingProbe);
         if (path && probe != inputs.end() && completeChannels(probe->second, false)) {
             graph.probeLinked = std::all_of(probe->second.begin(), probe->second.end(), [&](const Link& link) {
@@ -544,6 +547,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     bool liveNode = false;
     bool liveCapture = false;
     bool liveCapable = false;
+    bool nativeRnn = false;
     bool captureProtected = false;
     for (const JsonValue& object : root.items) {
         const JsonValue* id = object.get("id");
@@ -587,6 +591,8 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
             const JsonValue* preflight = props ? props->get("frame-mic.capture-preflight") : nullptr;
             preparesCapture |= preflight && (preflight->boolean || preflight->text == "true");
             const JsonValue* protection = props ? props->get("frame-mic.capture-protected") : nullptr;
+            const JsonValue* native = props ? props->get("frame-mic.native-rnn") : nullptr;
+            nativeRnn |= native && (native->boolean || native->text == "true");
             captureProtected |= protection && (protection->boolean || protection->text == "true");
         }
         if (type->text != "PipeWire:Interface:Node" || !info) continue;
@@ -660,6 +666,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     graph.liveNoise = liveNoise;
     graph.liveRequest = liveRequest;
     graph.captureProtected = captureProtected;
+    graph.nativeRnn = nativeRnn;
     graph.liveCapable = captureProtected || liveCapable || liveNoise.available(static_cast<int>(NoiseMode::Off));
     graph.liveFilterAvailable = liveNode && liveCapture &&
         (liveCapable || (!captureProtected && liveNoise.available(static_cast<int>(NoiseMode::Off))));
@@ -1031,12 +1038,16 @@ MicState readMicState(bool withAutostart) {
 
     if (state.hasNoiseSelector) {
         const NoiseGraph graph = readNoiseGraph(state.noiseMode());
-        if (checksNoiseRoute(state.noiseMode()) && state.noiseRoute != NoiseRoute::Deferred) state.noiseRoute = graph.route;
+        state.nativeRnn = graph.nativeRnn;
+        if ((checksNoiseRoute(state.noiseMode()) || (state.nativeRnn && state.noiseMode() == NoiseMode::Valve)) &&
+            state.noiseRoute != NoiseRoute::Deferred) state.noiseRoute = graph.route;
         state.liveNoise = graph.liveCapable;
         state.liveNoiseProtected = graph.captureProtected;
         state.liveNoiseSwitching = graph.liveSwitching;
         state.voiceTapSource = graph.voiceTapSource;
-        if (graph.liveNoise.active()) state.activeLiveNoise = static_cast<NoiseMode>(graph.liveNoise.active());
+        if (graph.nativeRnnPath) state.activeLiveNoise = NoiseMode::Valve;
+        else if (graph.livePath && graph.liveNoise.active())
+            state.activeLiveNoise = static_cast<NoiseMode>(graph.liveNoise.active());
         state.captureWarmRequired = !graph.readable || graph.warmRequired;
         state.captureWarmReady = graph.warmReady;
         if (graph.voiceStandby) {
@@ -1044,7 +1055,7 @@ MicState readMicState(bool withAutostart) {
             state.inUse = state.linksKnown && !state.users.empty();
         }
     }
-    state.nsParams = readNsParams(state.liveNoise);
+    state.nsParams = readNsParams(state.usesLiveNsControls());
     if (state.noiseMode() != NoiseMode::XiphRnn) {
         state.steadyParams = readSteadyParams(state.noiseMode(), state.liveNoise);
     }
@@ -1094,7 +1105,7 @@ bool sameMicState(const MicState& a, const MicState& b) {
            a.noiseModeMax == b.noiseModeMax && a.noiseTrialMax == b.noiseTrialMax &&
            a.noiseRoute == b.noiseRoute && a.pendingNoiseOutput == b.pendingNoiseOutput &&
            a.captureWarmRequired == b.captureWarmRequired && a.captureWarmReady == b.captureWarmReady &&
-           a.liveNoise == b.liveNoise && a.liveNoiseProtected == b.liveNoiseProtected &&
+           a.liveNoise == b.liveNoise && a.nativeRnn == b.nativeRnn && a.liveNoiseProtected == b.liveNoiseProtected &&
            a.liveNoiseSwitching == b.liveNoiseSwitching && a.activeLiveNoise == b.activeLiveNoise &&
            a.voiceTapSource == b.voiceTapSource &&
            a.linksKnown == b.linksKnown && a.inUse == b.inUse && a.muteKnown == b.muteKnown &&
@@ -1504,9 +1515,12 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
         : isFft(mode) ? MicError::WriteFftUnavailable : MicError::WriteNs;
     const auto previous = readNoiseSelection();
     if (!previous) return MicError::WriteNs;
+    const bool native = mode == NoiseMode::Valve && initial.nativeRnn;
     if (onlyIfChanged && previous->current == selection && previous->saved == selection &&
-        ((!initial.captureProtected && !initial.liveRequest.value) ||
-         (initial.liveNoise.applied(initial.liveRequest) && initial.livePath) ||
+        ((native && initial.nativeRnnPath && (!initial.warmRequired || initial.warmReady)) ||
+         (!initial.captureProtected && !initial.liveRequest.value) ||
+         (!native && initial.livePath && initial.liveRequest.mode() == selection &&
+          initial.liveNoise.applied(initial.liveRequest)) ||
          (!initial.warmRequired && initial.frameRecorders.empty()))) return MicError::None;
     using namespace std::chrono;
     const auto saveIfCurrent = [&] {
@@ -1524,19 +1538,24 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
             const auto deadline = steady_clock::now() + seconds(4);
             do {
                 if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
-                const auto live = readLiveNoiseState();
+                const auto live = native ? LiveNoiseState{} : readLiveNoiseState();
                 if (!live.value || live.active() == selection || live.failed() == selection) {
                     const auto graph = readNoiseGraph(mode);
+                    // The shared filter is parked while the native DSP feeds the public loopback.
+                    if (native && graph.nativeRnnPath && (!graph.warmRequired || graph.warmReady) &&
+                        saveIfCurrent()) return MicError::None;
                     if (graph.readable && !graph.liveFilterAvailable &&
                         (graph.route == NoiseRoute::Active || graph.route == NoiseRoute::Prepared) &&
                         (!graph.warmRequired || graph.warmReady) && saveIfCurrent()) return MicError::None;
                     const bool sameRequest = graph.liveRequest.mode() == selection &&
                         graph.liveRequest.generation() == graph.liveNoise.generation() &&
-                        (previous->current == selection || graph.liveRequest.value != initial.liveRequest.value);
+                        (initial.nativeRnnPath || previous->current == selection ||
+                         graph.liveRequest.value != initial.liveRequest.value);
                     const bool legacy = !initial.captureProtected && !graph.captureProtected &&
                         !graph.liveRequest.value && !initial.liveRequest.value;
                     if ((sameRequest || legacy) && graph.liveNoise.failed() == selection) break;
-                    if ((sameRequest || legacy) && graph.liveNoise.active() == selection && graph.livePath) {
+                    if (!native && (sameRequest || legacy) && graph.liveNoise.active() == selection && graph.livePath &&
+                        (!initial.nativeRnnPath || !graph.warmRequired || graph.warmReady)) {
                         // The shared source is already on the selected DSP. A
                         // reconnecting recorder or a save error cannot undo it.
                         if (saveIfCurrent()) return MicError::None;

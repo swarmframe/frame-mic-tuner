@@ -184,6 +184,8 @@ struct MicState {
     bool captureWarmRequired = false;
     bool captureWarmReady = false;
     bool liveNoise = false;
+    bool nativeRnn = false;  ///< Tracker owns the SteamOS RNN route even with the shared filter installed.
+    bool usesLiveNsControls() const { return liveNoise && !nativeRnn; }
     bool liveNoiseProtected = false;
     bool liveNoiseSwitching = false;
     std::optional<NoiseMode> activeLiveNoise;

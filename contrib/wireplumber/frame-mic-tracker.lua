@@ -61,6 +61,10 @@ local DEFERRED_KEY = "frame-mic.noise-deferred"
 local FFT_LEGACY = 3
 local valve_noise = { ns_source = true, dsp_source = true }
 local selected_ns, policy_noise, live_pair, live_source_generation
+local selected_ec
+local bypass_echo = false
+local echo_enabled
+local OWN_EC_SOURCE = "frame_mic_ec_source"
 local tracker_ready = false
 local bypass_filters = false
 local COMPAT_REQUEST = "frame-mic.compat-prepare"
@@ -68,6 +72,7 @@ local COMPAT_SUPPORT = "frame-mic.compat-prepare-supported"
 local COMPAT_PROBE = "frame-mic-tuner-compat-health"
 local LIVE_PREPARE_SUPPORT = "frame-mic.live-prepare-supported"
 local COMPAT_VALVE = { source = "ns_source", capture = "ns_capture" }
+local SHARED_FILTER = { source = LIVE_SOURCE, capture = LIVE_CAPTURE }
 local compat_stage, compat_route
 local compat_generation, compat_retry_at = 0, 0
 local function noise_mode ()
@@ -92,6 +97,13 @@ SimpleEventHook {
     local name = props ["node.name"]
     local target_props = target and target.properties
     local target_name = target_props and target_props ["node.name"]
+    -- Removing a smart filter from the chain during handoff can make the
+    -- stock EQ follow the highest-priority Bluetooth/USB source instead.
+    if name == "eq_capture" then
+      flags.can_passthrough = false
+      event:set_data ("target", om:lookup { type = "SiLinkable", Constraint { "node.name", "=", BUILTIN_SOURCE } })
+      return
+    end
     if name == "frame-mic-tuner-record-tap" and props ["frame-mic.voice-tap"] == "true" then
       local input = props ["target.object"]
       if input == BUILTIN_SOURCE or input == "eq_source" or input == "echo_cancel_source" or
@@ -126,6 +138,28 @@ SimpleEventHook {
         flags.can_passthrough = false
         event:set_data ("target", input)
         return
+      end
+    end
+    -- Cold starts and echo policy changes have no staged target. The stock
+    -- smart filter may not be the one WirePlumber chose for the loopback.
+    if policy_noise == 2 and not bypass_filters then
+      local input
+      if name == BUILTIN_CAPTURE_LOOPBACK and not valve_noise[target_name] then
+        input = COMPAT_VALVE.source
+      elseif name == "frame_mic_ec_capture" and selected_ec then
+        -- With the shared source parked, smart ordering can skip the EQ.
+        input = "eq_source"
+      elseif name == COMPAT_VALVE.capture then
+        input = echo_enabled and not bypass_echo and (selected_ec and OWN_EC_SOURCE or "echo_cancel_source")
+            or "eq_source"
+      end
+      if input then
+        local candidate = om:lookup { type = "SiLinkable", Constraint { "node.name", "=", input } }
+        if candidate then
+          flags.can_passthrough = false
+          event:set_data ("target", candidate)
+          return
+        end
       end
     end
     if name ~= BUILTIN_CAPTURE_LOOPBACK then
@@ -176,7 +210,6 @@ SimpleEventHook {
   end,
 }:register ()
 -- 自動音量調整なしのエコー除去のノードと、マイク側の smart filter の名前（同じファイル）
-local OWN_EC_SOURCE = "frame_mic_ec_source"
 local OWN_EC_SINK = "frame_mic_ec_sink"
 local OWN_EC_PLAYBACK = "frame_mic_ec_filter_chain_playback"
 local OWN_EC_NODES = { OWN_EC_SOURCE, OWN_EC_SINK, "frame_mic_ec_capture", OWN_EC_PLAYBACK }
@@ -225,17 +258,14 @@ local stalled_checks = 0
 local muted_checks = 0
 local muted_retry = false
 local muted_loopback
-local bypass_echo = false
 local ec_pair = nil
 local ec_fallback = false
 local noise_pair = nil
 local noise_fallback = false
 local trial_mode, trial_base, trial_generation, applied_trial = 0, 0, 0, 0
 local frame_recorders = {}
-local selected_ec
-local live_request_metadata
+local live_request_metadata, live_request_pair
 local requested_noise, requested_echo
-local echo_enabled
 local echo_deferred = false
 local missing_ec_node, missing_noise_node
 local diagnosed_route
@@ -662,26 +692,29 @@ local function recording_routes (defaults)
       health_probe.partial_live_link = link.serial
     end
   end
-  local old_capture = public_input and (ns_modes[public_input] or public_input == "ns_source" or public_input == "dsp_source")
+  local old_capture = public_input and (ns_modes[public_input] or public_input == LIVE_SOURCE or
+      public_input == "ns_source" or public_input == "dsp_source")
       and capture_for_source (public_input)
   local upstream = old_capture and active_source (old_capture) or not old_capture and public_input
   local on_public = compat_stage and public_input == compat_stage.source
   local compat_input = compat_probe and inputs[compat_probe.id]
   local prepared = compat_stage and compat_probe and compat_probe.epoch == compat_stage.epoch and
       compat_probe.status == "flowing" and compat_input and connected_recordings (compat_stage.source, true, { compat_input })
-  if prepared and compat_stage.live_pair then
+  if prepared and not compat_stage.live_pair then
+    prepared = active_source (compat_stage.capture) == compat_stage.upstream
+  end
+  if prepared and compat_stage.source == LIVE_SOURCE then
     local metadata = find_metadata ("filters")
     local request = live_metadata_int (metadata, LIVE_REQUEST)
     local live_state = live_metadata_int (metadata, LIVE_STATE)
     local echo_stage = echo_enabled and not bypass_echo and (selected_ec and OWN_EC_SOURCE or valve_echo)
     local active = (live_state >> 8) & 7
-    local applied = request > 0 and (request & 7) == requested_noise and (request >> 3) == (live_state >> 16) and
-        active == requested_noise and ((live_state >> 12) & 7) ~= requested_noise
-    prepared = (applied or (compat_stage.committed and active ~= 0)) and
+    local mode = compat_stage.mode or requested_noise
+    local applied = request > 0 and (request & 7) == mode and (request >> 3) == (live_state >> 16) and
+        active == mode and ((live_state >> 12) & 7) ~= mode
+    prepared = (applied or (compat_stage.live_pair and compat_stage.committed and active ~= 0)) and
         (not echo_stage or ((not selected_ec or ec_playback_linked) and
             connected_recordings (echo_stage, true, { compat_input })))
-  elseif prepared then
-    prepared = active_source (compat_stage.capture) == compat_stage.upstream
   end
   return connected_recordings, ec_playback_linked or #monitored == 0, real_count, next (current) ~= nil,
       health, muted, #monitored, warm_input, pending, health_probe, upstream, prepared, on_public, public_input, old_capture
@@ -1173,14 +1206,11 @@ apply_all = function (recording, recovery)
   local expected = not tracker_ready and {} or nil
   local has_capture_filter = false
   local configured = noise_mode ()
-  -- A live filter owns its DSP handoff. The old link-rewriting policy is
-  -- still used with a filter host from before live switching was supported.
+  -- Software algorithms switch inside the shared filter. SteamOS RNN and
+  -- hosts without live switching need a handoff between PipeWire sources.
   local next_live_pair = live_nodes[LIVE_SOURCE] and live_nodes[LIVE_SOURCE].protocol == "2"
       and node_generation (live_nodes, { LIVE_SOURCE, LIVE_CAPTURE }) or nil
-  local live_changed = next_live_pair ~= live_pair
-  live_pair = next_live_pair
-  live_source_generation = live_pair and live_nodes[LIVE_SOURCE].generation
-  local trial = not live_pair and trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
+  local trial = not next_live_pair and trial_mode ~= 0 and Settings.get_int (NOISE_KEY) == trial_base
   local mode = trial and trial_mode or configured
   local previous = requested_noise or configured
   if trial and applied_trial ~= trial_generation then
@@ -1190,19 +1220,18 @@ apply_all = function (recording, recovery)
     end
   end
   local loopback = live_nodes[BUILTIN_CAPTURE_LOOPBACK]
-  if compat_stage and compat_stage.live_pair and (compat_stage.live_pair ~= live_pair or
+  if compat_stage and compat_stage.live_pair and (compat_stage.live_pair ~= next_live_pair or mode == 2 or
       not loopback or loopback.generation ~= compat_stage.loopback_generation) then
     metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
     restore_compat_target (compat_stage)
     compat_stage = nil
   end
-  if (live_pair and not (compat_stage and compat_stage.live_pair)) or
+  if (next_live_pair and compat_stage and not compat_stage.live_pair and
+      compat_stage.source ~= LIVE_SOURCE and compat_stage.source ~= COMPAT_VALVE.source) or
       (compat_stage and not compat_stage.live_pair and not compat_stage.committed and compat_stage.mode ~= mode) then
-    if compat_stage then
-      metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
-      restore_compat_target (compat_stage.previous_route)
-      compat_stage.previous_route = nil
-    end
+    metadata:set (0, COMPAT_REQUEST, "Spa:String", "")
+    restore_compat_target (compat_stage.previous_route)
+    compat_stage.previous_route = nil
     if compat_stage ~= compat_route then restore_compat_target (compat_stage) end
     compat_stage, compat_retry_at = nil, 0
   end
@@ -1215,12 +1244,12 @@ apply_all = function (recording, recovery)
       (echo ~= echo_enabled or ec ~= requested_echo)
   if echo_deferred then echo, ec = echo_enabled, requested_echo end
   if compat_route and compat_route.live_pair then
-    if bypass_filters or compat_route.live_pair ~= live_pair or not loopback or
+    if bypass_filters or compat_route.live_pair ~= next_live_pair or not loopback or
         compat_route.loopback_generation ~= loopback.generation then
       restore_compat_target (compat_route)
       compat_route = nil
     end
-  elseif live_pair or echo ~= echo_enabled or ec ~= requested_echo then
+  elseif bypass_filters or echo ~= echo_enabled or ec ~= requested_echo then
     restore_compat_target (compat_route)
     compat_route = nil
   end
@@ -1228,7 +1257,10 @@ apply_all = function (recording, recovery)
   if compat_stage and not compat_stage.live_pair and compat_stage.committed and mode ~= compat_stage.mode then
     deferred, mode = mode, compat_stage.mode
   end
-  local candidate = not live_pair and (NS_FILTERS[mode] or mode == 2 and COMPAT_VALVE)
+  -- SteamOS RNN belongs to the system DSP. Stage its native node in
+  -- parallel with the shared software filters, in either direction.
+  local candidate = mode == 2 and COMPAT_VALVE or not next_live_pair and NS_FILTERS[mode]
+      or next_live_pair and previous == 2 and SHARED_FILTER
   local can_stage = compat_upstream and compat_upstream ~= SILENCE_SOURCE and
       (policy_noise == 1 or selected_ns or policy_noise == 2)
   local can_probe_compat = metadata:find (0, COMPAT_SUPPORT) == "1"
@@ -1253,7 +1285,8 @@ apply_all = function (recording, recovery)
         compat_stage = { mode = mode, source = candidate.source, capture = candidate.capture, upstream = compat_upstream,
           previous_source = compat_previous_source, previous_capture = compat_previous_capture, previous_mode = previous,
           recovery = recover_compat and { noise_fallback, stock_noise_failed, backup_noise_failed },
-          epoch = ("%d/%d"):format (mode, compat_generation), deadline = route_tick + 12 }
+          epoch = ("%s/%d"):format (candidate == SHARED_FILTER and "L" or mode, compat_generation),
+          deadline = route_tick + 12 }
         -- Keep the staged node out of WirePlumber's automatic filter order.
         -- The probe explicitly targets its output and its capture is pinned.
         local source_id = live_nodes[candidate.source].id
@@ -1268,6 +1301,10 @@ apply_all = function (recording, recovery)
       deferred, mode = mode, previous
     end
   end
+  local effective_live_pair = mode ~= 2 and next_live_pair or nil
+  local live_changed = live_pair ~= effective_live_pair
+  live_pair = effective_live_pair
+  live_source_generation = live_pair and live_nodes[LIVE_SOURCE].generation
   if Settings.get_int (DEFERRED_KEY) ~= deferred then Settings.set (DEFERRED_KEY, Json.Int (deferred)) end
   local keep_live_bypass = bypass_filters and live_pair and metadata:find (0, LIVE_PREPARE_SUPPORT) == "1"
   -- A user selection has a four-second verification window. Don't leave a
@@ -1444,12 +1481,20 @@ apply_all = function (recording, recovery)
   if metadata:find (0, LIVE_IN_PATH) ~= live_in_path then
     metadata:set (0, LIVE_IN_PATH, "Spa:String:JSON", live_in_path)
   end
+  local dsp_mode = requested_noise
+  if requested_noise == 2 then
+    -- Keep the old algorithm until the public link has moved to ns_source.
+    -- On the return trip, prepare the requested software DSP on the probe.
+    dsp_mode = compat_stage and (compat_stage.source == LIVE_SOURCE and compat_stage.mode
+        or compat_stage.previous_mode) or 1
+    if dsp_mode == 2 then dsp_mode = 1 end
+  end
   local live_request = live_metadata_int (metadata, LIVE_REQUEST)
-  if live_changed or metadata ~= live_request_metadata or (live_request >> 3) == 0
-      or (live_request & 7) ~= requested_noise then
+  if next_live_pair ~= live_request_pair or metadata ~= live_request_metadata or (live_request >> 3) == 0
+      or (live_request & 7) ~= dsp_mode then
     local generation = ((live_request >> 3) % 0xffffffff) + 1
-    live_request_metadata = metadata
-    metadata:set (0, LIVE_REQUEST, "Spa:String", tostring ((generation << 3) | requested_noise))
+    live_request_metadata, live_request_pair = metadata, next_live_pair
+    metadata:set (0, LIVE_REQUEST, "Spa:String", tostring ((generation << 3) | dsp_mode))
     if keep_warm and live_pair then set_capture_status (metadata, "switching") end
   end
   if metadata:find (0, WARM_KEY) ~= warm_value then
@@ -1464,7 +1509,7 @@ apply_all = function (recording, recovery)
         if metadata:find (node_id, "filter.smart.disabled") ~= disabled then return end
       end
       Core.update_properties { ["frame-mic.tracker-ready"] = "true", ["frame-mic.capture-preflight"] = "true",
-        ["frame-mic.capture-protected"] = "true" }
+        ["frame-mic.capture-protected"] = "true", ["frame-mic.native-rnn"] = "true" }
       tracker_ready, ready_metadata = true, metadata
       Log.notice ("frame-mic-diag level=notice event=tracker.ready stage=metadata_readback")
     end)
