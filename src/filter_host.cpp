@@ -451,6 +451,24 @@ int runFilterHost(const char* configPath) {
         }();
         spa_hook coreListener {};
         pw_core_add_listener(core, &coreListener, &coreEvents, &connection);
+        // Own the silent monitor in the optional host, after the native graph
+        // is available. The proxy releases the node when this host exits.
+        auto* silenceProperties = pw_properties_new(
+            "factory.name", "support.null-audio-sink",
+            PW_KEY_NODE_NAME, "frame_mic_protected_silence",
+            PW_KEY_NODE_DESCRIPTION, "Frame Mic Tuner protected silence",
+            PW_KEY_MEDIA_CLASS, "Stream/Input/Audio",
+            PW_KEY_NODE_VIRTUAL, "true",
+            PW_KEY_NODE_AUTOCONNECT, "false",
+            "state.restore-props", "false", "state.restore-target", "false",
+            "adapter.auto-port-config", "{ mode = dsp monitor = true position = preserve }",
+            "audio.position", "[ MONO ]", nullptr);
+        pw_proxy* silence = nullptr;
+        if (silenceProperties) {
+            silence = static_cast<pw_proxy*>(pw_core_create_object(
+                core, "adapter", PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, &silenceProperties->dict, 0));
+            pw_properties_free(silenceProperties);
+        }
         CaptureProbe probe(core);
         struct Tick {
             CaptureProbe& probe;
@@ -474,6 +492,7 @@ int runFilterHost(const char* configPath) {
         } else {
             std::fprintf(stderr, "frame-mic-diag event=filters.capture_probe_unavailable\n");
         }
+        if (silence) pw_proxy_destroy(silence);
         spa_hook_remove(&coreListener);
     }
     if (core) pw_core_disconnect(core);

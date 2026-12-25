@@ -23,7 +23,7 @@ VALVE_TRACKER = Path("/etc/wireplumber/scripts/microphone-tracker.lua")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 FIRST_INSTALL_BOOT = "first-install-boot"
 PANEL_UPDATE_BOOT = "panel-update-boot"
-# Leave time for both graph probes in ExecCondition and ExecStartPost.
+# Rollback can restore a pre-0.6.4 unit with two synchronous graph probes.
 FILTER_START_TIMEOUT = 55
 
 
@@ -105,7 +105,7 @@ def stage_tracker(source, paths):
     escaped = json.dumps(str(fragment), ensure_ascii=False)[1:-1].replace("%", "%%")
     # systemctl show joins the hook arguments with spaces. Use one token to
     # identify the guard version and its exact fragment, including paths with spaces.
-    guard_id = f"frame-mic-guard-v6-{os.fsencode(fragment).hex()}"
+    guard_id = f"frame-mic-guard-v7-{os.fsencode(fragment).hex()}"
     guard_text = (source / guard.name).read_text(encoding="utf-8").replace("@GUARD_ID@", guard_id).replace(
         "@FRAGMENT@", escaped)
     script = paths["data"] / "wireplumber/scripts/frame-mic-tracker.lua"
@@ -300,8 +300,11 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
     denoise = contrib / "denoise"
     filter_conf = paths["data"] / shared.APP / shared.FILTER_CONFIG
     config_path = json.dumps(str(filter_conf), ensure_ascii=False)[1:-1].replace("%", "%%")
+    fragment = shared.wp_dropin(paths["config"])
+    fragment_path = json.dumps(str(fragment), ensure_ascii=False)[1:-1].replace("%", "%%")
     panel_text = (contrib / shared.PANEL).read_text(encoding="utf-8")
-    filter_text = (denoise / shared.FILTER).read_text(encoding="utf-8").replace("@CONFIG_PATH@", config_path)
+    filter_text = ((denoise / shared.FILTER).read_text(encoding="utf-8")
+                   .replace("@CONFIG_PATH@", config_path).replace("@TRACKER_FRAGMENT@", fragment_path))
 
     manager_env = shared.systemd_environment(shared.systemctl("show-environment").stdout)
     manager_paths = shared.locations(manager_env, home)
@@ -378,7 +381,6 @@ def activate_release(home, paths, release, source, autostart, panel_update, deno
             tracker_active = shared.tracker_ready(objects)
         # Keep restart markers in the release so they follow activation and rollback.
         if boot_id and first_install and not tracker_active and policy != shared.NATIVE_POLICY:
-            fragment = shared.wp_dropin(paths["config"])
             (release / FIRST_INSTALL_BOOT).write_text(f"{boot_id}\n{fragment}", encoding="utf-8")
         if boot_id and update_pending:
             (release / PANEL_UPDATE_BOOT).write_text(f"{boot_id}\n", encoding="utf-8")

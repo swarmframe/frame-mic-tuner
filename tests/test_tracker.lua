@@ -15,7 +15,6 @@ package.preload["linking-utils"] = function ()
     return nil, event.om, nil, event.props, event.flags, event.target
   end }
 end
-function LocalNode () return { activate = function () end } end
 Feature = { Proxy = { BOUND = 1 }, Metadata = { DATA = 1 << 16 } }
 Features = { PipewireObject = { MINIMAL = 1 | (1 << 4) } }
 local messages = {}
@@ -523,6 +522,8 @@ advance (2000)
 logged ("event=route.unverified reason=no_pcm_on_bypass", 1)
 
 -- The warm consumer is present across unrelated app and capture lifetimes.
+local function status () return stores.filters[0]["frame-mic.capture-status"] end
+local function epoch () return stores.filters[0]["frame-mic.capture-epoch"] end
 links:remove ("long-lived-recorder")
 streams:remove (ids["long-lived-recorder"])
 audio:remove (ids["long-lived-recorder"])
@@ -530,6 +531,11 @@ probe_properties["frame-mic.capture-health"] = "flowing"
 probe_properties["frame-mic.capture-warm"] = "true"
 stores.default[0]["default.audio.source"] = mic
 set ("frame-mic.keep-warm", true)
+assert (stores.filters[0]["frame-mic.capture-warm"] == "false",
+    "leave the microphone on demand until the external filter host publishes its nodes")
+assert (status () == "pending" and epoch () == "pending",
+    "a missing host must not advertise that capture preparation is disabled")
+add_node ("frame_mic_protected_silence", "Audio/Sink")
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true")
 assert (enabled ("frame_mic_fft_v3_source") and enabled ("echo_cancel_sink"))
 local warm_order = stores.filters[ids.echo_cancel_source][ORDER]
@@ -557,8 +563,6 @@ assert (not enabled ("echo_cancel_sink") and enabled ("frame_mic_fft_v3_source")
 stores.default[0]["default.audio.sink"] = nil
 select_source (mic)
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and enabled ("echo_cancel_sink"))
-local function status () return stores.filters[0]["frame-mic.capture-status"] end
-local function epoch () return stores.filters[0]["frame-mic.capture-epoch"] end
 local function probe_retry () return tonumber (stores.filters[0]["frame-mic.capture-probe-retry"]) or 0 end
 audio:remove (ids.frame_mic_fft_v3_capture)
 assert (stores.filters[0]["frame-mic.capture-warm"] == "true" and not enabled ("ns_source") and
@@ -837,6 +841,11 @@ assert (protected_target (capture, bare) == silence, "a missing DSP must mute th
 assert (protected_target (capture, target (live_source)) == silence, "an older DSP can fail open")
 assert (protected_target ("startup-game", bare) == public, "automatic capture must use the public Frame input")
 assert (protected_target ("explicit-game", bare, true) == public, "an explicit built-in target must use the same pipeline")
+targets.frame_mic_protected_silence = nil
+assert (protected_target (capture, bare) == bare, "the native mic path must survive before the filter host is ready")
+assert (protected_target ("startup-game", bare) == public,
+    "an early recorder should keep the public mic when the host starts")
+targets.frame_mic_protected_silence = silence
 local external = target ("external-mic")
 assert (protected_target ("external-game", external, true) == external, "preserve an explicit external target")
 audio.objects[ids["live-switch-game"]].state = "running"

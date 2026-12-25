@@ -6,11 +6,11 @@ After=pipewire.service wireplumber.service
 BindsTo=pipewire.service wireplumber.service
 
 [Service]
-ExecCondition=/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --tracker-active
+Type=exec
+Environment="FRAME_MIC_TRACKER_FRAGMENT=@TRACKER_FRAGMENT@"
 ExecStart=:/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --run-filters "@CONFIG_PATH@"
-ExecStartPost=/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --wait-capture-startup
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 
 [Install]
 WantedBy=pipewire.service wireplumber.service

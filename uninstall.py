@@ -216,10 +216,12 @@ def capture_startup_settled(objects):
                for obj in objects if (props := shared.node_props(obj)))
 
 
-def stage_native_config(fragment, runtime):
-    """Give the next WirePlumber start a writable view without the failing fragment."""
+def stage_native_config(home, fragment, runtime, *, environment=None):
+    """Give this WirePlumber session a temporary view without the failing fragment."""
+    if environment is None:
+        environment = os.environ
     wp_config = fragment.parent.parent
-    override = os.environ.get("WIREPLUMBER_CONFIG_DIR")
+    override = environment.get("WIREPLUMBER_CONFIG_DIR")
     if override:
         dirs = override.split(os.pathsep)
         matches = [i for i, path in enumerate(dirs) if path and Path(path).resolve() == wp_config]
@@ -227,7 +229,7 @@ def stage_native_config(fragment, runtime):
             raise shared.OperationError(f"Cannot isolate {fragment} in WIREPLUMBER_CONFIG_DIR.")
         source, key = wp_config, "WIREPLUMBER_CONFIG_DIR"
     else:
-        source, key = shared.locations(os.environ, Path.home())["config"], "XDG_CONFIG_HOME"
+        source, key = shared.locations(environment, home)["config"], "XDG_CONFIG_HOME"
     relative = fragment.relative_to(source)
     shadow = Path(tempfile.mkdtemp(prefix="native-config-", dir=runtime))
     output = shadow
@@ -293,25 +295,41 @@ def tracker_load_failed(feature, invocation, pid=None, *, disabled_native_tracke
     ) is not None
 
 
+def stage_tracker_fallback(home, fragment, runtime, *, restart="", wireplumber_pid=None):
+    pending = runtime / "native-pending"
+    shared.atomic_write(pending, restart)
+    try:
+        environment = None
+        if wireplumber_pid is not None:
+            entries = os.fsdecode(Path(f"/proc/{wireplumber_pid}/environ").read_bytes()).split("\0")
+            environment = dict(item.split("=", 1) for item in entries
+                               if item.startswith(("XDG_CONFIG_HOME=", "WIREPLUMBER_CONFIG_DIR=")))
+        stage_native_config(home, fragment, runtime, environment=environment)
+    except (shared.OperationError, OSError, ValueError):
+        pending.unlink(missing_ok=True)
+        raise
+
+
 def guard_tracker(home, fragment, runtime, *, after_failure=False):
     pending = runtime / "native-pending"
     if pending.exists():
-        if not after_failure:
+        if fragment.is_file() and not (runtime / "native.env").is_file():
+            # Recovery may have been interrupted before its config changed.
             pending.unlink(missing_ok=True)
-            check_native_recovery()
-        return False
+        elif not after_failure:
+            pending.unlink(missing_ok=True)
+            shared.log("frame-mic-diag level=notice event=tracker.native_retry_started")
+            return False
+        else:
+            return False
     if (runtime / "native.env").exists() or not fragment.is_file():
         return False
     policy = fragment.read_text(encoding="utf-8")
     marker = TRACKER_PROVIDES.search(policy)
     if not marker:
         return False
-    if not after_failure:
-        try:
-            check_tracker_start(fragment)
-            return False
-        except (shared.OperationError, ValueError) as error:
-            shared.log(f"frame-mic-diag level=warning event=tracker.start_unverified detail={error}")
+    # Reading the live graph here delays completion of WirePlumber's own start
+    # job. Only inspect its journal in this hook.
     invocation = os.environ.get("INVOCATION_ID", "")
     disabled_native_tracker = False
     if after_failure and NATIVE_TRACKER_DISABLED.search(policy):
@@ -329,19 +347,95 @@ def guard_tracker(home, fragment, runtime, *, after_failure=False):
         if (pending.exists() or (runtime / "native.env").exists()
                 or not fragment.is_file() or fragment.read_text(encoding="utf-8") != policy):
             return False
-        pending.touch()
-        try:
-            try:
-                fragment.unlink()
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-                    raise
-                stage_native_config(fragment, runtime)
-        except (shared.OperationError, OSError, ValueError):
-            pending.unlink(missing_ok=True)
-            raise
+        stage_tracker_fallback(home, fragment, runtime)
     shared.log("frame-mic-diag level=warning event=tracker.load_failed action=restore_steamos_tracker")
     return True
+
+
+def boot_recovery_invocation():
+    result = shared.systemctl("show", "--property=Id,ActiveState,ActiveEnterTimestampMonotonic,InvocationID,MainPID",
+                              shared.WIREPLUMBER, "steamvr.service", timeout=3).stdout
+    units = {}
+    for block in result.strip().split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        units[fields.get("Id")] = fields
+    wireplumber = units.get(shared.WIREPLUMBER, {})
+    steamvr = units.get("steamvr.service", {})
+    invocation, pid = wireplumber.get("InvocationID", ""), wireplumber.get("MainPID", "")
+    if (steamvr.get("ActiveEnterTimestampMonotonic") == "0"
+            and steamvr.get("ActiveState") in ("inactive", "failed", "activating")
+            and wireplumber.get("ActiveState") == "active" and INVOCATION_ID.fullmatch(invocation)
+            and re.fullmatch(r"[1-9][0-9]*", pid)):
+        return invocation, pid
+    return None
+
+
+def recover_boot_audio(home, fragment, runtime, *, graph_unreadable):
+    # This runs in the optional filter process after the audio start jobs.
+    # Never restart audio once SteamVR has started successfully in this boot.
+    pending = runtime / "native-pending"
+    shadow = runtime / "native.env"
+    if not pending.is_file() and (shadow.is_file() or not fragment.is_file()):
+        return False
+    identity = boot_recovery_invocation()
+    if identity is None:
+        return False
+    invocation, pid = identity
+    restart = f"audio {invocation}\n"
+    staged = not fragment.is_file() or shadow.is_file()
+    if not staged:
+        policy = fragment.read_text(encoding="utf-8")
+        marker = TRACKER_PROVIDES.search(policy)
+        snapshot = runtime / "tracker-start"
+        expected = f"{invocation}\n{policy}"
+        if not marker or not snapshot.is_file() or snapshot.read_text(encoding="utf-8") != expected:
+            return False
+        if graph_unreadable:
+            try:
+                shared.run("wpctl", "status", timeout=3)
+                return False
+            except shared.OperationError:
+                pass
+        elif not tracker_load_failed(marker[1], invocation, pid):
+            return False
+    with shared.operation_lock(home, wait=2):
+        if boot_recovery_invocation() != identity:
+            return False
+        if staged:
+            if not pending.is_file() or pending.read_text(encoding="utf-8") != restart:
+                return False
+        else:
+            if (shadow.is_file() or not fragment.is_file() or fragment.read_text(encoding="utf-8") != policy
+                    or snapshot.read_text(encoding="utf-8") != expected):
+                return False
+            stage_tracker_fallback(home, fragment, runtime, restart=restart, wireplumber_pid=pid)
+        shared.log("frame-mic-diag level=warning event=tracker.boot_recovery action=restart_native_audio")
+        shared.systemctl("restart", "--no-block", PIPEWIRE, shared.WIREPLUMBER, timeout=3)
+        return True
+
+
+def filters_boot_graph(home, paths):
+    fragment = Path(os.environ.get("FRAME_MIC_TRACKER_FRAGMENT") or shared.wp_dropin(paths["config"]))
+    runtime = paths["runtime"] / f"{shared.APP}-wireplumber"
+    if (runtime / "native-pending").is_file() and recover_boot_audio(home, fragment, runtime, graph_unreadable=False):
+        return None
+    if (runtime / "native.env").is_file() or not fragment.is_file():
+        return None
+    if shared.TRACKER_FEATURE not in fragment.read_text(encoding="utf-8"):
+        return None
+    readable = False
+
+    def ready(objects):
+        nonlocal readable
+        readable = True
+        return shared.tracker_ready(objects)
+
+    try:
+        return shared.wait_for_graph(ready, "the microphone tracker before starting filters", timeout=8)
+    except (shared.OperationError, ValueError):
+        if recover_boot_audio(home, fragment, runtime, graph_unreadable=not readable):
+            return None
+        raise
 
 
 def unit_status(unit):
@@ -1217,7 +1311,7 @@ def main():
         check_native_recovery()
         return 0
     if args.stage_native_config:
-        stage_native_config(*args.stage_native_config)
+        stage_native_config(home, *args.stage_native_config)
         return 0
     if args.tracker_active:
         try:
@@ -1240,7 +1334,9 @@ def main():
         return 0
 
     if args.run_filters:
-        objects = shared.graph()
+        objects = filters_boot_graph(home, current)
+        if objects is None:
+            return 0
         settings = shared.metadata(objects, "sm-settings") or {}
         has_selector = shared.NOISE_MODE_KEY in settings
         config = args.run_filters if has_selector else args.run_filters.with_name(shared.FILTER_COMPAT_CONFIG)

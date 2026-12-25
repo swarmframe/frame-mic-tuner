@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.4 (2026-12-25)
+
+- **Improved Steam Frame cold startup.** The microphone filter host waits for the native audio graph before it starts prewarming. If the graph stays unresponsive and SteamVR has yet to start, the app can retry with the SteamOS microphone policy.
+
 ## 0.6.2 (2026-12-25)
 
 - **Switch noise filters while you play.** In **Advanced Mode**, choose a different **Noise filter** while your game is using the Steam Frame’s built-in mic. Your current filter stays on until the new one is ready.

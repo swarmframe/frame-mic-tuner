@@ -137,7 +137,7 @@ A change made this way (or by an aux button) is noticed while the panel is open,
 
 The filter service keeps one capture stream running through the selected built-in mic filters, including while an external mic is selected. External microphones capture directly. Voice check, local games, and Steam Remote Play can share the already-running built-in source. Disabling prewarming or stopping the filter service releases the warm stream. Continuous capture and filtering use power even when no game is listening. For the shortest PCVR push-to-talk startup, the streaming connection and the game's capture should stay open while push-to-talk gates transmission. A game or host that starts capturing on the key press still has its own stream startup time.
 
-The filter service prewarms the microphone and verifies the initial capture route in the background as soon as the audio services are ready. SteamVR follows SteamOS's startup order. Once warm, games can reuse the same processing path across microphone toggles without warming the algorithm again. During a cold start with noise suppression enabled, the built-in mic delivers silence until a healthy denoiser is ready. Voice check connects to the built-in mic in advance and keeps the same stream while the panel is open, discarding samples outside recordings. Bluetooth headsets and other external microphones connect when recording starts and disconnect when recording ends. A game that pauses a connected capture stream keeps its current filters for immediate resume.
+The filter service prewarms the microphone in the background as soon as the audio services are ready. SteamVR follows SteamOS's startup order. Once warm, games can reuse the same processing path across microphone toggles without warming the algorithm again. The microphone follows the existing system route while the filter host starts. Once the host provides its silence node, the built-in mic delivers silence if the selected denoiser is still warming up. Voice check connects to the built-in mic in advance and keeps the same stream while the panel is open, discarding samples outside recordings. Bluetooth headsets and other external microphones connect when recording starts and disconnect when recording ends. A game that pauses a connected capture stream keeps its current filters for immediate resume.
 
 ## Troubleshooting
 
@@ -158,7 +158,7 @@ The filter service prewarms the microphone and verifies the initial capture rout
   amixer -c 0 cset name='VA_DEC1 Volume' 96
   ```
 - **No sound at all in SteamVR or Steam Link after PipeWire or WirePlumber was restarted**: restart SteamVR on the headset (or reconnect Steam Link). The sound comes back.
-- **No sound at all after a SteamOS update**: The startup guard removes the drop-in and retries the SteamOS policy once when WirePlumber reports that the current tracker failed to load. Run `./uninstall.py` over SSH. If the uninstaller is unavailable, remove the drop-in and then restart the headset:
+- **No sound at all after a SteamOS update**: When WirePlumber reports that the current tracker failed to load, the startup guard temporarily retries with the SteamOS policy. A fresh boot tries the installed policy again. Run `./uninstall.py` over SSH if the problem persists. If the uninstaller is unavailable, remove the drop-in and then restart the headset:
   ```sh
   rm ~/.config/wireplumber/wireplumber.conf.d/90-frame-mic.conf
   ```
