@@ -40,6 +40,14 @@ struct RecordingRoute {
             (request.mode() == static_cast<int>(mode) && state.applied(request)));
     }
 
+    std::optional<NoiseMode> recordableNoise(NoiseMode requested, LiveNoiseRequest request, LiveNoiseState state) const {
+        if (matchesRequestedNoise(requested, request, state)) return requested;
+        if (liveNoise && request.value && request.mode() == static_cast<int>(requested) &&
+            request.generation() == state.generation() && state.failed() == request.mode() &&
+            state.active() && noiseMode == static_cast<NoiseMode>(state.active())) return noiseMode;
+        return std::nullopt;
+    }
+
     bool operator==(const RecordingRoute& other) const {
         return noiseMode == other.noiseMode && externalSource == other.externalSource && echoMode == other.echoMode;
     }

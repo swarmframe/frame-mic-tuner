@@ -32,6 +32,8 @@ constexpr char kCompatProbe[] = "frame-mic-tuner-compat-health";
 constexpr char kFrameSource[] = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 constexpr unsigned kCheckMs = 100;
 constexpr unsigned kStallChecks = 4;
+constexpr unsigned kDspBypassChecks = 5000 / kCheckMs;
+constexpr unsigned kDspRestartChecks = 6500 / kCheckMs;
 constexpr unsigned kSampleRate = 48000;
 using CaptureEpoch = std::array<char, 1024>;
 
@@ -168,6 +170,7 @@ struct CaptureProbe {
     unsigned dspStallChecks = 0;
     bool dspStalled = false;
     bool captureBypass = false;
+    bool captureFallbackReady = false;
     std::optional<bool> liveInPath;
 
     explicit CaptureProbe(pw_core* connection)
@@ -228,8 +231,11 @@ struct CaptureProbe {
                         epoch.copy(probe.requestedEpoch.data(), epoch.size());
                     }
                 }
-                if (!key || std::string_view(key) == kCaptureStatusKey)
-                    probe.captureBypass = key && value && std::string_view(value) == "bypass";
+                if (!key || std::string_view(key) == kCaptureStatusKey) {
+                    const std::string_view status = key && value ? value : "";
+                    probe.captureBypass = status == "bypass";
+                    probe.captureFallbackReady = probe.captureBypass || status == "fallback";
+                }
                 if (!key || std::string_view(key) == kLiveInPath) {
                     probe.liveInPath.reset();
                     if (key && value) probe.liveInPath = std::string_view(value) == "true";
@@ -271,6 +277,7 @@ struct CaptureProbe {
         requestedEpoch = {};
         compatRequested = {};
         captureBypass = false;
+        captureFallbackReady = false;
         liveInPath.reset();
         liveRequest = {};
         livePublished = 0;
@@ -300,17 +307,20 @@ struct CaptureProbe {
             // Monitor the selected graph even if its first DSP callback never
             // ran. Probe replacement must not reset this deadline.
             const bool monitorLive = liveInPath.value_or(!captureBypass && LiveNoiseState{current}.available(1));
-            if (liveRequest.value && requestedWarm && monitorLive && frames == lastDspFrames) {
+            // Dropping the live target is only a recovery attempt. Keep the
+            // watchdog armed until the public probe confirms fallback PCM.
+            const bool awaitingFallback = dspStallChecks >= kDspBypassChecks && !captureFallbackReady;
+            if (liveRequest.value && requestedWarm && (monitorLive || awaitingFallback) && frames == lastDspFrames) {
                 ++dspStallChecks;
             } else {
                 dspStallChecks = 0;
             }
             lastDspFrames = frames;
             if (dspStallChecks >= kStallChecks) current &= ~(uint64_t{7} << 8);
-            if (dspStallChecks >= 5000 / kCheckMs) current |= kLiveNoiseStalled;
+            if (dspStallChecks >= kDspBypassChecks) current |= kLiveNoiseStalled;
             // Give the tracker a chance to restore the public input before
             // restarting a graph that cannot be released through its policy.
-            dspStalled = dspStallChecks >= 6500 / kCheckMs;
+            dspStalled = dspStallChecks >= kDspRestartChecks;
             if (filters && current != livePublished) {
                 const auto value = std::to_string(current);
                 if (pw_metadata_set_property(filters, PW_ID_CORE, kLiveNoiseState, "Spa:String", value.c_str()) >= 0)

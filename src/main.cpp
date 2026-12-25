@@ -1766,6 +1766,12 @@ int runSelfTest() {
                !previousRoute.matchesRequestedNoise(NoiseMode::FftV2, pendingNoise, previousNoise) &&
                !selectedRoute.matchesRequestedNoise(NoiseMode::FftV2, newerRequest, selectedNoise) &&
                selectedRoute.matchesRequestedNoise(NoiseMode::FftV2, pendingNoise, selectedNoise));
+        const auto requestedXiph = LiveNoiseRequest::make(static_cast<int>(NoiseMode::XiphRnn), 3);
+        const LiveNoiseState failedXiph{(uint64_t{3} << 16) | (uint64_t{5} << 12) | (uint64_t{4} << 8)};
+        expect("Voice Check: a failed switch can record with the acknowledged healthy filter",
+               selectedRoute.recordableNoise(NoiseMode::XiphRnn, requestedXiph, failedXiph) == NoiseMode::FftV2 &&
+                   !selectedRoute.recordableNoise(NoiseMode::XiphRnn, requestedXiph, selectedNoise) &&
+                   !selectedRoute.recordableNoise(NoiseMode::FftV2, requestedXiph, failedXiph));
 
         NoiseRouteNodes liveNodes;
         liveNodes["recorder"].recorder = true;
@@ -2631,6 +2637,10 @@ int runOverlay(const Options& options) {
             diagnosticLog(LOG_WARNING, "event=config.save_failed detail=%s", error.c_str());
     };
     VoiceCheck voice;
+    const auto builtinInput = [](const MicState& state) {
+        const auto& devices = state.devices;
+        return isBuiltinMic(devices.defaultInputKey.empty() ? devices.defaultSourceName : devices.defaultInputKey);
+    };
     // 音の頭切れを防ぐ: USB のイヤホン変換などへ、聞こえない音を流し続ける（アプリが動いている間だけ。閉じている間も）
     KeepAwake keepAwake;
     VrOverlay vr;
@@ -2648,6 +2658,13 @@ int runOverlay(const Options& options) {
     // SteamVR を待つ
     std::string lastMessage;
     while (!gStopRequested) {
+        MicState audio;
+        worker.snapshot(audio);
+        if (audio.devices.defaultsKnown && audio.captureWarmRequired && builtinInput(audio)) {
+            voice.prepareRecording(audio, audio.noiseMode(), true);
+        } else {
+            voice.cancelPreparation();
+        }
         std::string message;
         const VrOverlay::ConnectResult result = vr.connect(panel.width(), panel.height(), message);
         if (result == VrOverlay::ConnectResult::Ok) break;
@@ -2679,16 +2696,13 @@ int runOverlay(const Options& options) {
         double deadline;
         bool quickMode;
         std::optional<NoiseMode> mode;
+        uint64_t noiseTicket;
     };
     std::optional<RecordRequest> pendingRecord;
     std::optional<NoiseMode> pendingPanelNoise;
-    const auto builtinInput = [&] {
-        const auto& devices = state.devices;
-        return isBuiltinMic(devices.defaultInputKey.empty() ? devices.defaultSourceName : devices.defaultInputKey);
-    };
     const auto recordRouteReady = [&] {
         return state.devices.defaultsKnown && !state.devices.defaultSourceName.empty() &&
-               state.writesDone >= inputSwitchTicket && (!builtinInput() || state.writesDone >= captureSettingsTicket);
+               state.writesDone >= inputSwitchTicket && (!builtinInput(state) || state.writesDone >= captureSettingsTicket);
     };
     const auto recordWaiting = [&] { return !recordPrepared || !recordRouteReady(); };
     if (outputSync.update(state, config, todayText())) saveNow();  // ワーカーが SteamVR を待つ間に読み終えていたとき
@@ -2774,7 +2788,7 @@ int runOverlay(const Options& options) {
         if (ticket != 0 && (kind == MicCommand::Kind::SetNoiseMode || kind == MicCommand::Kind::ApplySettings)) {
             noiseSwitchTicket = ticket;
             pendingPanelNoise = mode;
-            if (vr.panelVisible() && builtinInput())
+            if (vr.panelVisible() && builtinInput(state))
                 recordPrepared = voice.prepareRecording(state, mode, true, voiceOutputProfile());
         }
         if (ticket != 0 && (kind == MicCommand::Kind::ApplySettings || kind == MicCommand::Kind::SetEcho ||
@@ -2972,7 +2986,7 @@ int runOverlay(const Options& options) {
     };
     const auto panelIsVisible = [&] { return vr.panelVisible(); };
     const auto recordMode = [&]() -> std::optional<NoiseMode> {
-        if (!builtinInput()) return {};
+        if (!builtinInput(state)) return {};
         return pendingPanelNoise.value_or(state.noiseMode());
     };
     const auto tryStartVoiceRecording = [&] {
@@ -3060,7 +3074,7 @@ int runOverlay(const Options& options) {
                 } else if (hit.key == "start" && !voice.recording() && vr.panelVisible() && !pendingRecord) {
                     std::fprintf(stderr, "[操作] 録音\n");
                     pendingRecord = RecordRequest{occurredAt, nowSeconds() + kVoiceRecordRequestSec,
-                                                  config.tab == PanelTab::Quick, recordMode()};
+                                                  config.tab == PanelTab::Quick, recordMode(), noiseSwitchTicket};
                     tryStartVoiceRecording();
                 }
                 break;
@@ -3216,7 +3230,13 @@ int runOverlay(const Options& options) {
         // ワーカーの状態が変わったら写しを取り、出口の設定を合わせる（閉じている間も: 出口が変わったら、その出口の設定をかける）
         if (worker.version() != drawnVersion) {
             drawnVersion = worker.snapshot(state);
-            if (state.writesDone >= noiseSwitchTicket) pendingPanelNoise.reset();
+            if (state.writesDone >= noiseSwitchTicket) {
+                if (pendingPanelNoise && pendingRecord && pendingRecord->noiseTicket == noiseSwitchTicket &&
+                    pendingRecord->mode == pendingPanelNoise && state.writeError != MicError::None) {
+                    pendingRecord->mode = state.noiseMode();
+                }
+                pendingPanelNoise.reset();
+            }
             logState(state);
             const std::string activeBefore = outputSync.activeKey();
             if (outputSync.update(state, config, todayText())) saveNow();
@@ -3227,10 +3247,12 @@ int runOverlay(const Options& options) {
         // Refresh controls while visible. Default-device changes also wake the worker while hidden.
         worker.setActive(visible);
         dirty |= voice.update();
-        const bool warmVoiceCheck = state.captureWarmRequired && builtinInput();
+        const bool warmVoiceCheck = state.captureWarmRequired && builtinInput(state);
         if (!visible && !warmVoiceCheck) voice.cancelPreparation();
+        // Retain the built-in tap across panel opens so a switch and Record can
+        // use calibration history immediately. External inputs stay on demand.
         const bool prepared = (visible || warmVoiceCheck) && state.devices.defaultsKnown &&
-            state.writesDone >= inputSwitchTicket && voice.prepareRecording(state, recordMode(), visible, voiceOutputProfile());
+            state.writesDone >= inputSwitchTicket && voice.prepareRecording(state, recordMode(), true, voiceOutputProfile());
         if (prepared != recordPrepared) dirty = true;
         recordPrepared = prepared;
         if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden)) debugRecordPending = true;
@@ -3238,7 +3260,7 @@ int runOverlay(const Options& options) {
             debugRecordPending = false;
             std::fprintf(stderr, "[声] 確認用: パネルが開いたので録音を始めます\n");
             pendingRecord = RecordRequest{0.0, nowSeconds() + kVoiceRecordRequestSec,
-                                          config.tab == PanelTab::Quick, recordMode()};
+                                          config.tab == PanelTab::Quick, recordMode(), noiseSwitchTicket};
         }
         if (visible && pendingRecord) {
             tryStartVoiceRecording();

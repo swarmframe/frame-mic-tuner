@@ -818,11 +818,12 @@ void MicWorker::run() {
             const NsHiddenWrite hidden = hiddenNs_;
             const SteadyHiddenWrite hiddenSteady = hiddenSteady_;
             lock.unlock();
-            const auto cancelled = [&] { return noiseSuperseded(command.outputKey); };
+            bool superseded = false;
+            const auto cancelled = [&] { return superseded = superseded || noiseSuperseded(command.outputKey); };
             if (command.kind == MicCommand::Kind::SetNoiseMode) {
                 std::optional<NoiseMode> fallback;
                 const MicError error = writeNoiseMode(command.mode, before, false, command.steadyDb, &fallback, cancelled);
-                if (cancelled()) {
+                if (superseded) {
                     lock.lock();
                     lastSkippedWrite_ = completed_ = pending.ticket;
                     store(state_);
@@ -871,7 +872,7 @@ void MicWorker::run() {
                 }
                 const auto strength = command.withNsParams ? std::optional<double>{command.steadyDb} : std::nullopt;
                 const MicError noiseError = writeNoiseMode(command.mode, before, skip, strength, nullptr, cancelled);
-                if (cancelled()) {
+                if (superseded) {
                     lock.lock();
                     completed_ = pending.ticket;
                     store(state_);
@@ -1132,9 +1133,10 @@ void MicWorker::run() {
             const bool sameOutput = isLiveOutput(pendingNoiseOutput, before.devices);
             if (sameOutput) {
                 const MicState settings = waitingForSchema || !before.hasNoiseSelector ? readMicSettings() : before;
-                const auto cancelled = [&] { return noiseSuperseded(pendingNoiseOutput); };
+                bool superseded = false;
+                const auto cancelled = [&] { return superseded = superseded || noiseSuperseded(pendingNoiseOutput); };
                 const MicError error = writeNoiseMode(pendingNoiseMode, settings, true, strength, nullptr, cancelled);
-                if (cancelled()) {
+                if (superseded) {
                     lock.lock();
                     nextNoiseTry = after(kApplyRetrySec);
                     continue;

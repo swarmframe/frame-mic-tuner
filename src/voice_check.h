@@ -202,6 +202,7 @@ private:
     std::string tapSource_;
     std::unique_ptr<CaptureHistory> tapPreroll_;
     size_t tapWarmEnd_ = 0;
+    size_t tapMeteredFrames_ = 0;
     double nextEarlyPrepare_ = 0.0;
     std::optional<NoiseMode> earlyPrepareMode_;
     std::unique_ptr<EarlyRecording> earlyRecording_;
@@ -234,7 +235,7 @@ private:
     void recordProcess(bool tap);
     bool prepareEarlyCapture(const VoiceClip& clip, size_t historyEnd);
     bool processEarlyCapture(size_t frames, bool finish);
-    bool captureReady(NoiseMode mode, double now);  // Control loop locked.
+    std::optional<NoiseMode> captureReady(NoiseMode mode, double now);  // Control loop locked.
     bool tapReady(const std::string& target, double now);  // Control loop locked.
 
     void finishRecording(const char* reason, bool failed);

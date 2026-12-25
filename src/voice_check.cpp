@@ -33,6 +33,8 @@ namespace {
 
 constexpr size_t kRecordFrames = static_cast<size_t>(kVoiceMaxSec * kVoiceRate);
 constexpr size_t kMinClipFrames = static_cast<size_t>(0.2 * kVoiceRate);
+constexpr size_t kMuteCheckFrames = kVoiceRate / 50;
+constexpr int64_t kMuteCheckTimeoutNs = 100'000'000;
 constexpr size_t kVoiceWarmFrames = 5 * kVoiceRate / 4;
 constexpr size_t kRecordRewindFrames = kVoiceRate / 4;
 constexpr size_t kCaptureHistoryFrames = static_cast<size_t>(kVoiceRecordRequestSec * kVoiceRate) +
@@ -261,7 +263,10 @@ public:
         return true;
     }
 
-    bool process(int16_t* samples, size_t frames, bool finish) {
+    size_t renderedFrames() const { return processed_ - std::min<size_t>(processed_, latency_); }
+
+    bool process(int16_t* samples, const uint8_t* muted, size_t frames, bool finish) {
+        if (failed_) return false;
         std::array<int16_t, 1024> output;
         const auto write = [&](size_t count) {
             const size_t skip = processed_ < latency_ ? std::min<size_t>(count, latency_ - processed_) : 0;
@@ -270,14 +275,23 @@ public:
         };
         while (processed_ < frames) {
             const size_t count = std::min(output.size(), frames - processed_);
-            if (!processor_->process(instance_, samples + processed_, output.data(), count)) return false;
+            for (size_t i = processed_; i < processed_ + count; ++i) {
+                if (muted[i]) samples[i] = 0;
+            }
+            if (!processor_->process(instance_, samples + processed_, output.data(), count)) {
+                failed_ = true;
+                return false;
+            }
             write(count);
         }
         if (finish) {
             const size_t end = frames + latency_;
             while (processed_ < end) {
                 const size_t count = std::min(output.size(), end - processed_);
-                if (!processor_->process(instance_, nullptr, output.data(), count)) return false;
+                if (!processor_->process(instance_, nullptr, output.data(), count)) {
+                    failed_ = true;
+                    return false;
+                }
                 write(count);
             }
         }
@@ -298,14 +312,16 @@ private:
     unsigned latency_ = 0;
     size_t warmed_ = 0;
     size_t processed_ = 0;
+    bool failed_ = false;
 };
 
 // Watch the live graph on the recording stream's control loop. Registry
 // callbacks and snapshots share the thread-loop lock with stream teardown.
 class VoiceCheck::RecordingNoiseRoute {
 public:
-    explicit RecordingNoiseRoute(const std::atomic<size_t>& frames, std::atomic<int>* tapMute = nullptr)
-        : frames_(frames), tapMute_(tapMute) {}
+    explicit RecordingNoiseRoute(const std::atomic<size_t>& frames, std::atomic<int>* tapMute = nullptr,
+                                 std::vector<uint8_t>* muteMask = nullptr)
+        : frames_(frames), tapMute_(tapMute), muteMask_(muteMask) {}
 
     ~RecordingNoiseRoute() {
         links_.clear();
@@ -361,14 +377,53 @@ public:
     }
 
     void observeStart() noexcept {
-        if (!history_.first()) observeRecordedRoute();
+        if (tapMute_ || !history_.first()) observeRecordedRoute();
     }
 
-    void resetHistory() noexcept { history_ = {}; }
+    void resetHistory() noexcept {
+        history_ = {};
+        verifiedRouteFrames_ = 0;
+    }
+
+    void beginMuteChecks(double pressedAt) {
+        muteCheckedFrames_ = 0;
+        muteChangeThrough_ = 0;
+        muteCheckSeq_ = -1;
+        muteChangedBeforeFirstBlock_ = lastMuteChange_ >= pressedAt;
+    }
+
+    void checkTapMute(size_t frames, pw_thread_loop* finishLoop = nullptr) {
+        if (!muteNode_ || frames <= muteCheckedFrames_) return;
+        const double now = monotonicSeconds();
+        if (!finishLoop && ((muteCheckSeq_ >= 0 && now < muteCheckRetryAt_) ||
+                            frames - muteCheckedFrames_ < kMuteCheckFrames)) return;
+        muteCheckRetryAt_ = now + kMuteCheckTimeoutNs * 1e-9;
+        if (muteChangedBeforeFirstBlock_) {
+            muteChangeThrough_ = frames;
+            muteChangedBeforeFirstBlock_ = false;
+        }
+        muteCheckThrough_ = frames;
+        muteCheckSeq_ = pw_node_enum_params(muteNode_, 0, SPA_PARAM_Props, 0, 1, nullptr);
+        if (!finishLoop || muteCheckSeq_ < 0) return;
+        timespec deadline {};
+        if (pw_thread_loop_get_time(finishLoop, &deadline, kMuteCheckTimeoutNs) < 0) return;
+        muteCheckLoop_ = finishLoop;
+        while (muteCheckSeq_ >= 0 && pw_thread_loop_timed_wait_full(finishLoop, &deadline) == 0) {}
+        muteCheckLoop_ = nullptr;
+    }
+
+    size_t muteCheckedFrames() const { return muteCheckedFrames_; }
+    size_t verifiedRouteFrames() const { return verifiedRouteFrames_; }
+    std::optional<RecordingRoute> firstRoute() const { return history_.first(); }
 
     bool matches(NoiseMode mode) noexcept {
         const auto& route = currentRoute();
         return route && route->matchesRequestedNoise(mode, liveRequest_, liveState_);
+    }
+
+    std::optional<NoiseMode> recordableNoise(NoiseMode requested) noexcept {
+        const auto& route = currentRoute();
+        return route ? route->recordableNoise(requested, liveRequest_, liveState_) : std::nullopt;
     }
 
     const char* firstRouteLabel() const { return label(history_.first()); }
@@ -456,9 +511,32 @@ private:
     }
 
     void observeRecordedRoute() noexcept {
-        if (valid_ && history_.consistent() && frames_.load(std::memory_order_acquire) > 0) {
+        const auto count = frames_.load(std::memory_order_acquire);
+        if (valid_ && history_.consistent() && count > 0) {
             remember(currentRoute());
+            if (history_.consistent() && history_.first()) verifiedRouteFrames_ = count;
         }
+    }
+
+    void updateTapMute(int muted) {
+        if (tapMute_->exchange(muted) != muted) {
+            lastMuteChange_ = monotonicSeconds();
+            muteChangeThrough_ = frames_.load(std::memory_order_acquire);
+            muteChangedBeforeFirstBlock_ = muteChangeThrough_ == 0;
+        }
+    }
+
+    void readTapMute(int seq, bool muted) {
+        updateTapMute(muted);
+        if (seq < 0 || seq != muteCheckSeq_) return;
+        // Audio was queued upstream of the public mute. Only expose batches
+        // checked after capture and silence a whole batch if its state changed.
+        const size_t redactThrough = muted ? muteCheckThrough_ : std::min(muteCheckThrough_, muteChangeThrough_);
+        if (redactThrough > muteCheckedFrames_)
+            std::fill(muteMask_->begin() + muteCheckedFrames_, muteMask_->begin() + redactThrough, 1);
+        muteCheckedFrames_ = muteCheckThrough_;
+        muteCheckSeq_ = -1;
+        if (muteCheckLoop_) pw_thread_loop_signal(muteCheckLoop_, false);
     }
 
     void remember(const std::optional<RecordingRoute>& route) noexcept {
@@ -553,6 +631,7 @@ private:
                     if (name && kFramePublicMic == name) {
                         uint32_t props[] = {SPA_PARAM_Props};
                         node.watchesMute = pw_node_subscribe_params(node.proxy, props, 1) >= 0;
+                        if (node.watchesMute) node.route.muteNode_ = node.proxy;
                     }
                 }
                 try {
@@ -561,13 +640,13 @@ private:
                     node.route.valid_ = false;
                 }
             };
-            e.param = [](void* data, int, uint32_t param, uint32_t, uint32_t, const spa_pod* pod) {
+            e.param = [](void* data, int seq, uint32_t param, uint32_t, uint32_t, const spa_pod* pod) {
                 auto& node = *static_cast<Node*>(data);
-                if (!node.watchesMute || param != SPA_PARAM_Props || !pod) return;
+                if (node.proxy != node.route.muteNode_ || param != SPA_PARAM_Props || !pod) return;
                 bool muted = true;
                 if (spa_pod_parse_object(pod, SPA_TYPE_OBJECT_Props, nullptr,
                                          SPA_PROP_mute, SPA_POD_Bool(&muted)) >= 0) {
-                    node.route.tapMute_->store(muted, std::memory_order_release);
+                    node.route.readTapMute(seq, muted);
                 }
             };
             return e;
@@ -583,7 +662,12 @@ private:
             if (node == nodeProxies_.end() && link == links_.end()) return;
             observeStart();
             if (node != nodeProxies_.end()) {
-                if (node->second.watchesMute) tapMute_->store(-1, std::memory_order_release);
+                if (node->second.proxy == muteNode_ && muteNode_) {
+                    muteNode_ = nullptr;
+                    muteCheckSeq_ = -1;
+                    updateTapMute(-1);
+                    if (muteCheckLoop_) pw_thread_loop_signal(muteCheckLoop_, false);
+                }
                 nodes_.erase(node->second.key);
                 nodeProxies_.erase(node);
             }
@@ -625,6 +709,17 @@ private:
 
     const std::atomic<size_t>& frames_;
     std::atomic<int>* tapMute_;
+    std::vector<uint8_t>* muteMask_;
+    pw_node* muteNode_ = nullptr;
+    pw_thread_loop* muteCheckLoop_ = nullptr;
+    int muteCheckSeq_ = -1;
+    size_t muteCheckThrough_ = 0;
+    size_t muteCheckedFrames_ = 0;
+    size_t muteChangeThrough_ = 0;
+    size_t verifiedRouteFrames_ = 0;
+    double lastMuteChange_ = 0.0;
+    double muteCheckRetryAt_ = 0.0;
+    bool muteChangedBeforeFirstBlock_ = false;
     pw_stream* stream_ = nullptr;
     pw_registry* registry_ = nullptr;
     spa_hook registryListener_ {};
@@ -757,7 +852,7 @@ void VoiceCheck::recordProcess(bool tap) {
             if (frames > before) {
                 int previous = levelPeak_.load(std::memory_order_relaxed);
                 // The only competing store clears the peak to zero.
-                if (peak > previous &&
+                if (!tap && peak > previous &&
                     !levelPeak_.compare_exchange_strong(previous, peak, std::memory_order_relaxed)) {
                     levelPeak_.store(peak, std::memory_order_relaxed);
                 }
@@ -949,7 +1044,7 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
         auto* stream = captureHistory_ ? connectRecording(true) : nullptr;
         if (stream && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
     }
-    const bool ready = captureReady(requested.value_or(settings.noiseMode()), now);
+    const auto ready = captureReady(requested.value_or(settings.noiseMode()), now);
     const bool sharedReady = ready && settings.readyForVoiceCheck();
     const bool early = !sharedReady && requested && tapReady(settings.voiceTapSource, now);
     const auto historyEnd = tapPreroll_ ? tapPreroll_->end() : 0;
@@ -975,6 +1070,7 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
             const auto warmEnd = historyEnd - std::min(historyEnd, kRecordRewindFrames);
             if (!prepareEarlyCapture(clip, warmEnd)) nextEarlyPrepare_ = now + 1.0;
         }
+        return early && earlyRecording_ && earlyRecording_->matches(clip);
     } else {
         earlyRecording_.reset();
         earlyPrepareMode_.reset();
@@ -1021,7 +1117,7 @@ void VoiceCheck::updateRecordingTap(const std::string& target, double now) {
     auto* stream = connectStream("frame-mic-tuner-record-tap", true, true, true);
     if (!stream) return;
     tapStream_.store(stream, std::memory_order_release);
-    tapRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_, &tapMute_));
+    tapRoute_.reset(new (std::nothrow) RecordingNoiseRoute(recordFrames_, &tapMute_, &tapMuteMask_));
     if (!tapRoute_) {
         destroyRecordingTap();
         return;
@@ -1044,27 +1140,28 @@ void VoiceCheck::destroyRecordingTap() {
     tapProgressAt_ = 0.0;
 }
 
-bool VoiceCheck::captureReady(NoiseMode mode, double now) {
+std::optional<NoiseMode> VoiceCheck::captureReady(NoiseMode mode, double now) {
     auto* stream = captureStream_.load(std::memory_order_relaxed);
-    if (!stream || recordWriterActive_.load()) return false;
+    if (!stream || recordWriterActive_.load()) return std::nullopt;
     const auto state = pw_stream_get_state(stream, nullptr);
     const unsigned buffers = captureBuffers_.load(std::memory_order_relaxed);
     if (buffers != lastCaptureBuffers_) {
         lastCaptureBuffers_ = buffers;
         captureProgressAt_ = now;
     }
-    const bool matches = state == PW_STREAM_STATE_STREAMING && captureProgressAt_ > 0 &&
-                         now - captureProgressAt_ < kNoProgressSec && recordRoute_ && recordRoute_->matches(mode);
-    if (!matches) {
+    const auto actual = state == PW_STREAM_STATE_STREAMING && captureProgressAt_ > 0 &&
+                        now - captureProgressAt_ < kNoProgressSec && recordRoute_
+        ? recordRoute_->recordableNoise(mode) : std::nullopt;
+    if (!actual) {
         captureMatchingMode_.reset();
-        return false;
+        return std::nullopt;
     }
-    if (captureMatchingMode_ != mode) {
-        captureMatchingMode_ = mode;
+    if (captureMatchingMode_ != actual) {
+        captureMatchingMode_ = actual;
         captureMatchBuffers_ = buffers;
         captureMatchAt_ = monotonicSeconds();
     }
-    return buffers != captureMatchBuffers_;
+    return buffers != captureMatchBuffers_ ? actual : std::nullopt;
 }
 
 bool VoiceCheck::tapReady(const std::string& target, double now) {
@@ -1131,6 +1228,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     recordProgressAt_ = nowSeconds();
     recordDeadline_ = recordProgressAt_ + kVoiceMaxSec + kNoProgressSec;
     levelPeak_ = 0;
+    tapMeteredFrames_ = 0;
 
     // The first callback takes the recording boundary from the prepared stream
     // history, including audio that arrived while the click was being handled.
@@ -1140,13 +1238,20 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     auto* stream = captureStream_.load(std::memory_order_relaxed);
     if (!cancelled && captureOnDemand_ && settings.readyForVoiceCheck() && !stream && !recordWriterActive_.load())
         stream = connectRecording(false);
+    const auto actual = !captureOnDemand_ && settings.readyForVoiceCheck()
+        ? captureReady(pending_.noiseMode, recordProgressAt_) : std::nullopt;
+    const bool fallback = actual && actual != pending_.noiseMode;
     const bool sharedReady = settings.readyForVoiceCheck() &&
         (captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load() :
-         captureReady(pending_.noiseMode, recordProgressAt_) && pressedAt >= captureMatchAt_);
-    const bool early = !cancelled && !sharedReady && !captureOnDemand_ && requested &&
-                       tapReady(settings.voiceTapSource, recordProgressAt_);
-    if (early) {
+         actual && (pressedAt >= captureMatchAt_ || fallback));
+    bool early = false;
+    if (!cancelled && !sharedReady && !captureOnDemand_ && requested && tapReady(settings.voiceTapSource, recordProgressAt_)) {
         setRecordingNoise(pending_, settings, *requested, profile);
+        early = *requested == NoiseMode::Off || (earlyRecording_ && earlyRecording_->matches(pending_));
+    }
+    if (fallback) {
+        setRecordingNoise(pending_, settings, *actual);
+        pressedAt = std::max(pressedAt, captureMatchAt_);
     }
     if (!cancelled && sharedReady && !captureOnDemand_) {
         const spa_dict_item props[] = {{"frame-mic.voice-standby", "false"}};
@@ -1158,6 +1263,7 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
         recordFrames_.store(0, std::memory_order_relaxed);
         auto* route = early ? tapRoute_.get() : recordRoute_.get();
         if (route) route->resetHistory();
+        if (early) tapRoute_->beginMuteChecks(pressedAt);
         recordPressedAt_.store(pressedAt, std::memory_order_relaxed);
         recordFromTap_.store(early, std::memory_order_release);
         pending_.id = nextId_++;
@@ -1220,7 +1326,7 @@ bool VoiceCheck::processEarlyCapture(size_t frames, bool finish) {
         }
     }
     return earlyRecording_->warm(*tapPreroll_, tapWarmEnd_) &&
-           earlyRecording_->process(recordBuffer_.data(), frames, finish);
+           earlyRecording_->process(recordBuffer_.data(), tapMuteMask_.data(), frames, finish);
 }
 
 void VoiceCheck::finishRecording(const char* reason, bool failed) {
@@ -1232,39 +1338,56 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     recordFromTap_.store(false, std::memory_order_release);
     // Copy only the published prefix. A concurrent callback can still append
     // beyond that prefix, and its write position is kept until the next clip.
-    const size_t count = recordFrames_.load(std::memory_order_acquire);
-    const uint32_t nodeId = pw_stream_get_node_id(stream);
+    size_t count = recordFrames_.load(std::memory_order_acquire);
+    const uint32_t nodeId = stream ? pw_stream_get_node_id(stream) : PW_ID_ANY;
     const StreamFailure failure = early ? StreamFailure{} : recordFailure_;
     const char* startMode = "unverified";
     const char* endMode = "unverified";
     std::optional<RecordingRoute> verifiedRoute;
     auto* route = early ? tapRoute_.get() : recordRoute_.get();
     if (route && !failure.reason && count >= kMinClipFrames) {
+        if (early) route->observeStart();
         endMode = route->observeEnd();
         startMode = route->firstRouteLabel();
         verifiedRoute = route->takeVerifiedRoute();
+        if (early) {
+            const size_t captured = count;
+            if (!verifiedRoute) verifiedRoute = route->firstRoute();
+            count = std::min(count, route->verifiedRouteFrames());
+            route->checkTapMute(count, loop_);
+            count = std::min(count, route->muteCheckedFrames());
+            if (count < captured && !failed) {
+                failed = true;
+                reason = "early_capture_incomplete";
+            }
+        }
     }
     const spa_dict_item props[] = {{"frame-mic.voice-standby", "true"}};
     const spa_dict dict = SPA_DICT_INIT_ARRAY(props);
-    if (early) {
-        if (failed) destroyRecordingTap();
-    } else if (captureOnDemand_ || failed || failure.reason || pw_stream_update_properties(stream, &dict) < 0) {
+    if (!early && (captureOnDemand_ || failed || failure.reason || !stream || pw_stream_update_properties(stream, &dict) < 0)) {
         destroyStandbyRecording();
         nextRecordPrepare_ = 0.0;
     }
     pw_thread_loop_unlock(loop_);
 
-    const bool rendered = !early || count < kMinClipFrames || (!failed && verifiedRoute &&
-        verifiedRoute->noiseMode == NoiseMode::Off && processEarlyCapture(count, true));
+    if (early && count >= kMinClipFrames) {
+        if (!verifiedRoute || verifiedRoute->noiseMode != NoiseMode::Off) {
+            count = 0;
+            failed = true;
+        } else if (!processEarlyCapture(count, true)) {
+            count = std::min(count, earlyRecording_ ? earlyRecording_->renderedFrames() : 0);
+            failed = true;
+        }
+    }
     earlyRecording_.reset();
+    if (early && failed) {
+        pw_thread_loop_lock(loop_);
+        destroyRecordingTap();
+        pw_thread_loop_unlock(loop_);
+    }
     auto pending = std::exchange(pending_, {});
     const auto sourceName = std::exchange(recordSourceName_, {});
     if (early && count >= kMinClipFrames) {
-        if (!rendered) {
-            diagnosticLog(LOG_WARNING, "event=voice.record_finished outcome=early_record_failed reason=%s", reason);
-            error_ = VoiceError::Record;
-            return;
-        }
         verifiedRoute->noiseMode = pending.noiseMode;
         startMode = endMode = noiseModeName(pending.noiseMode);
     }
@@ -1291,6 +1414,7 @@ void VoiceCheck::finishRecording(const char* reason, bool failed) {
     }
     if (failure.reason) reason = failure.reason;
     if (failed || failure.reason) {
+        error_ = VoiceError::Record;
         diagnosticLog(LOG_WARNING, "event=voice.record_interrupted clip=%llu reason=%s detail=%s",
                       static_cast<unsigned long long>(pending.id), reason, failure.detail);
     }
@@ -1413,7 +1537,10 @@ bool VoiceCheck::update() {
     if (recording()) {
         const bool early = recordFromTap_.load(std::memory_order_relaxed);
         const size_t frames = recordFrames_.load(std::memory_order_acquire);
-        if (early) earlyFrames = frames;
+        if (early && tapRoute_) {
+            tapRoute_->checkTapMute(frames);
+            earlyFrames = tapRoute_->muteCheckedFrames();
+        }
         if (frames != lastRecordFrames_) {
             lastRecordFrames_ = frames;
             recordProgressAt_ = now;
@@ -1454,6 +1581,14 @@ bool VoiceCheck::update() {
     pw_thread_loop_unlock(loop_);
 
     bool changed = false;
+    if (earlyFrames && *earlyFrames > tapMeteredFrames_) {
+        int peak = 0;
+        for (size_t frame = tapMeteredFrames_; frame < *earlyFrames; ++frame) {
+            if (!tapMuteMask_[frame]) peak = std::max(peak, std::abs(static_cast<int>(recordBuffer_[frame])));
+        }
+        tapMeteredFrames_ = *earlyFrames;
+        levelPeak_.store(std::max(peak, levelPeak_.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+    }
     if (earlyFrames && !full && !recordFailure && !processEarlyCapture(*earlyFrames, false)) {
         recordFailure = "early_noise_processing_failed";
     }

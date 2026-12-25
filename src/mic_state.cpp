@@ -1400,6 +1400,19 @@ std::optional<NoiseSelection> readNoiseSelection(const char* key = kNoiseModeKey
     return NoiseSelection{current, result.out[start] - '0'};
 }
 
+bool cancelNoiseSelection(int selection, const NoiseSelection& previous, const std::function<bool()>& cancelled) {
+    if (!cancelled || !cancelled()) return false;
+    if (previous.current == selection) return true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto actual = readNoiseSelection();
+        if (!actual) continue;
+        // A completed save or a separate writer takes ownership of the value.
+        if (actual->current != selection || actual->saved != previous.saved || actual->saved == selection) break;
+        setNoiseSelection(previous.current);
+    }
+    return true;
+}
+
 bool saveNoiseSelection(int selection) {
     // Older wpctl versions save the previous value if set and save are combined.
     const CommandResult save = runCommand({"wpctl", "settings", "--save", kNoiseModeKey});
@@ -1443,7 +1456,7 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
         } else {
             const auto deadline = steady_clock::now() + seconds(4);
             do {
-                if (cancelled && cancelled()) return MicError::None;
+                if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
                 const auto live = readLiveNoiseState();
                 if (!live.value || live.active() == selection || live.failed() == selection) {
                     const auto graph = readNoiseGraph(mode);
@@ -1459,7 +1472,9 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
                     if ((sameRequest || legacy) && graph.liveNoise.active() == selection && graph.livePath) {
                         // The shared source is already on the selected DSP. A
                         // reconnecting recorder or a save error cannot undo it.
-                        return saveIfCurrent() ? MicError::None : MicError::WriteNs;
+                        if (saveIfCurrent()) return MicError::None;
+                        if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
+                        return MicError::WriteNs;
                     }
                 }
                 std::this_thread::sleep_for(milliseconds(100));
@@ -1471,11 +1486,11 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
         }
     }
 
+    if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
     // The live DSP retries a failed request on the same public source, keeping
     // the previous denoiser or working dry capture until it can take over.
     if (initial.captureProtected && submitted) return error;
     const auto actual = readNoiseSelection();
-    if (cancelled && cancelled()) return MicError::None;
     const int restore = initial.captureProtected && initial.livePath && initial.liveNoise.active()
         ? initial.liveNoise.active() : previous->current;
     if (actual && actual->current == selection && restore != selection) {
@@ -1491,9 +1506,9 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
                 running.liveRequest.generation() == running.liveNoise.generation();
             const bool captureReady = running.warmReady ||
                 (!running.warmRequired && running.livePath && !running.frameRecorders.empty());
+            if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
             if (confirmed && captureReady && running.liveNoise.failed() == selection &&
-                backup > static_cast<int>(NoiseMode::Off) && (!cancelled || !cancelled()) &&
-                setNoiseSelection(backup).ok()) {
+                backup > static_cast<int>(NoiseMode::Off) && setNoiseSelection(backup).ok()) {
                 if (saveNoiseSelection(backup) && savedFallback) *savedFallback = static_cast<NoiseMode>(backup);
             }
         }
@@ -1573,7 +1588,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
             routeError = verifyRoute(true);
         }
     }
-    if (cancelled && cancelled()) return MicError::None;
+    if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
     if (routeError == MicError::None && actual && actual->current == selection) {
         if (actual->saved == selection) return MicError::None;
         // Check both values even if wpctl timed out after sending the save.
@@ -1583,8 +1598,9 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
         if (actual && actual->current == selection && actual->saved == selection) return MicError::None;
     }
 
+    if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
     // Restore the live value after a failed switch or save, provided it is still ours.
-    if (previous->current != selection && actual && actual->current == selection && (!cancelled || !cancelled())) {
+    if (previous->current != selection && actual && actual->current == selection) {
         setNoiseSelection(previous->current);
         actual = readNoiseSelection();
         if (actual && actual->current == previous->current) {
