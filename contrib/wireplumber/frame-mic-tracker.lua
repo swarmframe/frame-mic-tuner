@@ -61,7 +61,7 @@ local DEFERRED_KEY = "frame-mic.noise-deferred"
 local FFT_LEGACY = 3
 local valve_noise = { ns_source = true, dsp_source = true }
 local selected_ns, policy_noise, live_pair, live_source_generation
-local selected_ec
+local selected_ec, capture_for_source
 local bypass_echo = false
 local echo_enabled
 local OWN_EC_SOURCE = "frame_mic_ec_source"
@@ -140,18 +140,22 @@ SimpleEventHook {
         return
       end
     end
-    -- Cold starts and echo policy changes have no staged target. The stock
-    -- smart filter may not be the one WirePlumber chose for the loopback.
-    if policy_noise == 2 and not bypass_filters then
+    -- WirePlumber sorts even disabled filters. A denoiser registered after
+    -- our AEC can move it behind EQ, where eq_capture's raw-device pin
+    -- leaves it out of the path. Connect both sides of the selected AEC.
+    if not bypass_filters and (selected_ec or policy_noise == 2) then
       local input
-      if name == BUILTIN_CAPTURE_LOOPBACK and not valve_noise[target_name] then
-        input = COMPAT_VALVE.source
-      elseif name == "frame_mic_ec_capture" and selected_ec then
-        -- With the shared source parked, smart ordering can skip the EQ.
+      if selected_ec and name == "frame_mic_ec_capture" then
         input = "eq_source"
-      elseif name == COMPAT_VALVE.capture then
+      elseif selected_ec and selected_ns and name == capture_for_source (selected_ns) then
+        input = OWN_EC_SOURCE
+      elseif policy_noise == 2 and name == BUILTIN_CAPTURE_LOOPBACK and not valve_noise[target_name] then
+        input = COMPAT_VALVE.source
+      elseif policy_noise == 2 and name == COMPAT_VALVE.capture then
         input = echo_enabled and not bypass_echo and (selected_ec and OWN_EC_SOURCE or "echo_cancel_source")
             or "eq_source"
+      elseif selected_ec and policy_noise == 1 and not selected_ns and name == BUILTIN_CAPTURE_LOOPBACK then
+        input = OWN_EC_SOURCE
       end
       if input then
         local candidate = om:lookup { type = "SiLinkable", Constraint { "node.name", "=", input } }
@@ -458,7 +462,7 @@ local function pin_target (route, defaults, id, target)
   defaults:set (id, "target.object", "Spa:String", target)
 end
 
-local function capture_for_source (name)
+capture_for_source = function (name)
   if name == BUILTIN_SOURCE_LOOPBACK then return BUILTIN_CAPTURE_LOOPBACK end
   if name == LIVE_SOURCE then return LIVE_CAPTURE end
   if name == OWN_EC_SOURCE then return "frame_mic_ec_capture" end

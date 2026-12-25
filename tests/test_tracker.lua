@@ -887,6 +887,19 @@ targets.frame_mic_ec_source = target ("frame_mic_ec_source")
 set ("frame-mic.auto-gain", false)
 set ("frame-mic.echo-cancel", true)
 stores.filters[0]["frame-mic.compat-prepare-supported"] = nil
+-- A disabled denoiser registering after the custom AEC can put EQ ahead
+-- of AEC in WirePlumber's smart order, leaving the AEC off the public path.
+for _, mode in ipairs ({ 4, 1 }) do
+  set ("frame-mic.noise-mode", mode)
+  assert (protected_target ("frame_mic_ec_capture", bare) == targets.eq_source,
+      "the no-gain echo canceller must take EQ even when it is sorted last")
+  assert (protected_target (live_capture, targets.eq_source) == targets.frame_mic_ec_source,
+      "the shared filter must not skip the no-gain echo canceller")
+end
+set ("frame-mic.auto-gain", true)
+local stock_echo = target ("echo_cancel_source")
+assert (protected_target (live_capture, stock_echo) == stock_echo, "release the no-gain path when AGC returns")
+set ("frame-mic.auto-gain", false)
 set ("frame-mic.noise-mode", 2)
 assert (enabled ("ns_source") and not enabled (live_source) and (live_request () & 7) ~= 2)
 assert (protected_target (capture, bare) == targets.ns_source, "stock RNN must take over from protected silence")
