@@ -23,6 +23,7 @@ USERCTL = ("systemctl", "--user", "--no-pager")
 APP_UNITS = tuple(f"{APP}{suffix}.service" for suffix in ("", "-denoise", "-update"))
 AUDIO_UNITS = ("pipewire.service", "pipewire.socket", "pipewire-pulse.service", "pipewire-pulse.socket", "wireplumber.service")
 SESSION_UNITS = (*APP_UNITS, *AUDIO_UNITS, "steamvr.service")
+AUDIO_PROCESSES = f"{APP},frame-mic-audio,pipewire,pipewire-pulse,wireplumber,vrserver,vrdashboard"
 
 
 def utc_now():
@@ -265,6 +266,11 @@ def collect_journal(bundle):
                    ("journalctl", "--no-pager", "--quiet", "-o", "short-iso-precise",
                     "--since=-7days", "-n", "2000", "--grep=frame-mic-diag level=", f"_UID={os.getuid()}"), timeout=20)
     bundle.command("journal/app-crashes.txt", ("coredumpctl", "--no-pager", "list", APP))
+    bundle.command("journal/filter-crashes.txt", ("coredumpctl", "--no-pager", "list", "frame-mic-audio"))
+    bundle.command("journal/audio-memory.txt",
+                   ("journalctl", "--no-pager", "-o", "short-iso-precise", "--since=-7days", "-n", "300",
+                    "--grep=(?i)(oom|out of memory|killed|memory pressure).*(frame-mic|pipewire|wireplumber)"
+                    "|(frame-mic|pipewire|wireplumber).*(oom|out of memory|killed|memory pressure)"))
 
 
 def collect_installation(bundle, roots, state):
@@ -333,21 +339,51 @@ def manager_paths(bundle):
         return {}
 
 
+def collect_resources(bundle, units):
+    # ps reports actual per-thread scheduling, including RTKit clamping.
+    bundle.command("system/audio-threads.txt",
+                   ("ps", "-L", "-C", AUDIO_PROCESSES, "-o",
+                    "pid,lwp,cls,rtprio,pri,ni,psr,pcpu,stat,comm"))
+    for resource in ("cpu", "memory"):
+        bundle.copy(f"system/{resource}-pressure.txt", Path("/proc/pressure") / resource)
+    for block in units.decode(errors="replace").split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        unit = fields.get("Id")
+        if unit not in (*APP_UNITS[:2], "pipewire.service", "wireplumber.service"):
+            continue
+        prefix = f"system/resources/{unit}"
+        pid = fields.get("MainPID", "")
+        if pid.isdecimal() and int(pid) > 0:
+            for name in ("limits", "oom_score", "oom_score_adj", "schedstat"):
+                bundle.copy(f"{prefix}/{name}", Path("/proc") / pid / name)
+        group = fields.get("ControlGroup", "")
+        if not group.startswith("/") or ".." in Path(group).parts:
+            continue
+        root = Path("/sys/fs/cgroup") / group.lstrip("/")
+        for name in ("cpu.weight", "cpu.stat", "cpu.pressure", "memory.low", "memory.current",
+                     "memory.peak", "memory.events", "memory.pressure"):
+            bundle.copy(f"{prefix}/{name}", root / name)
+
+
 def collect(bundle, live_seconds=0):
     if live_seconds:
         collect_live_audio(bundle, live_seconds)
     collect_recordings(bundle)
     collect_graph(bundle)
 
-    properties = "Id,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,Result,NRestarts,ExecMainStatus,ControlGroup"
+    properties = ("Id,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,"
+                  "Result,NRestarts,ExecMainCode,ExecMainStatus,ControlGroup,Slice,CPUWeight,CPUUsageNSec,"
+                  "MemoryCurrent,MemoryPeak,MemoryLow,MemoryMax,ManagedOOMPreference,OOMPolicy,OOMScoreAdjust,"
+                  "LimitRTPRIO,LimitNICE,LimitMEMLOCK,Restart,RestartUSec,RestartSteps,RestartMaxDelayUSec")
     bundle.command("system/user-unit-status.txt", (*USERCTL, "status", "-n", "25", *SESSION_UNITS))
-    bundle.command("system/user-unit-properties.txt", (*USERCTL, "show", "--property", properties, *SESSION_UNITS))
+    units = bundle.command("system/user-unit-properties.txt", (*USERCTL, "show", "--property", properties, *SESSION_UNITS))
+    collect_resources(bundle, units)
     bundle.command("system/user-unit-files.txt", (*USERCTL, "cat", *SESSION_UNITS))
     bundle.command("system/kernel.txt", ("uname", "-a"))
     bundle.command("system/uptime.txt", ("uptime",))
     bundle.command("system/filesystems.txt", ("df", "-h", HOME, "/tmp"))
     bundle.command("system/audio-processes.txt",
-                   ("ps", "-ww", "-C", f"{APP},frame-mic-audio,pipewire,pipewire-pulse,wireplumber,vrserver,vrdashboard",
+                   ("ps", "-ww", "-C", AUDIO_PROCESSES,
                     "-o", "pid,ppid,%cpu,%mem,etime,stat,args"))
     bundle.command("system/packages.txt",
                    ("pacman", "-Q", "pipewire", "libpipewire", "pipewire-pulse", "wireplumber", "alsa-lib"))

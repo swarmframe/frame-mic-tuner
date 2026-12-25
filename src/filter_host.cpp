@@ -6,6 +6,9 @@
 #include <spa/param/props.h>
 
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sched.h>
+#include <unistd.h>
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -47,6 +50,7 @@ using CaptureEpoch = std::array<char, 1024>;
 struct CaptureHealth {
     pw_stream* stream = nullptr;
     std::atomic<unsigned> frames {0};
+    std::atomic<pid_t> dataThread {0};
     unsigned lastFrames = 0;
     unsigned epochStartFrames = 0;
     unsigned stalled = 0;
@@ -58,6 +62,7 @@ struct CaptureHealth {
         if (stream) pw_stream_destroy(stream);
         stream = nullptr;
         frames.store(0, std::memory_order_relaxed);
+        dataThread.store(0, std::memory_order_relaxed);
         lastFrames = epochStartFrames = stalled = 0;
         health = "waiting";
         flowing = false;
@@ -101,6 +106,7 @@ struct CaptureHealth {
 };
 
 static_assert(std::atomic<unsigned>::is_always_lock_free);
+static_assert(std::atomic<pid_t>::is_always_lock_free);
 
 pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& listener, bool warm,
                               const char* target = kFrameSource, const char* name = "frame-mic-tuner-capture-health") {
@@ -120,6 +126,8 @@ pw_stream* connectHealthProbe(pw_core* core, CaptureHealth& health, spa_hook& li
         result.version = PW_VERSION_STREAM_EVENTS;
         result.process = [](void* data) {
             auto& health = *static_cast<CaptureHealth*>(data);
+            if (!health.dataThread.load(std::memory_order_relaxed))
+                health.dataThread.store(gettid(), std::memory_order_relaxed);
             auto* buffer = pw_stream_dequeue_buffer(health.stream);
             if (!buffer) return;
             const auto* audio = buffer->buffer;
@@ -160,6 +168,9 @@ struct CaptureProbe {
     uint32_t filtersId = PW_ID_ANY;
     uint32_t filtersVersion = 0;
     unsigned metadataTicks = 0;
+    unsigned schedulingTicks = 0;
+    pid_t loggedThread = 0;
+    int loggedPolicy = -1, loggedPriority = -1, loggedNice = 0;
     spa_hook registryListener {}, metadataListener {}, streamListener {};
     CaptureHealth health;
     CaptureHealth compatHealth;
@@ -423,7 +434,32 @@ struct CaptureProbe {
         writeGraphTag();
     }
 
+    // Query the thread that actually delivered PCM, after the asynchronous
+    // RTKit request. Keep scheduler queries and logging off the audio loop.
+    void checkScheduling() {
+        if (++schedulingTicks < 2000 / kCheckMs) return;
+        schedulingTicks = 0;
+        const pid_t tid = health.dataThread.load(std::memory_order_relaxed);
+        if (!tid) return;
+        const int policy = sched_getscheduler(tid);
+        sched_param params {};
+        if (policy < 0 || sched_getparam(tid, &params) < 0) return;
+        const int nice = getpriority(PRIO_PROCESS, 0);
+        if (tid == loggedThread && policy == loggedPolicy && params.sched_priority == loggedPriority &&
+            nice == loggedNice) return;
+        loggedThread = tid;
+        loggedPolicy = policy;
+        loggedPriority = params.sched_priority;
+        loggedNice = nice;
+        const int base = policy & ~SCHED_RESET_ON_FORK;
+        const bool realtime = base == SCHED_FIFO || base == SCHED_RR;
+        std::fprintf(stderr, "frame-mic-diag level=%s event=filters.scheduling control_nice=%d "
+                     "data_tid=%d policy=%d priority=%d realtime=%d\n",
+                     realtime ? "notice" : "warning", nice, tid, base, params.sched_priority, realtime);
+    }
+
     void update() {
+        checkScheduling();
         // PipeWire 1.6.8 can stop forwarding metadata changes to existing
         // subscribers when a different reader exits during its initial sync.
         // A new binding receives the current snapshot. Preserve the running

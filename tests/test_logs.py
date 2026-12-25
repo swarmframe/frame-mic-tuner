@@ -5,12 +5,26 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import collect_frame_logs, logs
 
 
 class DiagnosticBundleTests(unittest.TestCase):
+    def test_audio_resources_use_active_unit_paths_and_skip_unrelated_services(self):
+        bundle = Mock()
+        collect_frame_logs.collect_resources(bundle, (
+            b"Id=frame-mic-tuner-denoise.service\nMainPID=1995\nControlGroup=/session.slice/mic.service\n\n"
+            b"Id=pipewire.service\nMainPID=0\nControlGroup=\n\n"
+            b"Id=wireplumber.service\nMainPID=0\nControlGroup=/../../etc\n\n"
+            b"Id=unrelated.service\nMainPID=21\nControlGroup=/other\n"))
+        self.assertIn("frame-mic-audio", " ".join(bundle.command.call_args.args[1]))
+        paths = {str(call.args[1]) for call in bundle.copy.call_args_list}
+        self.assertIn("/proc/1995/oom_score_adj", paths)
+        self.assertIn("/sys/fs/cgroup/session.slice/mic.service/memory.events", paths)
+        self.assertIn("/sys/fs/cgroup/session.slice/mic.service/cpu.stat", paths)
+        self.assertFalse(any("/proc/0/" in p or ".." in p or "/other/" in p or "/proc/21/" in p for p in paths))
+
     def fetch_bundle(self, directory, events, journal_result, graph=b"[]", graph_result=None, live_seconds=0):
         def write_bundle(argv, *, input, stdout, check):
             self.assertEqual(argv[0], "ssh")

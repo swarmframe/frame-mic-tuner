@@ -24,7 +24,9 @@ def live_snapshot(staging, commands):
     units_path = "system/user-unit-properties.txt"
     unit_names = {"frame-mic-tuner.service", "frame-mic-tuner-denoise.service",
                   "pipewire.service", "wireplumber.service"}
-    properties = {"LoadState", "ActiveState", "SubState", "Result", "NRestarts", "MainPID", "ExecMainStatus"}
+    properties = {"LoadState", "ActiveState", "SubState", "Result", "NRestarts", "MainPID", "ExecMainCode",
+                  "ExecMainStatus", "Slice", "CPUWeight", "MemoryCurrent", "MemoryPeak", "MemoryLow",
+                  "ManagedOOMPreference", "Restart", "RestartUSec"}
     units = {}
     for block in (staging / units_path).read_text(encoding="utf-8", errors="replace").split("\n\n"):
         fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)

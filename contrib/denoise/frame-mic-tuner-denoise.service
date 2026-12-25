@@ -7,12 +7,20 @@ BindsTo=pipewire.service wireplumber.service
 
 [Service]
 Type=exec
+# Keep the audio host alongside PipeWire. These are best-effort protections
+# under contention, not CPU reservations or hard memory limits.
+Slice=session.slice
+CPUWeight=150
+MemoryLow=32M
+ManagedOOMPreference=avoid
 # Cover the startup helper and the legacy pipewire -c host as well.
 Environment="PIPEWIRE_REMOTE=[pipewire-0-manager,pipewire-0]"
 Environment="FRAME_MIC_TRACKER_FRAGMENT=@TRACKER_FRAGMENT@"
 ExecStart=:/usr/bin/python3 "%h/.local/bin/frame-mic-tuner-uninstall" --run-filters "@CONFIG_PATH@"
 Restart=on-failure
-RestartSec=5
+RestartSec=1s
+RestartSteps=4
+RestartMaxDelaySec=15s
 
 [Install]
 WantedBy=pipewire.service wireplumber.service

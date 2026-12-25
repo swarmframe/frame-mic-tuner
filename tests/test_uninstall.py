@@ -1847,6 +1847,11 @@ with open(sys.argv[1], "r+b") as source:
         unit = self.paths["config"] / "systemd/user" / shared.FILTER
         remote = "[pipewire-0-manager,pipewire-0]"
         self.assertIn(f'Environment="PIPEWIRE_REMOTE={remote}"', unit.read_text())
+        for line in ("Slice=session.slice", "CPUWeight=150", "MemoryLow=32M", "ManagedOOMPreference=avoid",
+                     "Restart=on-failure", "RestartSec=1s", "RestartSteps=4", "RestartMaxDelaySec=15s"):
+            self.assertIn(line, unit.read_text().splitlines())
+        for config in (self.denoise, self.denoise.parent / shared.FILTER_COMPAT_CONFIG):
+            self.assertIn("nice.level = -11 rt.prio = 87", config.read_text())
         with patch.dict(os.environ, {"PIPEWIRE_REMOTE": "pipewire-0"}), \
                 patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
             for tool in ("pw-cli", "pw-dump", "pw-metadata", "pw-link", "wpctl"):
