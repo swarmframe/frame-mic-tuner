@@ -28,9 +28,18 @@ int main(int argc, char** argv) {
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!check(library != nullptr, library ? "" : dlerror())) return 1;
     auto describe = reinterpret_cast<const LADSPA_Descriptor* (*)(unsigned long)>(dlsym(library, "ladspa_descriptor"));
-    auto select = reinterpret_cast<LiveNoiseControl>(dlsym(library, kLiveNoiseControl));
-    if (!check(describe && select, "Could not load the live filter interface")) return 1;
+    auto selectLegacy = reinterpret_cast<LiveNoiseControl>(dlsym(library, kLiveNoiseControl));
+    auto selectGraph = reinterpret_cast<LiveNoiseGraphControl>(dlsym(library, kLiveNoiseGraphControl));
+    if (!check(describe && selectLegacy && selectGraph, "Could not load the live filter interface")) return 1;
     const auto& descriptor = *describe(0);
+    const auto endPort = descriptor.PortNames + descriptor.PortCount;
+    const auto graphPort = std::find(descriptor.PortNames, endPort, std::string_view(kLiveNoiseGraphPort));
+    if (!check(graphPort != endPort, "Could not find the graph tag control")) return 1;
+    const auto tagPort = static_cast<unsigned long>(graphPort - descriptor.PortNames);
+    float inputGraph = 1;
+    const auto select = [&](uint64_t request, uint64_t* frames) {
+        return selectGraph(request, static_cast<uint16_t>(inputGraph), frames);
+    };
     auto instance = descriptor.instantiate(&descriptor, 48000);
     if (!check(instance != nullptr, "Could not instantiate the live filter")) return 1;
 
@@ -40,6 +49,7 @@ int main(int argc, char** argv) {
     descriptor.connect_port(instance, 0, input.data());
     descriptor.connect_port(instance, 1, output.data());
     for (size_t i = 0; i < controls.size(); ++i) descriptor.connect_port(instance, 2 + i, &controls[i]);
+    descriptor.connect_port(instance, tagPort, &inputGraph);
     descriptor.activate(instance);
 
     uint64_t requested = 0;
@@ -214,6 +224,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < controls.size(); ++i) descriptor.connect_port(instance, 2 + i, &controls[i]);
             descriptor.connect_port(instance, 0, input.data());
             descriptor.connect_port(instance, 1, output.data());
+            descriptor.connect_port(instance, tagPort, &inputGraph);
             descriptor.activate(instance);
             input.fill(0.1f);
             const auto recoveryRequest = LiveNoiseRequest::make(4, 8);
@@ -280,24 +291,52 @@ int main(int argc, char** argv) {
     ok &= check(apply(xiph).applied(xiph), "The latest request did not take over");
     ok &= check(controls.back() == 1440, "XiphRNN did not report its native latency");
     ok &= check(!apply(xiph).applied(LiveNoiseRequest::make(5, 5)), "A stale acknowledgement matched a new request");
+    ok &= check(LiveNoiseState{selectLegacy(xiph.value, nullptr)}.applied(xiph),
+                "An existing filter host could not read a single graph's status");
 
     auto replacement = descriptor.instantiate(&descriptor, 48000);
-    ok &= check(replacement && apply(xiph).applied(xiph), "Instantiating a second graph reset the active status");
+    ok &= check(replacement && apply(xiph).applied(xiph), "Instantiating a second graph reset the selected graph");
     if (replacement) {
         descriptor.activate(replacement);
         std::array<float, 480> replacementOutput {};
         descriptor.connect_port(replacement, 0, input.data());
         descriptor.connect_port(replacement, 1, replacementOutput.data());
-        const auto replacementRequest = LiveNoiseRequest::make(1, 8);
-        uint64_t oldFrames = 0;
-        uint64_t newFrames = 0;
-        select(replacementRequest.value, &oldFrames);
+        float replacementGraph = 2;
+        descriptor.connect_port(replacement, tagPort, &replacementGraph);
+        uint64_t before = 0, after = 0;
+        const auto replacementState = [&](uint64_t* frames = nullptr) {
+            return LiveNoiseState{selectGraph(xiph.value, 2, frames)};
+        };
+        ok &= check(!replacementState(&before).applied(xiph), "A cold graph inherited another graph's acknowledgement");
+        descriptor.run(instance, input.size());
+        ok &= check(!replacementState(&after).applied(xiph) && after == before,
+                    "A working predecessor advanced the cold graph's watchdog");
+
         descriptor.run(replacement, input.size());
-        const auto newGraph = LiveNoiseState{select(replacementRequest.value, &newFrames)};
-        ok &= check(newGraph.applied(replacementRequest) && newFrames - oldFrames == input.size(),
-                    "A stopped predecessor hid the active state or heartbeat of the replacement graph");
+        descriptor.run(instance, input.size());
+        ok &= check(!replacementState(&after).applied(xiph) && after - before == input.size() &&
+                        std::all_of(replacementOutput.begin(), replacementOutput.end(), [](float value) { return value == 0; }),
+                    "An overlapping graph certified the replacement before its DSP was warm");
+        for (int i = 0; i < 35; ++i) {
+            descriptor.run(replacement, input.size());
+            replacementState();
+        }
+        ok &= check(replacementState(&before).applied(xiph), "The replacement did not confirm its own warm DSP");
+        descriptor.run(instance, input.size());
+        ok &= check(replacementState(&after).applied(xiph) && after == before,
+                    "The predecessor masked a stall after the replacement became ready");
+        ok &= check(!LiveNoiseState{selectLegacy(xiph.value, nullptr)}.active(),
+                    "An existing filter host received an acknowledgement with two graphs registered");
+
+        inputGraph = replacementGraph;
+        descriptor.run(instance, input.size());
+        descriptor.run(replacement, input.size());
+        ok &= check(!replacementState(&after).active() && after == before,
+                    "Two instances with the same graph tag must leave readiness and progress unconfirmed");
+        inputGraph = 1;
         descriptor.cleanup(replacement);
-        ok &= check(apply(xiph).applied(xiph), "Destroying another graph erased the active status");
+        run(1);
+        ok &= check(apply(xiph).applied(xiph), "The original graph did not resume reporting its own status");
     }
     uint64_t processedFrames = 0;
     select(xiph.value, &processedFrames);

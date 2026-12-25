@@ -3,16 +3,19 @@
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
 
 #include <sys/prctl.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -163,7 +166,11 @@ struct CaptureProbe {
     unsigned retryDelay = 0;
     CaptureEpoch requestedEpoch {};
     void* liveLibrary = nullptr;
-    LiveNoiseControl switchNoise = nullptr;
+    LiveNoiseGraphControl switchNoise = nullptr;
+    std::map<uint32_t, uint32_t> liveCaptures;
+    pw_node* liveCapture = nullptr;
+    uint32_t liveCaptureId = PW_ID_ANY;
+    uint16_t graphTag = 0;
     LiveNoiseRequest liveRequest;
     uint64_t livePublished = 0;
     uint64_t lastDspFrames = 0;
@@ -178,20 +185,29 @@ struct CaptureProbe {
         if (const char* directory = std::getenv("LADSPA_PATH")) {
             const auto path = std::string(directory) + "/" + kLiveNoisePlugin;
             liveLibrary = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (liveLibrary) switchNoise = reinterpret_cast<LiveNoiseControl>(dlsym(liveLibrary, kLiveNoiseControl));
+            if (liveLibrary)
+                switchNoise = reinterpret_cast<LiveNoiseGraphControl>(dlsym(liveLibrary, kLiveNoiseGraphControl));
         }
         if (!registry) return;
         static const pw_registry_events events = {
             PW_VERSION_REGISTRY_EVENTS,
             [](void* data, uint32_t id, uint32_t, const char* type, uint32_t version, const spa_dict* props) {
-                if (std::string_view(type) != PW_TYPE_INTERFACE_Metadata || !props) return;
-                const char* name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+                if (!props) return;
                 auto& probe = *static_cast<CaptureProbe*>(data);
-                if (name && std::string_view(name) == "filters" && !probe.filters) probe.bind(id, version);
+                const std::string_view interface = type;
+                if (interface == PW_TYPE_INTERFACE_Metadata) {
+                    const char* name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+                    if (name && std::string_view(name) == "filters" && !probe.filters) probe.bind(id, version);
+                } else if (interface == PW_TYPE_INTERFACE_Node) {
+                    const char* name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+                    if (name && std::string_view(name) == kLiveNoiseCapture) probe.liveCaptures.emplace(id, version);
+                }
             },
             [](void* data, uint32_t id) {
                 auto& probe = *static_cast<CaptureProbe*>(data);
                 if (id == probe.filtersId) probe.releaseMetadata();
+                probe.liveCaptures.erase(id);
+                if (id == probe.liveCaptureId) probe.releaseLiveCapture();
             },
         };
         pw_registry_add_listener(registry, &registryListener, &events, this);
@@ -201,6 +217,7 @@ struct CaptureProbe {
         health.reset();
         compatHealth.reset();
         releaseMetadata();
+        releaseLiveCapture();
         if (registry) {
             spa_hook_remove(&registryListener);
             pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry));
@@ -255,7 +272,8 @@ struct CaptureProbe {
                     const std::string_view legacy = key && value ? value : "";
                     if (!probe.liveRequest.value && legacy.size() == 1 && legacy[0] >= '1' && legacy[0] <= '6')
                         probe.liveRequest = LiveNoiseRequest::make(legacy[0] - '0', 1);
-                    if (probe.switchNoise) probe.switchNoise(probe.liveRequest.value, nullptr);
+                    const uint16_t tag = probe.liveCapture && probe.liveCaptures.size() == 1 ? probe.graphTag : 0;
+                    if (probe.switchNoise) probe.switchNoise(probe.liveRequest.value, tag, nullptr);
                 }
                 if (key && std::string_view(key) == kLiveNoiseState) probe.livePublished = LiveNoiseState::parse(value ? value : "").value;
                 return 0;
@@ -281,7 +299,47 @@ struct CaptureProbe {
         liveInPath.reset();
         liveRequest = {};
         livePublished = 0;
-        if (switchNoise) switchNoise(0, nullptr);
+        if (switchNoise) switchNoise(0, 0, nullptr);
+    }
+
+    void releaseLiveCapture() {
+        if (liveCapture) pw_proxy_destroy(reinterpret_cast<pw_proxy*>(liveCapture));
+        liveCapture = nullptr;
+        liveCaptureId = PW_ID_ANY;
+    }
+
+    uint16_t tagLiveCapture() {
+        // The installed mono filter has one capture node. Wait for the graph
+        // to settle if two copies are registered, so either can finish running.
+        if (liveCaptures.size() != 1) {
+            releaseLiveCapture();
+            return 0;
+        }
+        const auto [id, version] = *liveCaptures.begin();
+        if (id == liveCaptureId) return graphTag;
+        releaseLiveCapture();
+        if (graphTag == UINT16_MAX) return 0;
+        liveCapture = static_cast<pw_node*>(pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Node,
+            std::min(version, uint32_t{PW_VERSION_NODE}), 0));
+        if (!liveCapture) return 0;
+        const float tag = ++graphTag;
+        uint8_t buffer[256];
+        spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+        spa_pod_frame object, params;
+        spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+        spa_pod_builder_prop(&builder, SPA_PROP_params, 0);
+        spa_pod_builder_push_struct(&builder, &params);
+        const auto name = std::string("noise_suppressor_mono:") + kLiveNoiseGraphPort;
+        spa_pod_builder_string(&builder, name.c_str());
+        spa_pod_builder_float(&builder, tag);
+        spa_pod_builder_pop(&builder, &params);
+        const auto* props = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &object));
+        if (pw_node_set_param(liveCapture, SPA_PARAM_Props, 0, props) < 0) {
+            releaseLiveCapture();
+            return 0;
+        }
+        liveCaptureId = id;
+        return graphTag;
     }
 
     void update() {
@@ -303,7 +361,7 @@ struct CaptureProbe {
         }
         if (switchNoise) {
             uint64_t frames = 0;
-            uint64_t current = switchNoise(liveRequest.value, &frames);
+            uint64_t current = switchNoise(liveRequest.value, tagLiveCapture(), &frames);
             // Monitor the selected graph even if its first DSP callback never
             // ran. Probe replacement must not reset this deadline.
             const bool monitorLive = liveInPath.value_or(!captureBypass && LiveNoiseState{current}.available(1));

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,16 +29,17 @@ constexpr int kXiph = 5;
 constexpr int kExperimental = 6;
 constexpr unsigned kBlock = 1024;
 constexpr auto kNoPort = std::numeric_limits<unsigned long>::max();
+constexpr unsigned kGraphTagShift = 48;
+constexpr uint64_t kStateMask = (uint64_t{1} << kGraphTagShift) - 1;
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 std::atomic<uint64_t> request {0};
 struct Switcher;
 std::mutex instancesMutex;
 std::list<Switcher*> instances;
-uint64_t observedProgress = 0;
 uint64_t heartbeat = 0;
 
 enum Port : unsigned long {
-    Input, Output, Vad, Grace, LegacyStrength, V2Strength, V3Strength, Latency, PortCount
+    Input, Output, Vad, Grace, LegacyStrength, V2Strength, V3Strength, Latency, GraphTag, PortCount
 };
 
 struct FilterLibrary { const char* name; const char* label; };
@@ -195,7 +197,7 @@ struct Switcher {
     std::atomic<uint64_t> status {0};
     std::atomic<uint64_t> processedFrames {0};
     uint64_t observedFrames = 0;
-    uint64_t lastProgress = 0;
+    uint16_t graphTag = 0;
     std::atomic<uint64_t> prepareRequest {0};
     std::atomic<uint64_t> prepareFailure {0};
     std::atomic<unsigned> available {1U << kOff};
@@ -222,7 +224,6 @@ struct Switcher {
     ~Switcher() {
         const std::lock_guard lock(instancesMutex);
         instances.remove(this);
-        if (instances.empty()) observedProgress = heartbeat = 0;
     }
 
     void refreshAvailability() {
@@ -328,11 +329,12 @@ struct Switcher {
         const bool settling = current && current == selection.mode() && latency != algorithm(current)->actualLatency;
         const uint64_t generation = settling ? 0 : selection.generation();
         const uint64_t state = available.load(std::memory_order_acquire) |
-            (current << 8) | (failed << 12) | (generation << 16);
+            (current << 8) | (failed << 12) | (generation << 16) | (uint64_t{graphTag} << kGraphTagShift);
         if (status.load(std::memory_order_relaxed) != state) status.store(state, std::memory_order_release);
     }
 
     void reset() {
+        graphTag = 0;
         current = candidate = failed = standby = 0;
         selection = {};
         fadePosition = candidateFrames = standbyFrames = retryFrames = failedBackups = 0;
@@ -437,7 +439,13 @@ struct Switcher {
     }
 
     void run(unsigned long frames) {
-        if (!ports[Input] || !ports[Output]) return;
+        if (!frames || !ports[Input] || !ports[Output]) return;
+        const float tag = ports[GraphTag] ? *ports[GraphTag] : 0.0f;
+        const auto nextTag = tag >= 1 && tag <= UINT16_MAX ? static_cast<uint16_t>(tag) : uint16_t{0};
+        if (nextTag != graphTag) {
+            status.fetch_and(kStateMask, std::memory_order_acq_rel);
+            graphTag = nextTag;
+        }
         for (unsigned long offset = 0; offset < frames;) {
             const auto count = static_cast<unsigned>(std::min<unsigned long>(kBlock, frames - offset));
             select({request.load(std::memory_order_acquire)});
@@ -485,11 +493,11 @@ struct Switcher {
             }
             render(outgoing, incoming, input, ports[Output] + offset, count);
             releaseUnused();
-            publish();
             offset += count;
         }
         if (ports[Latency]) *ports[Latency] = latency;
-        processedFrames.fetch_add(frames, std::memory_order_relaxed);
+        processedFrames.fetch_add(frames, std::memory_order_release);
+        publish();
     }
 
     void render(Algorithm* outgoing, Algorithm* incoming, const float* input, float* output, unsigned count) {
@@ -547,12 +555,15 @@ struct Switcher {
 
 constexpr int audioIn = kPortAudio | kPortInput, audioOut = kPortAudio | kPortOutput;
 constexpr int controlIn = kPortControl | kPortInput, controlOut = kPortControl | kPortOutput;
-const LADSPA_PortDescriptor kPorts[] = {audioIn, audioOut, controlIn, controlIn, controlIn, controlIn, controlIn, controlOut};
+const LADSPA_PortDescriptor kPorts[] = {
+    audioIn, audioOut, controlIn, controlIn, controlIn, controlIn, controlIn, controlOut, controlIn
+};
 const char* const kNames[] = {"Input", "Output", "VAD Threshold (%)", "VAD Grace Period (ms)",
-                             "Legacy Strength (dB)", "FFT-v2 Strength (dB)", "FFT-Experimental Strength (dB)", "latency"};
+                             "Legacy Strength (dB)", "FFT-v2 Strength (dB)", "FFT-Experimental Strength (dB)",
+                             "latency", kLiveNoiseGraphPort};
 const LADSPA_PortRangeHint kHints[] = {{}, {}, {kHintBounded, 0, 100}, {kHintBounded, 0, 2000},
     {kHintBounded | kHintDefaultMiddle, 0, 40}, {kHintBounded | kHintDefaultMiddle, 0, 40},
-    {kHintBounded | kHintDefaultMiddle, 0, 40}, {}};
+    {kHintBounded | kHintDefaultMiddle, 0, 40}, {}, {kHintBounded, 0, UINT16_MAX}};
 const LADSPA_Descriptor kDescriptor = {
     0x46ad05, "frame_mic_live_noise", kHardRtCapable, "Frame Mic Tuner live noise suppression",
     "Swarmframe", "MIT", PortCount, kPorts, kNames, kHints, nullptr,
@@ -568,6 +579,34 @@ const LADSPA_Descriptor kDescriptor = {
     nullptr, nullptr, nullptr,
     [](LADSPA_Handle handle) { delete static_cast<Switcher*>(handle); },
 };
+
+uint64_t observeNoise(uint64_t selection, std::optional<uint16_t> graph, uint64_t* frames) {
+    request.store(selection, std::memory_order_release);
+    const std::lock_guard lock(instancesMutex);
+    uint64_t available = 0;
+    uint64_t state = 0;
+    uint64_t progress = 0;
+    unsigned matching = 0;
+    for (auto* instance : instances) {
+        instance->prepare();
+        const auto before = instance->status.load(std::memory_order_acquire);
+        const auto currentFrames = instance->processedFrames.load(std::memory_order_acquire);
+        const auto snapshot = instance->status.load(std::memory_order_acquire);
+        const auto advanced = currentFrames - instance->observedFrames;
+        instance->observedFrames = currentFrames;
+        available |= instance->available.load(std::memory_order_relaxed);
+        if (graph && (*graph == 0 || *graph != before >> kGraphTagShift ||
+                      *graph != snapshot >> kGraphTagShift)) continue;
+        ++matching;
+        state = snapshot & kStateMask;
+        progress = advanced;
+    }
+    // Two instances can overlap while a graph is replaced. Only the DSP
+    // processing the selected PipeWire capture may advance its watchdog.
+    if (matching == 1) heartbeat += progress;
+    if (frames) *frames = heartbeat;
+    return matching == 1 ? state : available;
+}
 
 }  // namespace
 
@@ -612,22 +651,10 @@ extern "C" __attribute__((visibility("default"))) const RecordedNoiseProcessor* 
 }
 
 extern "C" __attribute__((visibility("default"))) uint64_t frame_mic_live_noise_v2(uint64_t selection, uint64_t* frames) {
-    request.store(selection, std::memory_order_release);
-    // Retired graphs may remain registered. Report the most recently processing
-    // instance and keep the heartbeat monotonic across overlapping graphs.
-    const std::lock_guard lock(instancesMutex);
-    Switcher* running = nullptr;
-    const auto progress = ++observedProgress;
-    for (auto* instance : instances) {
-        instance->prepare();
-        const auto currentFrames = instance->processedFrames.load(std::memory_order_relaxed);
-        if (currentFrames != instance->observedFrames) {
-            heartbeat += currentFrames - instance->observedFrames;
-            instance->observedFrames = currentFrames;
-            instance->lastProgress = progress;
-        }
-        if (!running || (instance->lastProgress && instance->lastProgress >= running->lastProgress)) running = instance;
-    }
-    if (frames) *frames = heartbeat;
-    return running ? running->status.load(std::memory_order_acquire) : 0;
+    return observeNoise(selection, std::nullopt, frames);
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t frame_mic_live_noise_v3(
+    uint64_t selection, uint16_t graph, uint64_t* frames) {
+    return observeNoise(selection, graph, frames);
 }

@@ -11,8 +11,11 @@ inline constexpr char kLiveNoisePlugin[] = "frame-mic-live-noise.so";
 inline constexpr char kLiveNoiseRequest[] = "frame-mic.live-noise-request";
 inline constexpr char kLiveNoiseState[] = "frame-mic.live-noise-state";
 inline constexpr char kLiveNoiseControl[] = "frame_mic_live_noise_v2";
+inline constexpr char kLiveNoiseGraphControl[] = "frame_mic_live_noise_v3";
+inline constexpr char kLiveNoiseGraphPort[] = "Graph tag";
 inline constexpr uint64_t kLiveNoiseStalled = uint64_t{1} << 7;
 using LiveNoiseControl = uint64_t (*)(uint64_t request, uint64_t* frames);
+using LiveNoiseGraphControl = uint64_t (*)(uint64_t request, uint16_t graph, uint64_t* frames);
 inline constexpr char kRecordedNoiseProcessor[] = "frame_mic_recorded_noise_processor_v1";
 struct RecordedNoiseProcessor {
     void* (*create)(const char* libraryDirectory, int mode, unsigned rate, float vad, float grace,
