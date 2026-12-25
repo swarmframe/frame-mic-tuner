@@ -57,7 +57,7 @@ def check_graph(wp, host_running, loopback):
         time.sleep(0.1)
 
 
-def check_capture(mode, loopback):
+def check_capture(mode, loopback, source="frame_mic_live_noise_source"):
     deadline = time.monotonic() + 4
     while True:
         objects = shared.graph()
@@ -66,12 +66,16 @@ def check_capture(mode, loopback):
         state = int(metadata.get("frame-mic.live-noise-state", 0))
         nodes = {obj["id"]: shared.node_props(obj).get("node.name") for obj in objects
                  if obj["type"] == "PipeWire:Interface:Node"}
-        ports = {link["input-port-id"] for obj in objects if obj["type"] == "PipeWire:Interface:Link"
-                 and (link := obj["info"])["state"] == "active"
-                 and nodes.get(link["output-node-id"]) == "frame_mic_live_noise_source"
-                 and nodes.get(link["input-node-id"]) == loopback}
-        if (metadata.get("frame-mic.capture-status") == "ready" and request & 7 == mode
-                and state >> 16 == request >> 3 and (state >> 8) & 7 == mode and len(ports) == 2):
+        channels = {obj["id"]: shared.node_props(obj).get("audio.channel") for obj in objects
+                    if obj["type"] == "PipeWire:Interface:Port"}
+        ports = {(link["output-port-id"], link["input-port-id"]) for obj in objects
+                 if obj["type"] == "PipeWire:Interface:Link" and (link := obj["info"])["state"] == "active"
+                 and nodes.get(link["output-node-id"]) == source and nodes.get(link["input-node-id"]) == loopback}
+        stereo = {(channels.get(out), channels.get(inp)) for out, inp in ports} == {("FL", "FL"), ("FR", "FR")}
+        confirmed = (request & 7 == mode and state >> 16 == request >> 3 and (state >> 8) & 7 == mode
+                     if source == "frame_mic_live_noise_source"
+                     else str(metadata.get("frame-mic.capture-epoch", "")).startswith(f"{mode}/"))
+        if metadata.get("frame-mic.capture-status") == "ready" and confirmed and stereo:
             return ports
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Capture not ready for mode {mode}: {metadata}, loopback ports={ports}")
@@ -160,6 +164,19 @@ def test_startup(root, home):
                                    "{ direction: Input, mode: dsp, monitor: true, format: { mediaType: audio,"
                                    " mediaSubtype: raw, format: F32P, channels: 1, position: [ MONO ] } }")
                 check_graph(wp, False, loopback)
+
+            # Simulate an older host without the live protocol. Keep a mono
+            # client open through handoffs between all independent filters.
+            filters.write_text(template.replace("frame-mic.live-noise.protocol = 2", "frame-mic.live-noise.protocol = 1"))
+            with running(sys.executable, "-B", root / "uninstall.py", "--run-filters", filters):
+                check_graph(wp, True, loopback)
+                check_capture(4, loopback, "frame_mic_fft_v2_source")
+                with running("pw-record", "--target", shared.FRAME_MIC, "--channels", "1", "--raw", home / "compat.raw"):
+                    for mode, name in ((3, "denoise"), (5, "xiphrnn"), (6, "fft_v3"), (4, "fft_v2")):
+                        shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, str(mode))
+                        check_capture(mode, loopback, f"frame_mic_{name}_source")
+                if (home / "compat.raw").stat().st_size < 4800:
+                    raise RuntimeError("No sustained PCM during compatibility switches")
 
 
 if __name__ == "__main__":

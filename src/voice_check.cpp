@@ -504,7 +504,8 @@ private:
             links.reserve(links_.size());
             for (const auto& [id, link] : links_) {
                 if (link.input != PW_ID_ANY) {
-                    links.push_back({std::to_string(link.output), std::to_string(link.input), link.active});
+                    links.push_back({std::to_string(link.output), std::to_string(link.input), link.active, false,
+                                     link.outputPort, link.inputPort});
                 }
             }
             cachedRoute_ = traceRecordingRoute(nodes_, links, std::to_string(recorderId), liveState_.active());
@@ -564,6 +565,8 @@ private:
         spa_hook listener {};
         uint32_t output = PW_ID_ANY;
         uint32_t input = PW_ID_ANY;
+        uint32_t outputPort = PW_ID_ANY;
+        uint32_t inputPort = PW_ID_ANY;
         bool active = false;
 
         ~Link() {
@@ -590,9 +593,12 @@ private:
     };
 
     void updateNode(const std::string& key, const pw_node_info& info) {
-        if (!(info.change_mask & (PW_NODE_CHANGE_MASK_STATE | PW_NODE_CHANGE_MASK_PROPS))) return;
+        if (!(info.change_mask & (PW_NODE_CHANGE_MASK_STATE | PW_NODE_CHANGE_MASK_PROPS |
+                                  PW_NODE_CHANGE_MASK_INPUT_PORTS | PW_NODE_CHANGE_MASK_OUTPUT_PORTS))) return;
         const auto current = nodes_.find(key);
         NoiseRouteNode node = current == nodes_.end() ? NoiseRouteNode{} : current->second;
+        if (info.change_mask & PW_NODE_CHANGE_MASK_INPUT_PORTS) node.stereoInput = info.n_input_ports == 2;
+        if (info.change_mask & PW_NODE_CHANGE_MASK_OUTPUT_PORTS) node.stereoOutput = info.n_output_ports == 2;
         if (info.change_mask & PW_NODE_CHANGE_MASK_STATE) node.available = info.state != PW_NODE_STATE_ERROR;
         if ((info.change_mask & PW_NODE_CHANGE_MASK_PROPS) && info.props != nullptr) {
             const auto property = [&](const char* key) -> std::string_view {
@@ -610,7 +616,8 @@ private:
             const auto& previous = current->second;
             if (node.name == previous.name && node.group == previous.group &&
                 node.available == previous.available && node.audioSource == previous.audioSource &&
-                node.recorder == previous.recorder) return;
+                node.recorder == previous.recorder && node.stereoInput == previous.stereoInput &&
+                node.stereoOutput == previous.stereoOutput) return;
         }
         observeStart();
         nodes_.insert_or_assign(key, std::move(node));
@@ -703,11 +710,14 @@ private:
             e.info = [](void* data, const pw_link_info* info) {
                 auto& link = *static_cast<Link*>(data);
                 const bool active = info->state == PW_LINK_STATE_ACTIVE;
-                if (link.output == info->output_node_id && link.input == info->input_node_id && link.active == active)
+                if (link.output == info->output_node_id && link.input == info->input_node_id &&
+                    link.outputPort == info->output_port_id && link.inputPort == info->input_port_id && link.active == active)
                     return;
                 link.route.observeStart();
                 link.output = info->output_node_id;
                 link.input = info->input_node_id;
+                link.outputPort = info->output_port_id;
+                link.inputPort = info->input_port_id;
                 link.active = active;
                 link.route.observeChange();
             };

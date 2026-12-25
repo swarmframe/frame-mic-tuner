@@ -1607,6 +1607,31 @@ int runSelfTest() {
                    ",\"input-node-id\":" + std::to_string(to) + ",\"state\":\"" + state + "\"}}";
         };
         const std::string graph = "[" + nodes + filter;
+        {
+            std::string stereo = graph;
+            stereo.insert(stereo.find("\"props\"", stereo.find("\"id\":2")), "\"n-input-ports\":2,");
+            stereo.insert(stereo.find("\"props\"", stereo.find("\"id\":6")), "\"n-output-ports\":2,");
+            stereo += link(1, 5) + link(3, 4);
+            const auto channel = [&](int output, int input, const char* state = "active") {
+                auto edge = link(6, 2, state);
+                edge.insert(edge.find("\"state\""), "\"output-port-id\":" + std::to_string(output) +
+                            ",\"input-port-id\":" + std::to_string(input) + ",");
+                return edge;
+            };
+            const auto left = channel(31, 41);
+            const auto right = channel(32, 42);
+            const auto valid = stereo + left + right + "]";
+            expect("A stereo filter can feed a mono recorder through both loopback ports",
+                   parseNoiseRoute(NoiseMode::XiphRnn, valid) == NoiseRoute::Active &&
+                   parseRecordingNoiseMode(valid, 4) == NoiseMode::XiphRnn);
+            for (const auto& partial : {left, right, left + channel(32, 42, "paused"),
+                                        left + channel(32, 41), left + channel(31, 42)}) {
+                const auto broken = stereo + partial + "]";
+                expect("A missing, paused or duplicated stereo port cannot verify a recording",
+                       parseNoiseRoute(NoiseMode::XiphRnn, broken) == NoiseRoute::Unfiltered &&
+                       !parseRecordingNoiseMode(broken, 4));
+            }
+        }
         const std::string otherSources = R"json(,
             {"id":7,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"eq_capture","media.class":"Stream/Input/Audio","node.virtual":true,"node.link-group":"eq"}}},
             {"id":8,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"eq_source","node.link-group":"eq"}}},

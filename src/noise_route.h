@@ -16,6 +16,8 @@ struct NoiseRouteNode {
     bool running = false;
     bool available = true;
     bool audioSource = false;
+    bool stereoInput = false;
+    bool stereoOutput = false;
 };
 
 struct NoiseRouteLink {
@@ -23,6 +25,8 @@ struct NoiseRouteLink {
     std::string input;
     bool active;
     bool paused = false;
+    uint32_t outputPort = UINT32_MAX;
+    uint32_t inputPort = UINT32_MAX;
 };
 
 using NoiseRouteNodes = std::map<std::string, NoiseRouteNode>;

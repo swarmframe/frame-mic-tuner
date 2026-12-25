@@ -129,15 +129,18 @@ local function add_node (name, class, group, is_filter, target)
       ["steamos.mic_filter"] = is_filter and "true" or nil },
     connect = function (self, signal, callback) self[signal] = callback end,
     get_state = function (self) return self.state or "running" end,
+    get_n_input_ports = function (self) return self.inputs or 1 end,
+    get_n_output_ports = function (self) return self.outputs or 1 end,
   }
   audio:add (ids[name], node)
   if is_filter then filters:add (ids[name], node) end
   if class == "Stream/Input/Audio" then streams:add (ids[name], node) end
 end
 local link_serial = 0
-local function link (from, to, state, key)
+local function link (from, to, state, key, output_port, input_port)
   link_serial = link_serial + 1
   links:add (key or to, { ["global-properties"] = { ["link.input.node"] = ids[to], ["link.output.node"] = ids[from],
+    ["link.input.port"] = input_port, ["link.output.port"] = output_port,
     ["object.serial"] = tostring (link_serial) },
     state = state or "active" })
 end
@@ -778,7 +781,15 @@ local function live_active (mode)
 end
 live_active (4)
 link (raw, live_capture)
-link (live_source, loopback)
+audio.objects[ids[live_source]].outputs = 2
+audio.objects[ids[loopback]].inputs = 2
+link (live_source, loopback, "active", loopback, "31", "41")
+advance (250)
+assert (epoch () == "pending", "one active stereo channel cannot certify the loopback")
+link (live_source, loopback, "active", "right", "31", "42")
+advance (250)
+assert (epoch () == "pending", "two links from one stereo output are incomplete")
+link (live_source, loopback, "active", "right", "32", "42")
 advance (250)
 local live_epoch = epoch ()
 assert (live_epoch:match ("^1/"))
@@ -788,6 +799,16 @@ select_source (mic)
 probe_properties["frame-mic.capture-epoch"] = live_epoch
 advance (250)
 assert (status () == "ready")
+links:remove ("right")
+advance (250)
+assert (status () == "pending" and epoch () == "pending", "losing FR invalidates a flowing probe")
+audio.objects[ids[live_source]].outputs = 1
+audio.objects[ids[loopback]].inputs = 1
+advance (250)
+live_epoch = epoch ()
+probe_properties["frame-mic.capture-epoch"] = live_epoch
+advance (250)
+assert (status () == "ready", "a negotiated mono path needs only one port")
 add_node ("live-switch-game", "Stream/Input/Audio", nil, false, mic)
 link (mic, "live-switch-game")
 set ("frame-mic.noise-mode", 6)
@@ -977,9 +998,20 @@ advance (250)
 assert (enabled ("frame_mic_fft_v2_source") and stores.filters[0][prepare_key] == compat_epoch,
     "a public link alone must not retire the old filter while the probe is stalled")
 props["frame-mic.capture-health"] = "flowing"
+audio.objects[ids.frame_mic_fft_v3_source].outputs = 2
+audio.objects[ids[loopback]].inputs = 2
+link ("frame_mic_fft_v3_source", loopback, "active", loopback, "31", "41")
+link ("frame_mic_fft_v3_source", loopback, "paused", "right", "32", "42")
+advance (250)
+assert (enabled ("frame_mic_fft_v2_source") and stores.filters[0][prepare_key] == compat_epoch,
+    "a flowing mono probe cannot complete a handoff while FR is paused")
+links.objects.right.state = "active"
 advance (250)
 assert (not enabled ("frame_mic_fft_v2_source") and enabled ("frame_mic_fft_v3_source") and
     stores.filters[0]["frame-mic.compat-prepare"] == "", "retire the old filter and temporary probe after the handoff")
+links:remove ("right")
+audio.objects[ids.frame_mic_fft_v3_source].outputs = 1
+audio.objects[ids[loopback]].inputs = 1
 
 set ("frame-mic.noise-mode", 4)
 props["frame-mic.capture-epoch"] = stores.filters[0][prepare_key]

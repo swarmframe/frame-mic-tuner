@@ -449,6 +449,28 @@ end
 
 local valve_echo = { echo_cancel_source = true, dsp_source = true }
 
+-- Use negotiated DSP ports: even a mono stream may be remixed to FL/FR.
+-- A second link to the same port cannot replace a missing channel.
+local function complete_channels (destination, incoming)
+  if not destination then return false end
+  local first
+  for _, link in ipairs (incoming) do
+    if link.active then
+      local source = link.source
+      if not source then return false end
+      if not destination.stereo_in and
+          not (destination.name == BUILTIN_CAPTURE_LOOPBACK and source.stereo_out) then return true end
+      if not link.input_port or not link.output_port then return false end
+      if first then
+        return first.source == source and first.input_port ~= link.input_port and
+            (not source.stereo_out or first.output_port ~= link.output_port)
+      end
+      first = link
+    end
+  end
+  return false
+end
+
 local function recording_routes (defaults)
   local nodes, by_name, by_serial, by_path, inputs = {}, {}, {}, {}, {}
   local health_probe, compat_probe
@@ -459,6 +481,7 @@ local function recording_routes (defaults)
       local recorder = props ["media.class"] == "Stream/Input/Audio" and props ["node.virtual"] ~= "true"
           and props ["frame-mic.voice-standby"] ~= "true"
       local entry = { name = name, group = props ["node.link-group"], id = id,
+        stereo_in = node:get_n_input_ports () == 2, stereo_out = node:get_n_output_ports () == 2,
         serial = props ["object.serial"] or id,
         recorder = recorder,
         target = props ["target.object"], target_id = props ["node.target"],
@@ -485,6 +508,7 @@ local function recording_routes (defaults)
     if input and output then
       local incoming = inputs[input] or {}
       incoming[#incoming + 1] = { source = nodes[output], active = link.state == "active",
+        input_port = props["link.input.port"], output_port = props["link.output.port"],
         serial = props["object.serial"] or props["object.id"] }
       inputs[input] = incoming
       -- The reference link is allowed to be paused while the speakers are quiet.
@@ -494,6 +518,9 @@ local function recording_routes (defaults)
     end
   end
 
+  for id, incoming in pairs (inputs) do
+    incoming.complete = complete_channels (nodes[id], incoming)
+  end
   local monitored, current, monitors_loopback, monitors_other_frame = {}, {}, false, false
   local pending, started = false, {}
   for id, node in pairs (nodes) do
@@ -503,6 +530,7 @@ local function recording_routes (defaults)
       started[node.serial] = { since = since, running = node.running }
       local incoming = inputs[id]
       local frame_inputs, active_frame, other_source, active_other = {}, false, false, false
+      frame_inputs.complete = incoming and incoming.complete
       for _, link in ipairs (incoming or {}) do
         if link.source then
           if link.source.frame_source then
@@ -559,7 +587,7 @@ local function recording_routes (defaults)
   if health_probe then
     local incoming = inputs[health_probe.id]
     for _, link in ipairs (incoming or {}) do
-      if link.active and link.source and link.source.name == BUILTIN_SOURCE_LOOPBACK then
+      if incoming.complete and link.active and link.source and link.source.name == BUILTIN_SOURCE_LOOPBACK then
         probe_input = incoming
         break
       end
@@ -580,8 +608,9 @@ local function recording_routes (defaults)
     require_all = not not require_all
     local through_filter
     local function connected (incoming, filtered, depth)
+      if not incoming or not incoming.complete then return false end
       local active = false
-      for _, link in ipairs (incoming or {}) do
+      for _, link in ipairs (incoming) do
         if link.active then
           if not link.source or not through_filter (link.source, filtered, depth) then return false end
           if signature and link.serial then signature[link.serial] = true end
@@ -612,8 +641,10 @@ local function recording_routes (defaults)
   local muted = monitors_loopback and not monitors_other_frame and loopback and loopback.serial == muted_loopback
   local function active_source (name)
     local destination = by_name[name]
+    local incoming = destination and inputs[destination.id]
+    if not incoming or not incoming.complete then return nil end
     local from
-    for _, link in ipairs (destination and inputs[destination.id] or {}) do
+    for _, link in ipairs (incoming) do
       if link.active and link.source then
         if from and from ~= link.source.name then return nil end
         from = link.source.name

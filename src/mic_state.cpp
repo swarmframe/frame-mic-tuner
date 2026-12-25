@@ -282,6 +282,7 @@ struct NoiseGraph {
     bool preparesCapture = false;
     bool warmRequired = false;
     bool warmReady = false;
+    bool probeLinked = false;
     bool voiceStandby = false;
     bool livePath = false;
     bool liveCapable = false;
@@ -307,12 +308,13 @@ NoiseMode filterMode(const std::string& name) {
 
 NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<NoiseRouteLink>& links,
                               NoiseMode mode, const std::string& recorderId, bool allowPausedPreparation = true,
-                              int activeLiveNoise = 0) {
+                              int activeLiveNoise = 0, const std::string& flowingProbe = {}) {
     NoiseGraph graph;
     struct Link {
         const NoiseRouteNode* source;
         bool active;
         bool paused;
+        const NoiseRouteLink* ports = nullptr;
     };
     std::multimap<std::string, std::string> idsByName;
     bool hasCapture = false;
@@ -333,8 +335,30 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     std::map<std::string, std::vector<Link>> inputs;
     for (const auto& link : links) {
         const auto from = nodes.find(link.output);
-        inputs[link.input].push_back({from == nodes.end() ? nullptr : &from->second, link.active, link.paused});
+        inputs[link.input].push_back({from == nodes.end() ? nullptr : &from->second, link.active, link.paused, &link});
     }
+
+    // Match the tracker's negotiated-port check. A mono client can have one
+    // port or two if PipeWire mixes down after the link.
+    const auto completeChannels = [&](const std::vector<Link>& incoming, bool allowPaused) {
+        const Link* first = nullptr;
+        for (const auto& link : incoming) {
+            if (!link.active && !(allowPaused && link.paused)) continue;
+            if (!link.source) return false;
+            if (!link.ports) return true;  // Synthetic start at the public source.
+            const auto destination = nodes.find(link.ports->input);
+            if (destination == nodes.end()) return false;
+            if (!destination->second.stereoInput &&
+                !(destination->second.name == kBuiltinLoopbackStream && link.source->stereoOutput)) return true;
+            if (link.ports->inputPort == UINT32_MAX || link.ports->outputPort == UINT32_MAX) return false;
+            if (first) {
+                return first->source == link.source && first->ports->inputPort != link.ports->inputPort &&
+                       (!link.source->stereoOutput || first->ports->outputPort != link.ports->outputPort);
+            }
+            first = &link;
+        }
+        return false;
+    };
 
     // PipeWire links end at stream boundaries. Follow each filter's matching capture stream upstream.
     struct FilterPath {
@@ -345,6 +369,7 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
     };
     const auto traceInputs = [&](const auto& trace, const std::vector<Link>& incoming, FilterPath downstream,
                                  int depth, bool allowPaused = false, bool preNoiseOnly = false) -> std::optional<FilterPath> {
+        if (!completeChannels(incoming, allowPaused)) return std::nullopt;
         std::optional<FilterPath> commonPath;
         for (const Link& link : incoming) {
             if (!link.active && !(allowPaused && link.paused)) continue;
@@ -482,6 +507,12 @@ NoiseGraph classifyNoiseGraph(const NoiseRouteNodes& nodes, const std::vector<No
         const std::vector<Link> upstream {{&nodes.at(begin->second), true, false}};
         const auto path = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation);
         graph.livePath = path && path->liveNoise;
+        const auto probe = inputs.find(flowingProbe);
+        if (path && probe != inputs.end() && completeChannels(probe->second, false)) {
+            graph.probeLinked = std::all_of(probe->second.begin(), probe->second.end(), [&](const Link& link) {
+                return !link.active || link.source == upstream.front().source;
+            });
+        }
         if (path) graph.voiceTapSource = path->voiceTapSource;
         else if (activeLiveNoise == 0) {
             const auto tap = traceInputs(traceInputs, upstream, {}, kMaxStages, allowPausedPreparation, true);
@@ -591,10 +622,14 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
             const auto* protocol = props->get("frame-mic.live-noise.protocol");
             liveCapable |= protocol && protocol->text == "2";
         }
+        const auto* inputPorts = info->get("n-input-ports");
+        const auto* outputPorts = info->get("n-output-ports");
         nodes.emplace(id->text, NoiseRouteNode{name->text, group ? group->text : "", identity,
                                                target ? target->text : "", recorder,
                                                state && state->text == "running", available,
-                                               mediaClass && mediaClass->text == "Audio/Source"});
+                                               mediaClass && mediaClass->text == "Audio/Source",
+                                               inputPorts && inputPorts->number == 2,
+                                               outputPorts && outputPorts->number == 2});
     }
 
     std::vector<NoiseRouteLink> links;
@@ -607,7 +642,13 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
         const JsonValue* input = info->get("input-node-id");
         const JsonValue* output = info->get("output-node-id");
         if (!state || !input || !output) continue;
-        links.push_back({output->text, input->text, state->text == "active", state->text == "paused"});
+        const auto portId = [&](const char* key) -> uint32_t {
+            const auto* port = info->get(key);
+            return port && port->isNumber() && port->number >= 0 && port->number < UINT32_MAX
+                ? static_cast<uint32_t>(port->number) : UINT32_MAX;
+        };
+        links.push_back({output->text, input->text, state->text == "active", state->text == "paused",
+                         portId("output-port-id"), portId("input-port-id")});
         const JsonValue* props = info->get("props");
         const JsonValue* serial = props ? props->get("object.serial") : nullptr;
         if (!serial) serial = object.get("id");
@@ -615,7 +656,7 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     }
     const bool warmRequired = epoch.empty() ? warmRequested || (keepWarm && internalDefault) : epoch != "disabled";
     if (!liveNode) liveNoise = {};
-    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId, !warmRequired, liveNoise.active());
+    NoiseGraph graph = classifyNoiseGraph(nodes, links, mode, recorderId, !warmRequired, liveNoise.active(), flowingProbe);
     graph.liveNoise = liveNoise;
     graph.liveRequest = liveRequest;
     graph.captureProtected = captureProtected;
@@ -631,17 +672,12 @@ NoiseGraph parseNoiseGraph(const std::string& dump, NoiseMode mode, const std::s
     // selected mode separately before recording or saving a change.
     const bool liveFlow = graph.livePath && liveNoise.active() &&
         (captureStatus == "switching" || captureStatus == "failed");
-    if (warmRequired && warmRequested && !flowingProbe.empty() &&
+    if (warmRequired && warmRequested && graph.probeLinked &&
         (captureStatus.empty() || captureStatus == "ready" || captureStatus == "fallback" || liveFlow)) {
-        const bool flow = std::any_of(links.begin(), links.end(), [&](const NoiseRouteLink& link) {
-            const auto source = nodes.find(link.output);
-            return link.active && link.input == flowingProbe && source != nodes.end() &&
-                   source->second.name == kBuiltinLoopbackDevice;
-        });
         if (epoch.empty()) {
             // A previous tracker can still report a flowing probe during an upgrade.
-            graph.warmReady = flow && (graph.route == NoiseRoute::Prepared || graph.route == NoiseRoute::Active);
-        } else if (flow && epoch == probeEpoch) {
+            graph.warmReady = graph.route == NoiseRoute::Prepared || graph.route == NoiseRoute::Active;
+        } else if (epoch == probeEpoch) {
             // The tracker includes mode, generation and the active link serials.
             const std::string prefix = std::to_string(static_cast<int>(mode)) + "/";
             if (graph.livePath || startsWith(epoch, prefix)) {
