@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 (2026-12-25)
+
+- **Adjust your mic while you play.** In **Advanced Mode**, you can now change **Echo cancel** and **Auto gain** while a game is using your Steam Frame’s built-in mic.
+- **Keep your Auto gain preference.** The earphone and speaker presets in **Simple Mode** now keep your saved **Auto gain** setting.
+
 ## 0.6.4 (2026-12-25)
 
 - **Improved Steam Frame cold startup.** The microphone filter host waits for the native audio graph before it starts prewarming. If the graph stays unresponsive and SteamVR has yet to start, the app can retry with the SteamOS microphone policy.
