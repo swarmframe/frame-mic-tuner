@@ -956,6 +956,46 @@ void checkFftWhisperOverWhiteNoise(const char* v2) {
     }
 }
 
+void checkFftNoiseUnderVoicedSpeech(const char* v2) {
+    constexpr double start = 2.5;
+    constexpr double end = 4.2;
+    auto noise = whiteNoise(6 * kRate, 1.0f, 827);
+    shapeNoise(noise, 136, true);
+    shapeNoise(noise, 204);
+    setRms(noise, 0.0025f);
+    Audio foreground(noise.size()), positive(noise.size()), negative(noise.size());
+    double phase = 0.0;
+    for (std::size_t i = 0; i < noise.size(); ++i) {
+        const double time = static_cast<double>(i) / kRate;
+        noise[i] += 0.0012f * std::sin(2 * kPi * 191 * time);
+        if (time >= start && time < end) {
+            const double envelope = std::min({1.0, (time - start) / 0.03, (end - time) / 0.09}) *
+                (0.8 + 0.2 * std::cos(2 * kPi * 4.3 * time));
+            phase += 2 * kPi * (225 + 7 * std::sin(2 * kPi * 2.3 * time)) / kRate;
+            for (int h = 1; h <= 8; ++h) {
+                foreground[i] += static_cast<float>(0.026 * envelope * std::sin(h * phase) / std::sqrt(h));
+            }
+        }
+        positive[i] = noise[i] + foreground[i];
+        negative[i] = noise[i] - foreground[i];
+    }
+    auto voice = process(v2, positive, 513);
+    auto background = process(v2, negative, 513);
+    // Both runs hear the same background. Reversing the foreground polarity
+    // lets the two projections distinguish noise leakage from voice loss.
+    for (std::size_t i = 0; i < noise.size(); ++i) {
+        const float plus = voice.audio[i];
+        const float minus = background.audio[i];
+        voice.audio[i] = 0.5f * (plus - minus);
+        background.audio[i] = 0.5f * (plus + minus);
+    }
+    require(level(noise, background, 2.70, 4.08, true) < -2.95,
+            "FFT-v2 let the fan band reopen during sustained voiced speech");
+    require(level(foreground, voice, 2.70, 4.08, true) > -0.55 &&
+                level(foreground, voice, 2.50, 2.59, true) > -0.35,
+            "FFT-v2 suppressed the voice while reducing its background");
+}
+
 void checkFftFanRamp(const char* v2) {
     for (unsigned seed : {138u, 225u, 712u}) {
         auto air = whiteNoise(6 * kRate, 1.0f, seed);
@@ -1473,6 +1513,7 @@ int main(int argc, char** argv) {
         checkStreaming(argv[2], 44100, 1024, 0, fftV3);
         checkStreaming(argv[2], 96000, 2048, 0, fftV3);
         if (argc == 4) {
+            checkFftNoiseUnderVoicedSpeech(argv[2]);
             pluginUnderTest = argv[3];
             checkStreaming(argv[3], kRate, 1440);
             checkStreaming(argv[3], 44100, 1353, 2);
