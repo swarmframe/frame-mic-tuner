@@ -978,6 +978,9 @@ advance (1000)
 assert (enabled ("frame_mic_fft_v3_source") and not enabled ("frame_mic_fft_v2_source") and
     stores.default[ids[loopback]]["target.object"] == "frame_mic_fft_v3_source",
     "restore the preceding public target when the new source stops delivering PCM during handoff")
+links:remove (compat_probe)
+streams:remove (ids[compat_probe])
+audio:remove (ids[compat_probe])
 
 add_node (live_capture, "Audio/Sink", "live-filter")
 audio.objects[ids[live_source]].properties["frame-mic.live-noise.protocol"] = "2"
@@ -993,3 +996,31 @@ stores.filters[0]["frame-mic.live-noise-state"] = tostring (1 << 7)
 advance (250)
 assert (not enabled (live_source) and protected_target (capture, bare) == bare,
     "a cold linked DSP that never delivers PCM must release the game to a working input")
+
+-- The bypass may also fail to construct a public link. Recover without reopening the game.
+links:remove (loopback)
+local game_link = links.objects["live-switch-game"]
+assert (game_link and game_link.state == "active")
+advance (500)
+local unlinked_recovery_epoch = stores.filters[0][prepare_key]
+assert (unlinked_recovery_epoch:match ("^L/") and enabled (live_source),
+    "an unlinked bypass must not block shadow preparation")
+assert (protected_target (capture, live) == bare and stores.filters[0][live_in_path] == "false",
+    "keep the bypass target until the shadow path is verified")
+
+add_node (compat_probe, "Stream/Input/Audio", nil, false, live_source)
+props = audio.objects[ids[compat_probe]].properties
+props["node.virtual"] = "true"
+props["frame-mic.capture-health"] = "flowing"
+props["frame-mic.capture-epoch"] = unlinked_recovery_epoch
+link (raw, live_capture)
+link (live_source, compat_probe)
+advance (250)
+assert (protected_target (capture, live) == bare, "shadow PCM must still have the requested DSP")
+live_active (4)
+advance (250)
+assert (protected_target (capture, bare) == live and stores.filters[0][live_in_path] == "true")
+link (live_source, loopback)
+advance (250)
+assert (stores.filters[0][prepare_key] == "" and links.objects["live-switch-game"] == game_link,
+    "commit the recovered DSP without replacing the active game's capture link")

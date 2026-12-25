@@ -91,7 +91,7 @@ public:
 
     /** Prepare the stream and its recording buffer before enabling Record. */
     bool prepareRecording(const MicState& settings, std::optional<NoiseMode> requested = {}, bool prepareEarly = false,
-                          const OutputProfile* profile = nullptr);
+                          const OutputProfile* profile = nullptr, double pressedAt = 0.0);
     void cancelPreparation();
     void reportRecordUnavailable() { error_ = VoiceError::Record; }
 
@@ -235,7 +235,7 @@ private:
     void recordProcess(bool tap);
     bool prepareEarlyCapture(const VoiceClip& clip, size_t historyEnd);
     bool processEarlyCapture(size_t frames, bool finish);
-    std::optional<NoiseMode> captureReady(NoiseMode mode, double now);  // Control loop locked.
+    std::optional<NoiseMode> captureReady(NoiseMode mode, double now, double pressedAt);  // Control loop locked.
     bool tapReady(const std::string& target, double now);  // Control loop locked.
 
     void finishRecording(const char* reason, bool failed);

@@ -2989,9 +2989,11 @@ int runOverlay(const Options& options) {
         if (!builtinInput(state)) return {};
         return pendingPanelNoise.value_or(state.noiseMode());
     };
-    const auto tryStartVoiceRecording = [&] {
+    const auto tryStartVoiceRecording = [&](bool newRequest = false) {
         if (!pendingRecord || !recordRouteReady()) return;
         const auto mode = pendingRecord->mode ? pendingRecord->mode : recordMode();
+        if (newRequest && mode)
+            voice.prepareRecording(state, mode, true, voiceOutputProfile(), pendingRecord->pressedAt);
         if (voice.startRecording(state, pendingRecord->quickMode, panelIsVisible, mode,
                                  voiceOutputProfile(), pendingRecord->pressedAt)) {
             pendingRecord.reset();
@@ -3075,7 +3077,7 @@ int runOverlay(const Options& options) {
                     std::fprintf(stderr, "[操作] 録音\n");
                     pendingRecord = RecordRequest{occurredAt, nowSeconds() + kVoiceRecordRequestSec,
                                                   config.tab == PanelTab::Quick, recordMode(), noiseSwitchTicket};
-                    tryStartVoiceRecording();
+                    tryStartVoiceRecording(true);
                 }
                 break;
             case PanelAction::Play:
@@ -3251,8 +3253,10 @@ int runOverlay(const Options& options) {
         if (!visible && !warmVoiceCheck) voice.cancelPreparation();
         // Retain the built-in tap across panel opens so a switch and Record can
         // use calibration history immediately. External inputs stay on demand.
+        const auto prepareMode = pendingRecord && pendingRecord->mode ? pendingRecord->mode : recordMode();
         const bool prepared = (visible || warmVoiceCheck) && state.devices.defaultsKnown &&
-            state.writesDone >= inputSwitchTicket && voice.prepareRecording(state, recordMode(), true, voiceOutputProfile());
+            state.writesDone >= inputSwitchTicket && voice.prepareRecording(
+                state, prepareMode, true, voiceOutputProfile(), pendingRecord ? pendingRecord->pressedAt : 0.0);
         if (prepared != recordPrepared) dirty = true;
         recordPrepared = prepared;
         if (options.debugRecordOnOpen && visible && (!wasVisible || events.panelWasHidden)) debugRecordPending = true;

@@ -45,6 +45,15 @@ constexpr size_t voiceWarmFrames(NoiseMode mode) {
     if (mode == NoiseMode::FftV2) return 65 * kVoiceRate / 100;
     return kVoiceRate / 4;
 }
+
+constexpr bool sharedCaptureCoversPress(double matchedAt, double pressedAt, bool fallback) {
+    return pressedAt <= 0.0 || matchedAt <= pressedAt || fallback;
+}
+
+static_assert(!sharedCaptureCoversPress(2.0, 1.0, false));
+static_assert(sharedCaptureCoversPress(2.0, 2.0, false));
+static_assert(sharedCaptureCoversPress(2.0, 0.0, false));
+static_assert(sharedCaptureCoversPress(2.0, 1.0, true));
 constexpr std::string_view kFramePublicMic = "alsa_loopback_device.alsa_input.platform-sound.HiFi__Mic__source";
 static_assert(std::atomic<pw_stream*>::is_always_lock_free &&
               std::atomic<size_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free &&
@@ -1000,7 +1009,7 @@ pw_stream* VoiceCheck::connectRecording(bool standby) {
 }
 
 bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseMode> requested, bool prepareEarly,
-                                  const OutputProfile* profile) {
+                                  const OutputProfile* profile, double pressedAt) {
     if (!settings.loaded) return false;
     if (recording()) return true;
     const double now = nowSeconds();
@@ -1044,7 +1053,8 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
         auto* stream = captureHistory_ ? connectRecording(true) : nullptr;
         if (stream && pw_stream_set_active(stream, true) < 0) destroyStandbyRecording();
     }
-    const auto ready = captureReady(requested.value_or(settings.noiseMode()), now);
+    // Keep the tap processor for a pending press that predates the shared DSP match.
+    const auto ready = captureReady(requested.value_or(settings.noiseMode()), now, pressedAt);
     const bool sharedReady = ready && settings.readyForVoiceCheck();
     const bool early = !sharedReady && requested && tapReady(settings.voiceTapSource, now);
     const auto historyEnd = tapPreroll_ ? tapPreroll_->end() : 0;
@@ -1067,15 +1077,22 @@ bool VoiceCheck::prepareRecording(const MicState& settings, std::optional<NoiseM
         VoiceClip clip;
         setRecordingNoise(clip, settings, *requested, profile);
         if (now >= nextEarlyPrepare_) {
-            const auto warmEnd = historyEnd - std::min(historyEnd, kRecordRewindFrames);
+            const double waiting = pressedAt > 0.0
+                ? std::clamp(monotonicSeconds() - pressedAt, 0.0, kVoiceRecordRequestSec) : 0.0;
+            const size_t rewind = kRecordRewindFrames + static_cast<size_t>(waiting * kVoiceRate);
+            const auto warmEnd = historyEnd - std::min(historyEnd, rewind);
             if (!prepareEarlyCapture(clip, warmEnd)) nextEarlyPrepare_ = now + 1.0;
         }
         return early && earlyRecording_ && earlyRecording_->matches(clip);
-    } else {
-        earlyRecording_.reset();
-        earlyPrepareMode_.reset();
-        nextEarlyPrepare_ = 0.0;
     }
+    // A queued input event can predate the match we just observed. Retain its warmed DSP
+    // through the same rewind window used by the tap history.
+    const double rewindSeconds = static_cast<double>(kRecordRewindFrames) / kVoiceRate;
+    if (sharedReady && earlyRecording_ && earlyPrepareMode_ == requested &&
+        monotonicSeconds() - captureMatchAt_ < rewindSeconds) return true;
+    earlyRecording_.reset();
+    earlyPrepareMode_.reset();
+    nextEarlyPrepare_ = 0.0;
     return sharedReady || early;
 }
 
@@ -1140,7 +1157,7 @@ void VoiceCheck::destroyRecordingTap() {
     tapProgressAt_ = 0.0;
 }
 
-std::optional<NoiseMode> VoiceCheck::captureReady(NoiseMode mode, double now) {
+std::optional<NoiseMode> VoiceCheck::captureReady(NoiseMode mode, double now, double pressedAt) {
     auto* stream = captureStream_.load(std::memory_order_relaxed);
     if (!stream || recordWriterActive_.load()) return std::nullopt;
     const auto state = pw_stream_get_state(stream, nullptr);
@@ -1161,7 +1178,9 @@ std::optional<NoiseMode> VoiceCheck::captureReady(NoiseMode mode, double now) {
         captureMatchBuffers_ = buffers;
         captureMatchAt_ = monotonicSeconds();
     }
-    return buffers != captureMatchBuffers_ ? actual : std::nullopt;
+    if (buffers == captureMatchBuffers_ || !sharedCaptureCoversPress(captureMatchAt_, pressedAt, *actual != mode))
+        return std::nullopt;
+    return actual;
 }
 
 bool VoiceCheck::tapReady(const std::string& target, double now) {
@@ -1239,11 +1258,10 @@ bool VoiceCheck::startRecording(const MicState& settings, bool quickMode, const 
     if (!cancelled && captureOnDemand_ && settings.readyForVoiceCheck() && !stream && !recordWriterActive_.load())
         stream = connectRecording(false);
     const auto actual = !captureOnDemand_ && settings.readyForVoiceCheck()
-        ? captureReady(pending_.noiseMode, recordProgressAt_) : std::nullopt;
+        ? captureReady(pending_.noiseMode, recordProgressAt_, pressedAt) : std::nullopt;
     const bool fallback = actual && actual != pending_.noiseMode;
     const bool sharedReady = settings.readyForVoiceCheck() &&
-        (captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load() :
-         actual && (pressedAt >= captureMatchAt_ || fallback));
+        (captureOnDemand_ ? stream != nullptr && !recordWriterActive_.load() : actual.has_value());
     bool early = false;
     if (!cancelled && !sharedReady && !captureOnDemand_ && requested && tapReady(settings.voiceTapSource, recordProgressAt_)) {
         setRecordingNoise(pending_, settings, *requested, profile);
