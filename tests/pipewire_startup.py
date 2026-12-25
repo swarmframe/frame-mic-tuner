@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,17 @@ def check_graph(wp, host_running, loopback):
         time.sleep(0.1)
 
 
+def fixture_setting(key, *args):
+    # These commands drive the fixture directly, outside the app's retry path.
+    # wpctl can report a missing setting or rejected write with exit status 0.
+    for _ in range(3):
+        result = shared.run("wpctl", "settings", key, *args)
+        if not result.stdout.startswith(("Failed to set setting '", "Setting '")):
+            return result.stdout
+        time.sleep(0.05)
+    raise RuntimeError(f"Fixture wpctl failure for {key}: {result.stdout}")
+
+
 def check_capture(mode, loopback, source="frame_mic_live_noise_source"):
     deadline = time.monotonic() + 4
     while True:
@@ -78,7 +90,10 @@ def check_capture(mode, loopback, source="frame_mic_live_noise_source"):
         if metadata.get("frame-mic.capture-status") == "ready" and confirmed and stereo:
             return ports
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Capture not ready for mode {mode}: {metadata}, loopback ports={ports}")
+            probe = next((shared.node_props(obj) for obj in objects
+                          if nodes.get(obj.get("id")) == "frame-mic-tuner-capture-health"), {})
+            raise RuntimeError(f"Capture not ready for mode {mode}: {metadata}, loopback ports={ports}, "
+                               f"probe={probe.get('frame-mic.capture-health')}, epoch={probe.get('frame-mic.capture-epoch')}")
         time.sleep(0.05)
 
 
@@ -97,9 +112,39 @@ def check_tag_recovery(loopback, ports):
     if not original[2] or original[2] == 32767.5:
         raise RuntimeError(f"Missing initial live graph tag: {original}")
     shared.run("pw-cli", "set-param", str(original[0]), "Props", f'{{ params = [ "{control}" 32767.5 ] }}')
-    shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, "3")
+    fixture_setting(shared.NOISE_MODE_KEY, "3")
     if check_capture(3, loopback) != ports or read_tag() != original:
         raise RuntimeError("A reset graph tag must recover without replacing the capture or its links")
+
+
+def check_settings_recovery(root, home, loopback, ports):
+    # Each of these real wpctl failures exits with code 0. Reject one read,
+    # write and save, then delegate to the actual session for verification.
+    wrapper = home / "wpctl"
+    wrapper.write_text("""#!/bin/sh
+case "$*" in
+    "settings frame-mic.noise-mode") step=read ;;
+    "settings frame-mic.noise-mode 3") step=write ;;
+    "settings --save frame-mic.noise-mode") step=save ;;
+esac
+if [ -n "$step" ] && mkdir "$HOME/rejected-$step" 2>/dev/null; then
+    if [ "$step" = write ]; then
+        echo "Failed to set setting 'frame-mic.noise-mode' to: 3"
+    else
+        echo "Setting 'frame-mic.noise-mode' not found"
+    fi
+    exit 0
+fi
+exec "$REAL_WPCTL" "$@"
+""")
+    wrapper.chmod(0o700)
+    env = dict(os.environ, LC_ALL="C", PATH=f"{home}:{os.environ['PATH']}", REAL_WPCTL=shutil.which("wpctl"))
+    subprocess.run([root / "frame-mic-tuner", "--set-steady", "on"], env=env, check=True, timeout=12)
+    if not all((home / f"rejected-{step}").is_dir() for step in ("read", "write", "save")):
+        raise RuntimeError("The app did not exercise all three wpctl failures")
+    readback = fixture_setting(shared.NOISE_MODE_KEY)
+    if "Saved: 3" not in readback or check_capture(3, loopback) != ports:
+        raise RuntimeError(f"Did not apply and persist the switch: {readback}")
 
 
 def test_startup(root, home):
@@ -161,8 +206,8 @@ def test_startup(root, home):
                      "-o", f"node.name={shared.FRAME_MIC} media.class=Audio/Source priority.session=2500"), \
                 running("wireplumber") as wp:
             check_graph(wp, False, loopback)
-            shared.run("wpctl", "settings", "frame-mic.echo-cancel", "false")
-            shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, "4")
+            fixture_setting("frame-mic.echo-cancel", "false")
+            fixture_setting(shared.NOISE_MODE_KEY, "4")
             for attempt in range(2):
                 with running(sys.executable, "-B", root / "uninstall.py", "--run-filters", filters):
                     check_graph(wp, True, loopback)
@@ -171,8 +216,15 @@ def test_startup(root, home):
                     with running("pw-record", "--target", shared.FRAME_MIC, "--channels", "1", "--raw", recording):
                         if attempt == 0:
                             check_tag_recovery(loopback, ports)
-                        for mode in ((4,) if attempt == 0 else (3, 4)):
-                            shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, str(mode))
+                        else:
+                            check_settings_recovery(root, home, loopback, ports)
+                            # Drop one channel without disconnecting the policy peer.
+                            out, inp = sorted(ports)[-1]
+                            shared.run("pw-link", "-d", str(out), str(inp))
+                            if check_capture(3, loopback) != ports:
+                                raise RuntimeError("Channel repair replaced the live loopback ports")
+                        for mode in ((4,) if attempt == 0 else (1, 5, 6, 4)):
+                            fixture_setting(shared.NOISE_MODE_KEY, str(mode))
                             if check_capture(mode, loopback) != ports:
                                 raise RuntimeError("The switch replaced the live loopback ports")
                     if recording.stat().st_size < 4800:
@@ -195,7 +247,7 @@ def test_startup(root, home):
                 check_capture(4, loopback, "frame_mic_fft_v2_source")
                 with running("pw-record", "--target", shared.FRAME_MIC, "--channels", "1", "--raw", home / "compat.raw"):
                     for mode, name in ((3, "denoise"), (5, "xiphrnn"), (6, "fft_v3"), (4, "fft_v2")):
-                        shared.run("wpctl", "settings", shared.NOISE_MODE_KEY, str(mode))
+                        fixture_setting(shared.NOISE_MODE_KEY, str(mode))
                         check_capture(mode, loopback, f"frame_mic_{name}_source")
                 if (home / "compat.raw").stat().st_size < 4800:
                     raise RuntimeError("No sustained PCM during compatibility switches")

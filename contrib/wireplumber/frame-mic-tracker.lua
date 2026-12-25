@@ -653,6 +653,15 @@ local function recording_routes (defaults)
     return from
   end
   local public_input = active_source (BUILTIN_CAPTURE_LOOPBACK)
+  local capture = by_name[BUILTIN_CAPTURE_LOOPBACK]
+  local incoming = capture and inputs[capture.id]
+  if health_probe and incoming and not incoming.complete and #incoming == 1 then
+    local link = incoming[1]
+    if link.active and link.source and link.source.name == LIVE_SOURCE and link.source.stereo_out and
+        capture.stereo_in then
+      health_probe.partial_live_link = link.serial
+    end
+  end
   local old_capture = public_input and (ns_modes[public_input] or public_input == "ns_source" or public_input == "dsp_source")
       and capture_for_source (public_input)
   local upstream = old_capture and active_source (old_capture) or not old_capture and public_input
@@ -779,6 +788,27 @@ local function refresh_frame_capture ()
   if recording ~= state.frame_capture then apply_all (recording) end
 end
 
+-- A surviving FL or FR keeps the policy peer intact, so an ordinary rescan
+-- skips this link. Reactivate only this managed pair, once per surviving link.
+local partial_link, partial_since
+local function repair_live_channels (serial)
+  if serial ~= partial_link then
+    partial_link, partial_since = serial, route_tick
+    return
+  end
+  if not serial or route_tick - partial_since ~= 2 then return end
+  local source = Plugin.find ("standard-event-source")
+  local om = source and source:call ("get-object-manager", "session-item")
+  if not om then return end
+  local capture = om:lookup { type = "SiLinkable", Constraint { "node.name", "=", BUILTIN_CAPTURE_LOOPBACK } }
+  local live = om:lookup { type = "SiLinkable", Constraint { "node.name", "=", LIVE_SOURCE } }
+  local link = capture and live and linking.lookupLink (capture.id, live.id)
+  if not link then return end
+  Log.warning ("frame-mic-diag level=warning event=route.retry reason=partial_live_channels")
+  link:deactivate (Feature.SessionItem.ACTIVE)
+  link:activate (Feature.SessionItem.ACTIVE)
+end
+
 local function watch_recording_route ()
   if state.stream_count == 0 and not state.keep_warm and not compat_stage and compat_retry_at == 0 then
     route_timer = false
@@ -859,6 +889,8 @@ local function watch_recording_route ()
     return true
   end
   verify_warm_route (routes, warm_input, probe, ec_playback_linked)
+  repair_live_channels (state.keep_warm and not bypass_filters and selected_ns == LIVE_SOURCE and
+      probe and probe.partial_live_link)
   local metadata = find_metadata ("filters")
   local can_probe_live = live_pair and metadata and metadata:find (0, LIVE_PREPARE_SUPPORT) == "1"
   local live_stalled = (live_metadata_int (metadata, LIVE_STATE) & LIVE_STALLED) ~= 0

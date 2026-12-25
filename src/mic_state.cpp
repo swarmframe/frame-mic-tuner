@@ -1378,10 +1378,29 @@ bool needNsWrite(const NsParams& now, double vad, double grace, bool onlyIfChang
     return !sameNsValues(now, clampNsVad(vad), clampNsGrace(grace));
 }
 
+namespace {
+// wpctl can exit successfully before its settings metadata is available.
+// Retry only explicit rejections. A timeout may already have applied a write.
+CommandResult runSetting(const std::vector<std::string>& argv, const std::function<bool()>& canRetry = {}) {
+    for (int attempt = 1;; ++attempt) {
+        auto result = runCommand(argv);
+        if (!result.ok()) return result;
+        const bool missing = startsWith(result.out, "Setting '") && result.out.find("' not found") != std::string::npos;
+        if (!missing && !startsWith(result.out, "Failed to set setting '") &&
+            !startsWith(result.out, "Failed to save setting '")) return result;
+        diagnosticLog(LOG_WARNING, "event=setting.rejected attempt=%d detail=%s", attempt, result.out.c_str());
+        result.status = CommandResult::Status::Failed;
+        if (attempt >= 3) return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40 * attempt));
+        if (canRetry && !canRetry()) return result;
+    }
+}
+}  // namespace
+
 bool writeSetting(const char* key, bool value) {
     const char* expected = value ? "true" : "false";
     const std::vector<std::string> argv = {"wpctl", "settings", "--save", key, expected};
-    const CommandResult result = runCommand(argv);
+    const CommandResult result = runSetting(argv);
     if (!result.ok()) {
         diagnosticLog(LOG_WARNING, "event=setting.write key=%s requested=%s outcome=command_failed detail=%s",
                       key, expected, describeCommand(argv, result).c_str());
@@ -1389,7 +1408,7 @@ bool writeSetting(const char* key, bool value) {
     }
     // wpctl は知らないキーでも終了コード 0 のことがあるので、読み返して確かめる
     const std::vector<std::string> readArgv = {"wpctl", "settings", key};
-    CommandResult readback = runCommand(readArgv);
+    CommandResult readback = runSetting(readArgv);
     const auto liveMatches = [&] {
         bool now;
         return readback.ok() && parseSettingValue(readback.out, now) && now == value;
@@ -1404,8 +1423,11 @@ bool writeSetting(const char* key, bool value) {
     // Older wpctl versions can save the previous value during a combined set and save.
     bool confirmed = readback.out.find(saved) != std::string::npos;
     if (!confirmed) {
-        runCommand({"wpctl", "settings", "--save", key});
-        readback = runCommand(readArgv);
+        runSetting({"wpctl", "settings", "--save", key}, [&] {
+            readback = runSetting(readArgv);
+            return liveMatches();
+        });
+        readback = runSetting(readArgv);
         confirmed = liveMatches() && readback.out.find(saved) != std::string::npos;
     }
     diagnosticLog(confirmed ? LOG_NOTICE : LOG_WARNING, "event=setting.write key=%s requested=%s outcome=%s",
@@ -1414,8 +1436,9 @@ bool writeSetting(const char* key, bool value) {
 }
 
 namespace {
-CommandResult setNoiseSelection(int selection) {
-    return runCommand({"wpctl", "settings", kNoiseModeKey, std::to_string(selection)});
+CommandResult setNoiseSelection(int selection, const std::function<bool()>& cancelled = {}) {
+    return runSetting({"wpctl", "settings", kNoiseModeKey, std::to_string(selection)},
+                      [&] { return !cancelled || !cancelled(); });
 }
 
 struct NoiseSelection {
@@ -1424,7 +1447,7 @@ struct NoiseSelection {
 };
 
 std::optional<NoiseSelection> readNoiseSelection(const char* key = kNoiseModeKey) {
-    const CommandResult result = runCommand({"wpctl", "settings", key});
+    const CommandResult result = runSetting({"wpctl", "settings", key});
     int current = 0;
     if (!result.ok() || !parseNoiseSelection(result.out, current)) return std::nullopt;
     const size_t pos = result.out.find("Saved: ");
@@ -1449,9 +1472,17 @@ bool cancelNoiseSelection(int selection, const NoiseSelection& previous, const s
     return true;
 }
 
-bool saveNoiseSelection(int selection) {
+CommandResult saveCurrentNoiseSelection(int selection, const std::function<bool()>& cancelled) {
+    // --save persists the current value. Do not retry on behalf of a different writer.
+    return runSetting({"wpctl", "settings", "--save", kNoiseModeKey}, [&] {
+        const auto actual = readNoiseSelection();
+        return actual && actual->current == selection && (!cancelled || !cancelled());
+    });
+}
+
+bool saveNoiseSelection(int selection, const std::function<bool()>& cancelled) {
     // Older wpctl versions save the previous value if set and save are combined.
-    const CommandResult save = runCommand({"wpctl", "settings", "--save", kNoiseModeKey});
+    const CommandResult save = saveCurrentNoiseSelection(selection, cancelled);
     const auto actual = readNoiseSelection();
     return save.ok() && actual && actual->current == selection && actual->saved == selection;
 }
@@ -1481,10 +1512,10 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
     const auto saveIfCurrent = [&] {
         const auto actual = readNoiseSelection();
         return (!cancelled || !cancelled()) && actual && actual->current == selection &&
-            (actual->saved == selection || saveNoiseSelection(selection));
+            (actual->saved == selection || saveNoiseSelection(selection, cancelled));
     };
     if (cancelled && cancelled()) return MicError::None;
-    const bool submitted = setNoiseSelection(selection).ok();
+    const bool submitted = setNoiseSelection(selection, cancelled).ok();
     if (submitted) {
         if (!initial.warmRequired && initial.frameRecorders.empty()) {
             // An on-demand or external input has no live Frame audio to switch.
@@ -1544,8 +1575,8 @@ MicError writeLiveNoiseMode(NoiseMode mode, bool onlyIfChanged, const NoiseGraph
                 (!running.warmRequired && running.livePath && !running.frameRecorders.empty());
             if (cancelNoiseSelection(selection, *previous, cancelled)) return MicError::None;
             if (confirmed && captureReady && running.liveNoise.failed() == selection &&
-                backup > static_cast<int>(NoiseMode::Off) && setNoiseSelection(backup).ok()) {
-                if (saveNoiseSelection(backup) && savedFallback) *savedFallback = static_cast<NoiseMode>(backup);
+                backup > static_cast<int>(NoiseMode::Off) && setNoiseSelection(backup, cancelled).ok()) {
+                if (saveNoiseSelection(backup, cancelled) && savedFallback) *savedFallback = static_cast<NoiseMode>(backup);
             }
         }
     }
@@ -1599,8 +1630,8 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
         return xiph ? MicError::WriteXiphRnn : isFft(mode) ? MicError::WriteSteady : MicError::WriteNs;
     };
     if (cancelled && cancelled()) return MicError::None;
-    const CommandResult set = withTrial ? runCommand({"wpctl", "settings", kNoiseTrialKey, std::to_string(selection)})
-                                       : setNoiseSelection(selection);
+    const CommandResult set = withTrial ? runSetting({"wpctl", "settings", kNoiseTrialKey, std::to_string(selection)})
+                                       : setNoiseSelection(selection, cancelled);
     MicError routeError = set.ok() ? verifyRoute(!withTrial && verifyPreparation) : MicError::WriteNs;
     auto actual = readNoiseSelection();
     if (!actual) actual = readNoiseSelection();
@@ -1613,12 +1644,12 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
                 routeError = MicError::WriteNs;
             } else {
                 attemptedCommit = true;
-                setNoiseSelection(selection);
+                setNoiseSelection(selection, cancelled);
                 actual = readNoiseSelection();
                 if (!actual) actual = readNoiseSelection();
             }
         }
-        if (ownsTrial) runCommand({"wpctl", "settings", kNoiseTrialKey, "0"});
+        if (ownsTrial) runSetting({"wpctl", "settings", kNoiseTrialKey, "0"});
         if (!attemptedCommit) return routeError;
         if (routeError == MicError::None && verifyPreparation && actual && actual->current == selection) {
             routeError = verifyRoute(true);
@@ -1628,7 +1659,7 @@ MicError writeVerifiedNoiseMode(NoiseMode mode, bool onlyIfChanged, bool withTri
     if (routeError == MicError::None && actual && actual->current == selection) {
         if (actual->saved == selection) return MicError::None;
         // Check both values even if wpctl timed out after sending the save.
-        runCommand({"wpctl", "settings", "--save", kNoiseModeKey});
+        saveCurrentNoiseSelection(selection, cancelled);
         actual = readNoiseSelection();
         if (!actual) actual = readNoiseSelection();
         if (actual && actual->current == selection && actual->saved == selection) return MicError::None;
@@ -1682,8 +1713,8 @@ MicError writeNoiseMode(NoiseMode mode, const MicState& before, bool skip, std::
             return writeVerifiedNoiseMode(mode, skip, before.hasNoiseTrial && !graph.captureProtected, graph, cancelled);
         const int selection = static_cast<int>(mode);
         if (skip && before.noiseMode() == mode) return MicError::None;
-        const CommandResult result = setNoiseSelection(selection);
-        if (result.ok() && saveNoiseSelection(selection)) return MicError::None;
+        const CommandResult result = setNoiseSelection(selection, cancelled);
+        if (result.ok() && saveNoiseSelection(selection, cancelled)) return MicError::None;
         std::fprintf(stderr, "[Noise filter] %s (expected mode %d)\n",
                      describeCommand({"wpctl", "settings", kNoiseModeKey, std::to_string(selection)}, result).c_str(), selection);
         return MicError::WriteNs;
