@@ -108,7 +108,7 @@ const UiText kEnglish = {
     "Export", "Delete", "WAV saved to %s", "Couldn’t export WAV",
     // Footer note
     "Changes apply at once and are remembered per output. Use Export to keep a WAV recording",
-    "Software updated. Restart the headset to enable some features.",
+    "Update installed. Restart your Steam Frame to finish updating.",
     "Autostart is not installed (run ./install.sh)", "Can't read the autostart state",
     // Errors
     "Read failed (wpctl)", "Mic switch is not installed (run ./install.sh, then reboot)",
@@ -136,7 +136,7 @@ const UiText kEnglish = {
     "Checks GitHub for a new version at start and once a day", "Doesn't check by itself. Use \"Check now\"",
     "Check for updates", "When off, updates are checked only when you select \"Check now\"",
     "How to use · report a problem",
-    "Downloads and installs the new version. Quit and start the app again to use it",
+    "Downloads and installs the new version. Restart your Steam Frame when installation finishes.",
     "%s is installed. Quit and start the app again to use it",
     "If the WirePlumber script changed too, restart the headset (see ~/.cache/frame-mic-tuner/update.log)",
     "Release page: ",
@@ -198,7 +198,7 @@ const UiText kSimplifiedChinese = {
     "导出", "删除", "WAV已保存到 %s 目录", "无法导出 WAV",
     // 底部说明
     "各输出分别保存，即时生效。",
-    "软件已升级，部分功能需要重启后才能生效",
+    "更新已安装，请重启 Steam Frame 以完成更新",
     "重新安装后可设置自启动", "无法读取自启动状态",
     // 错误
     "无法读取设置", "设置不可用，请重新安装并重启 Frame",
@@ -225,7 +225,7 @@ const UiText kSimplifiedChinese = {
     "每天自动检查更新", "自动检查已关闭，可手动检查",
     "检查新版本", "关闭后，只有点击“立即检查”时才会检查更新",
     "使用说明 · 问题反馈",
-    "安装完成后，重启应用即可使用新版本",
+    "更新安装完成后，请重启 Steam Frame",
     "已安装 %s。重启应用后生效",
     "音频组件更新后需重启头显（详见更新日志）",
     "发布页面：",

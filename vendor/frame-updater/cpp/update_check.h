@@ -91,13 +91,13 @@ public:
     /**
      * Start installing the newest release (after the user confirmed). Returns at once; the
      * install runs in the systemd user unit <app>-update and may restart this process.
-     * @return false if an install is already running or the script could not be started
+     * @return false if an install is running, a restart is pending, or the script could not be started
      */
     bool install();
 
     /**
-     * Forget a finished or failed install (removes the state file), e.g. when its message is closed. Installed
-     * otherwise stays for the life of the process, even after frame-update.sh drops the state file.
+     * Forget a failed install (removes the state file) when its message is closed. Installed
+     * stays for the life of the process, even after frame-update.sh drops the state file.
      */
     void dismiss();
 
@@ -145,7 +145,7 @@ private:
     bool installRequested_ = false;                   ///< install() called, "install --detach" still running
     long long installRequestedAt_ = 0;                ///< when (Unix time)
     long long startedAt_ = 0;                         ///< when this checker was made (Unix time): older "done" is stale
-    std::string installedVersion_;                    ///< Installed seen for this version (until dismiss())
+    std::string installedVersion_;                    ///< Version installed while this process was running
     UpdateStatus status_;
     std::uint64_t revision_ = 0;
 };

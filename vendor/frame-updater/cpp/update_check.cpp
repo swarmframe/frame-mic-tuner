@@ -424,7 +424,10 @@ void UpdateChecker::checkNow() {
 }
 
 bool UpdateChecker::install() {
-    if (installer_.pid > 0 || status_.state == UpdateState::Installing) return false;
+    if (installer_.pid > 0) return false;
+    readStateFile();
+    recompute();
+    if (status_.state == UpdateState::Installing || status_.state == UpdateState::Installed) return false;
     std::vector<std::string> args = baseArgs();
     for (const auto& arg : config_.defaultInstallArgs) {
         args.push_back("--install-arg");
@@ -433,7 +436,6 @@ bool UpdateChecker::install() {
     args.push_back("--detach");
     args.push_back("install");
     installReply_.clear();
-    installedVersion_.clear();
     if (!spawn(args, installer_)) {
         installReply_ = {{"state", "failed"}, {"error", "spawn-failed"}, {"message", "cannot run " + config_.script}};
         recompute();
@@ -446,11 +448,12 @@ bool UpdateChecker::install() {
 }
 
 void UpdateChecker::dismiss() {
-    if (status_.state == UpdateState::Installing) return;
+    readStateFile();
+    recompute();
+    if (status_.state != UpdateState::InstallFailed) return;
     ::unlink((cacheDir_ + "/update-state.json").c_str());
     stateFile_.clear();
     installReply_.clear();
-    installedVersion_.clear();
     recompute();
 }
 
@@ -522,11 +525,23 @@ void UpdateChecker::recompute() {
     if (get(stateFile_, "state") == "running" && runningIsStale(stateFile_)) readStateFile();
     const std::string state = get(stateFile_, "state");
     const std::string version = get(stateFile_, "version");
+    if (state == "done" && compareVersions(version, config_.currentVersion) > 0 &&
+        std::atoll(get(stateFile_, "updated_at").c_str()) >= startedAt_) {
+        installedVersion_ = version;
+    }
     const bool running = state == "running" && !runningIsStale(stateFile_);
     // Until "install --detach" writes the state file, it still holds the previous install
     const bool requested =
         installRequested_ && std::atoll(get(stateFile_, "updated_at").c_str()) < installRequestedAt_;
-    if (running || requested) {
+    if (!installedVersion_.empty()) {
+        // Keep the restart notice even if the cached check or install state changes.
+        next.state = UpdateState::Installed;
+        next.version = installedVersion_;
+        next.installable = false;
+        next.reason.clear();
+        next.error.clear();
+        next.message.clear();
+    } else if (running || requested) {
         next.state = UpdateState::Installing;
         next.step = running ? get(stateFile_, "step") : "start";
         next.version = running ? version : std::string();
@@ -542,21 +557,6 @@ void UpdateChecker::recompute() {
         next.version = version;
         next.error = "interrupted";
         next.message = "the update was interrupted";
-    } else if (state == "done" && compareVersions(version, config_.currentVersion) > 0 &&
-               std::atoll(get(stateFile_, "updated_at").c_str()) >= startedAt_) {
-        // Installed while this process ran: it still runs the old version until it restarts, however long that
-        // takes. A "done" from before it started is old news (it was restarted, or a version was installed by hand)
-        installedVersion_ = version;
-        next.state = UpdateState::Installed;
-        next.version = version;
-        next.error.clear();
-        next.message.clear();
-    } else if (!installedVersion_.empty() && state != "failed") {
-        // Seen before; frame-update.sh may have removed the state file since
-        next.state = UpdateState::Installed;
-        next.version = installedVersion_;
-        next.error.clear();
-        next.message.clear();
     } else if (state == "failed" && (version.empty() || compareVersions(version, config_.currentVersion) > 0)) {
         next.state = UpdateState::InstallFailed;
         next.version = version;

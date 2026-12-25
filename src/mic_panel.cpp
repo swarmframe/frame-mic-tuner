@@ -1420,8 +1420,8 @@ void MicPanel::drawHeader(const frame_ui::Canvas& ui, const UiText& t, const Pan
         using frame_updater::UpdateState;
         // ピンクの点: 新しい版があるか、更新が完了または失敗した。
         const UpdateState s = model.update.state;
-        const bool attention = !showingUpdates && (s == UpdateState::Available || s == UpdateState::Installed ||
-                                         s == UpdateState::InstallFailed);
+        const bool attention = !showingUpdates && (model.updateNeedsRestart || s == UpdateState::Available ||
+                                                   s == UpdateState::Installed || s == UpdateState::InstallFailed);
         const double dotW = attention ? 10 + 8 : 0;
         const double textSize = ui.fit(text, frame_ui::kControlSize, 13, updateButton.w - 32 - iconW - 8 - dotW, true);
         const double w = iconW + 8 + ui.measure(text, textSize, true) + dotW;
@@ -2203,8 +2203,9 @@ void MicPanel::drawVoice(const frame_ui::Canvas& ui, const UiText& t, const Voic
 // ============================================================================
 
 void MicPanel::drawUpdateBox(const frame_ui::Canvas& ui, const UiText& t, frame_ui::Lang lang, const Config& config,
-                             const frame_updater::UpdateStatus& update, Rect box) {
+                             const PanelModel& model, Rect box) {
     using frame_updater::UpdateState;
+    const auto& update = model.update;
     cairo_t* cr = ui.cr;
     const frame_ui::Strings& s = frame_ui::strings(lang);
     const auto fill = [](const char* format, const std::string& arg) { return format1(format, arg); };
@@ -2224,19 +2225,18 @@ void MicPanel::drawUpdateBox(const frame_ui::Canvas& ui, const UiText& t, frame_
     bool hasEdge = false;
     std::vector<BoxButton> buttons;
     const BoxButton checkNow {PanelAction::UpdateCheckNow, s.updateCheckNow, frame_ui::ButtonKind::Normal, !update.checking};
-    switch (update.state) {
+    switch (model.updateNeedsRestart ? UpdateState::Installed : update.state) {
         case UpdateState::Installing:
             line = fill(s.updateInstallingFormat, frame_ui::updateStepText(lang, update.step) + "…");
             hint = t.updateConfirmHint;  // 確認のときと同じ補足（終わったら起動し直す）
             break;
         case UpdateState::Installed:
-            line = fill(t.updateInstalledFormat, update.version);
+            line = model.updateNeedsRestart ? t.updateNeedsRestart : fill(t.updateInstalledFormat, update.version);
             lineColor = kText;
             lineBold = true;
             edge = kAccent;
             hasEdge = true;
-            hint = t.updateInstalledHint;
-            buttons.push_back({PanelAction::UpdateDismiss, s.updateDismiss, frame_ui::ButtonKind::Normal, true});
+            hint = model.updateNeedsRestart ? "" : t.updateInstalledHint;
             break;
         case UpdateState::InstallFailed:
             line = std::string(s.updateInstallFailed) + " " + frame_ui::updateErrorText(lang, update.error);
@@ -2341,7 +2341,7 @@ void MicPanel::drawUpdates(const frame_ui::Canvas& ui, const UiText& t, const Co
     const double descSize = ui.fit(t.thisAppDesc, 14, 11, right - infoX);
     ui.text(infoX, 194 + 15, ui.ellipsize(t.thisAppDesc, descSize, right - infoX), descSize, rgb(kTextMuted));
 
-    drawUpdateBox(ui, t, lang, config, model.update, kUpdateBox);
+    drawUpdateBox(ui, t, lang, config, model, kUpdateBox);
 
     // 新しい版の確認（オン / オフ）
     // 見出しは 16px まで縮めて 1 行。それでも入らない言語（ドイツ語・フランス語・スペイン語・イタリア語）は、長さをそろえた 16px の 2 行
@@ -2420,7 +2420,7 @@ void MicPanel::drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Con
         ui.text(r.x, baseline, ui.ellipsize(text, size, r.w, danger), size,
                 rgb(danger ? kDangerText : kTextMuted), danger);
     };
-    if (model.updateNeedsRestart) {
+    if (model.updateNeedsRestart && view_ != PanelView::Updates) {
         drawNote(t.updateNeedsRestart, noteBaseline, true);
         if (noteIsError) drawNote(note, noteBaseline + 20, true);
     } else if (!note.empty()) {

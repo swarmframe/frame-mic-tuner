@@ -57,6 +57,7 @@ constexpr double kPanelPollSec = 0.033;     ///< パネルが見えている間�
 constexpr double kClosedPollSec = 0.25;     ///< パネルが見えていない間のイベント確認の間隔
 constexpr double kVoiceFrameSec = 1.0 / 15; ///< 録音中・再生中の描き直しの間隔
 constexpr double kOverlayCheckSec = 3.0;    ///< 自己修復: 自分のオーバーレイがまだあるかを確かめる間隔（閉じている間も）
+constexpr double kUpdateRestartCheckSec = 0.5;
 
 // 新しい版の確認・更新（vendor/frame-updater）。frame-update.sh は install.sh が置く場所を読む
 constexpr const char* kUpdateAppName = "frame-mic-tuner";
@@ -2158,6 +2159,27 @@ int runSelfTest() {
         panel.buttonCenter(PanelAction::UpdateConfirmYes, x, y);
         const PanelHit second = panel.pointerDown(x, y, 0.3);
         expect("更新: 確認の「更新する」で UpdateConfirmYes を返す", second.action == PanelAction::UpdateConfirmYes);
+        panel.pointerUp();
+
+        model.updateNeedsRestart = true;  // GitHub's cached answer can still be Available.
+        panel.render(config, model);
+        expect("更新: ヘッドセットを再起動するまでは再度更新できない",
+               !panel.buttonCenter(PanelAction::UpdateInstall, x, y) &&
+                   !panel.buttonCenter(PanelAction::UpdateConfirmYes, x, y) &&
+                   !panel.buttonCenter(PanelAction::UpdateDismiss, x, y));
+
+        model.updateNeedsRestart = false;
+        model.update.state = frame_updater::UpdateState::Installed;
+        model.update.version = model.update.latest;
+        panel.render(config, model);
+        expect("更新: インストール後の再起動案内は閉じられない",
+               !panel.buttonCenter(PanelAction::UpdateInstall, x, y) &&
+                   !panel.buttonCenter(PanelAction::UpdateDismiss, x, y));
+
+        model.update.state = frame_updater::UpdateState::InstallFailed;
+        model.update.error = "install-failed";
+        panel.render(config, model);
+        expect("更新: 失敗したときは再試行できる", panel.buttonCenter(PanelAction::UpdateRetry, x, y));
     }
 
     // 言語: 足のドロップダウンを開くと選べて、もう一度押すと閉じる
@@ -3114,6 +3136,10 @@ int runOverlay(const Options& options) {
                 break;
             case PanelAction::UpdateConfirmYes:
             case PanelAction::UpdateRetry:
+                if (updateNeedsRestart || panelUpdateNeedsRestart()) {
+                    updateNeedsRestart = true;
+                    break;
+                }
                 std::fprintf(stderr, "[更新] 更新を始めます\n");
                 if (!updater.install()) std::fprintf(stderr, "[更新] 始められませんでした\n");
                 break;
@@ -3177,6 +3203,7 @@ int runOverlay(const Options& options) {
         dirty = true;
     };
     double nextOverlayCheck = nowSeconds() + kOverlayCheckSec;
+    double nextUpdateRestartCheck = nowSeconds();
     /**
      * 自己修復: 自分のダッシュボードのオーバーレイがまだ SteamVR にあるかを確かめ（FindOverlay 1 回）、
      * 消えていれば作り直して、サムネイルとパネルの画像を送り直す。作り直せなければ次の確かめ（3 秒後）で再試行する。
@@ -3225,8 +3252,11 @@ int runOverlay(const Options& options) {
         // 新しい版の確認・更新の状態を進める（見えていない間も。GitHub に行くのはスクリプトのキャッシュが切れたときだけ）
         const auto previousUpdateState = updater.status().state;
         updater.tick(config.updateCheck);
-        if (!updateNeedsRestart && updater.status().state != previousUpdateState) {
+        const double updateNow = nowSeconds();
+        if (!updateNeedsRestart && (updater.status().state != previousUpdateState || updateNow >= nextUpdateRestartCheck)) {
+            nextUpdateRestartCheck = updateNow + kUpdateRestartCheckSec;
             updateNeedsRestart = panelUpdateNeedsRestart();
+            dirty |= updateNeedsRestart;
         }
         if (updater.revision() != drawnUpdateRevision) dirty = true;
         // ワーカーの状態が変わったら写しを取り、出口の設定を合わせる（閉じている間も: 出口が変わったら、その出口の設定をかける）

@@ -500,7 +500,7 @@ private:
     void drawVoice(const frame_ui::Canvas& ui, const UiText& t, const VoiceView& voice, bool recordWaiting);
     void drawUpdates(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     void drawUpdateBox(const frame_ui::Canvas& ui, const UiText& t, frame_ui::Lang lang, const Config& config,
-                       const frame_updater::UpdateStatus& update, frame_ui::Rect box);
+                       const PanelModel& model, frame_ui::Rect box);
     void drawFooter(const frame_ui::Canvas& ui, const UiText& t, const Config& config, const PanelModel& model);
     /** 言語の一覧（足のドロップダウンの上に出す。開いているときだけ）。 */
     void drawLanguageMenu(const frame_ui::Canvas& ui, Language current);
